@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.30.1] - 2026-12-01
+
+### 🐛 Bug Fixes
+- **Gateway Routing Header Propagation for `PreviewGroup` Members (`internal/routing/gateway.go`, `internal/routing/gateway_test.go`) (#361)**: Preserved the preview routing header on Gateway API `HTTPRoute`s for `Environment`s created by the `PreviewGroup` controller (`divergedev.com/previewgroup` label) instead of stripping it at the edge, allowing member services to propagate the header to downstream services in the group while standalone previews continue stripping the header at the edge.
+- **Deduplicated GitLab MR Notes & Push-Triggered Updates (`internal/notifier/gitlab.go`, `internal/notifier/gitlab_notes.go`, `internal/notifier/gitlab_previewgroup.go`, `internal/controller/environment_controller.go`, `internal/controller/environment_lifecycle.go`, `internal/controller/environment_quota.go`) (#358)**: Tagged GitLab MR environment notes with an `<!-- diverge:environment=<ns>/<name> -->` marker and reused marker lookup when `status.commentID` is unset (re-posting cleanly if a note was deleted), persisted `commentID` immediately after the initial note, updated `status.commitSHA` and re-sent Ready notes and commit statuses on subsequent pushes, and counted pushes as traffic to wake idle-hibernated standalone previews (while respecting `PreviewGroup`-managed hibernation).
+
+---
+
 ## [v0.30.0] - 2026-11-27
 
 ### 🚀 Highlights & New Features
