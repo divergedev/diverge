@@ -17,6 +17,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -107,6 +108,10 @@ func main() {
 	flag.StringVar(&defaultNamespace, "default-namespace", "default", "Default namespace to create environments in")
 	var enablePreviewGroups bool
 	flag.BoolVar(&enablePreviewGroups, "enable-previewgroups", true, "Enable the cluster-scoped PreviewGroup reconciler (set false in strictly namespace-scoped RBAC deployments)")
+	var tunnelServerServiceRaw string
+	var tunnelProxyPort int
+	flag.StringVar(&tunnelServerServiceRaw, "tunnel-server-service", "", "Namespace/name of the diverge-server Service used to resolve pod IPs for tunnel-backed local previews (e.g. diverge-system/diverge-server)")
+	flag.IntVar(&tunnelProxyPort, "tunnel-proxy-port", 8081, "Target port on diverge-server pods for tunnel-backed local previews")
 
 	var kedaMinReplicas int64
 	var kedaMaxReplicas int64
@@ -120,6 +125,20 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	var tunnelServerSvc types.NamespacedName
+	if raw := strings.TrimSpace(tunnelServerServiceRaw); raw != "" {
+		ns, name, ok := strings.Cut(raw, "/")
+		if !ok || strings.TrimSpace(ns) == "" || strings.TrimSpace(name) == "" || strings.Contains(name, "/") {
+			setupLog.Error(fmt.Errorf("--tunnel-server-service must be <namespace>/<name>, got %q", tunnelServerServiceRaw), "invalid flag")
+			os.Exit(1)
+		}
+		tunnelServerSvc = types.NamespacedName{Namespace: strings.TrimSpace(ns), Name: strings.TrimSpace(name)}
+	}
+	if tunnelProxyPort < 1 || tunnelProxyPort > 65535 {
+		setupLog.Error(fmt.Errorf("--tunnel-proxy-port must be between 1 and 65535, got %d", tunnelProxyPort), "invalid flag")
+		os.Exit(1)
+	}
 
 	if kedaMinReplicas < 0 {
 		setupLog.Error(fmt.Errorf("--keda-min-replicas must be >= 0, got %d", kedaMinReplicas), "invalid flag")
@@ -278,6 +297,17 @@ func main() {
 		deployProvider = "noop"
 	}
 
+	localDeployer := &deployer.LocalDeployer{
+		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
+		TunnelServerService: tunnelServerSvc,
+		TunnelProxyPort:     int32(tunnelProxyPort),
+	}
+	deployerImpl = &deployer.LocalRoutingDeployer{
+		Primary: deployerImpl,
+		Local:   localDeployer,
+	}
+
 	// Wrap with metrics
 	deployerImpl = &deployer.InstrumentedDeployer{Inner: deployerImpl, Name: deployProvider}
 
@@ -306,21 +336,22 @@ func main() {
 	}
 
 	if err = (&controller.EnvironmentReconciler{
-		Client:           mgr.GetClient(),
-		APIReader:        mgr.GetAPIReader(),
-		Scheme:           mgr.GetScheme(),
-		Recorder:         events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
-		Router:           routerImpl,
-		DatabaseProvider: dbProviderImpl,
-		ChangeDetector:   detectorImpl,
-		Notifier:         notifierImpl,
-		StatusReporter:   statusReporterImpl,
-		Deployer:         deployerImpl,
-		TestRunner:       testRunnerImpl,
-		AsyncProvisioner: asyncProviderImpl,
-		FeatureProvider:  featureProviderImpl,
-		BudgetAlerter:    finops.NewBudgetAlertDispatcher("", nil),
-		ClusterClients:   clusterMgr,
+		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
+		Scheme:              mgr.GetScheme(),
+		Recorder:            events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
+		Router:              routerImpl,
+		DatabaseProvider:    dbProviderImpl,
+		ChangeDetector:      detectorImpl,
+		Notifier:            notifierImpl,
+		StatusReporter:      statusReporterImpl,
+		Deployer:            deployerImpl,
+		TestRunner:          testRunnerImpl,
+		AsyncProvisioner:    asyncProviderImpl,
+		FeatureProvider:     featureProviderImpl,
+		BudgetAlerter:       finops.NewBudgetAlertDispatcher("", nil),
+		ClusterClients:      clusterMgr,
+		TunnelServerService: tunnelServerSvc,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Environment")
 		os.Exit(1)

@@ -166,10 +166,10 @@ func validatePreviewGroupService(pg *PreviewGroup, svc PreviewGroupServiceSpec, 
 			errs = append(errs, field.Invalid(path.Child("endpoint"), svc.Endpoint, "endpoint is only valid when mode is \"local\""))
 		}
 	case ServiceModeLocal:
-		if svc.Endpoint == "" {
-			errs = append(errs, field.Required(path.Child("endpoint"), "endpoint is required when mode is \"local\""))
-		} else if err := validateEndpoint(svc.Endpoint); err != nil {
-			errs = append(errs, field.Invalid(path.Child("endpoint"), svc.Endpoint, err.Error()))
+		if svc.Endpoint != "" {
+			if err := validateEndpoint(svc.Endpoint); err != nil {
+				errs = append(errs, field.Invalid(path.Child("endpoint"), svc.Endpoint, err.Error()))
+			}
 		}
 		if svc.Image != "" {
 			errs = append(errs, field.Invalid(path.Child("image"), svc.Image, "image is not used when mode is \"local\""))

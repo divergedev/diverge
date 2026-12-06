@@ -555,6 +555,13 @@ spec:
                   serviceName:
                     description: ServiceName is the Kubernetes Service name to shadow.
                     type: string
+                  tunnel:
+                    description: |-
+                      Tunnel routes the service to the developer tunnel that diverge-server
+                      holds for this environment's routing header value, namespace, and service.
+                      The controller resolves the backend address itself. Mutually exclusive
+                      with Endpoint.
+                    type: boolean
                   websocket:
                     description: WebSocket configures WebSocket proxy support.
                     properties:

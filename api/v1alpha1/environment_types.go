@@ -430,6 +430,12 @@ type ServicePreviewConfig struct {
 	// Endpoint is the external endpoint for mode=local (e.g. Tailscale IP:port).
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
+	// Tunnel routes the service to the developer tunnel that diverge-server
+	// holds for this environment's routing header value, namespace, and service.
+	// The controller resolves the backend address itself. Mutually exclusive
+	// with Endpoint.
+	// +optional
+	Tunnel bool `json:"tunnel,omitempty"`
 	// Resources overrides the resource requests/limits for the preview pod.
 	// +optional
 	Resources *ResourceOverride `json:"resources,omitempty"`

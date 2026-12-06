@@ -5,9 +5,8 @@ import (
 	"testing/quick"
 )
 
-func TestValidatePreviewGroup_ValidLocalAlwaysHasEndpoint(t *testing.T) {
+func TestValidatePreviewGroup_LocalEmptyEndpointAllowed(t *testing.T) {
 	f := func(endpoint string) bool {
-		// Valid local means endpoint is not empty
 		pg := &PreviewGroup{
 			Spec: PreviewGroupSpec{
 				Services: []PreviewGroupServiceSpec{
@@ -21,14 +20,17 @@ func TestValidatePreviewGroup_ValidLocalAlwaysHasEndpoint(t *testing.T) {
 		}
 
 		errs := validatePreviewGroup(pg)
-		if endpoint == "" {
-			return len(errs) > 0
-		}
-
-		// If endpoint is not empty, there should be no error about endpoint missing
+		// Empty endpoint is valid for tunnel-backed local mode; non-empty must never trigger FieldValueRequired.
 		for _, e := range errs {
 			if e.Field == "spec.services[0].endpoint" && e.Type == "FieldValueRequired" {
-				return false // Should not have required error if it's set
+				return false
+			}
+		}
+		if endpoint == "" {
+			for _, e := range errs {
+				if e.Field == "spec.services[0].endpoint" {
+					return false
+				}
 			}
 		}
 		return true

@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/deployer"
 )
 
 const (
@@ -42,7 +43,7 @@ func baselineNamespaceForEnvironment(env *divergeiov1alpha1.Environment) string 
 }
 
 func computeBaselineFingerprint(ctx context.Context, c client.Client, env *divergeiov1alpha1.Environment, secretReader ...client.Reader) (string, error) {
-	if env == nil || c == nil || env.Spec.Deploy.Mode == "full" {
+	if env == nil || c == nil || env.Spec.Deploy.Mode == "full" || deployer.IsLocalEnvironment(env) {
 		return "", nil
 	}
 	secReader := client.Reader(c)

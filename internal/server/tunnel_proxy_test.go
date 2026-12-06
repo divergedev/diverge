@@ -129,3 +129,86 @@ func TestTunnelProxy_ResolverPathConfusionBlockedByRoutingIntent(t *testing.T) {
 	srv.Handler.ServeHTTP(recControl, reqControl)
 	assert.Equal(t, http.StatusOK, recControl.Code)
 }
+
+func TestTunnelProxy_AuthTokenResolverOnly(t *testing.T) {
+	tm := NewTunnelManagerWithConfig(TunnelManagerConfig{
+		ProxyAuthToken:        "secret-proxy-token",
+		ProxyAuthResolverOnly: true,
+		ProxyServiceAddr:      "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081",
+	})
+	srv := NewTunnelProxyServer(tm, 18081, slog.Default())
+	resolverPath := "/diverge.v1alpha1.PreviewResolverService/ResolvePreview"
+
+	// 1. Data-plane request with X-Diverge-Env and NO token reaches proxy (502, no active tunnel), not 401.
+	reqDataNoTok := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDataNoTok.Header.Set("X-Diverge-Env", "demo")
+	recDataNoTok := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recDataNoTok, reqDataNoTok)
+	assert.Equal(t, http.StatusBadGateway, recDataNoTok.Code)
+
+	// 2. Data-plane request carrying X-Diverge-Proxy-Token strips the secret before proxying.
+	reqDataWithTok := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqDataWithTok.Header.Set("X-Diverge-Env", "demo")
+	reqDataWithTok.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	recDataWithTok := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recDataWithTok, reqDataWithTok)
+	assert.Equal(t, http.StatusBadGateway, recDataWithTok.Code)
+	assert.Empty(t, reqDataWithTok.Header.Get("X-Diverge-Proxy-Token"))
+
+	// 3. PreviewResolverService without token -> 401 Unauthorized.
+	reqResNoTok := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResNoTok.Header.Set("Content-Type", "application/json")
+	recResNoTok := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recResNoTok, reqResNoTok)
+	assert.Equal(t, http.StatusUnauthorized, recResNoTok.Code)
+
+	// 4. PreviewResolverService with wrong or duplicate token -> 401 Unauthorized.
+	reqResWrong := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResWrong.Header.Set("Content-Type", "application/json")
+	reqResWrong.Header.Set("X-Diverge-Proxy-Token", "wrong")
+	recResWrong := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recResWrong, reqResWrong)
+	assert.Equal(t, http.StatusUnauthorized, recResWrong.Code)
+
+	reqResDup := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResDup.Header.Set("Content-Type", "application/json")
+	reqResDup.Header.Add("X-Diverge-Proxy-Token", "secret-proxy-token")
+	reqResDup.Header.Add("X-Diverge-Proxy-Token", "extra")
+	recResDup := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recResDup, reqResDup)
+	assert.Equal(t, http.StatusUnauthorized, recResDup.Code)
+
+	// 5. PreviewResolverService with valid token -> 200 OK and header stripped.
+	reqResValid := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResValid.Header.Set("Content-Type", "application/json")
+	reqResValid.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	recResValid := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recResValid, reqResValid)
+	assert.Equal(t, http.StatusOK, recResValid.Code)
+	assert.Empty(t, reqResValid.Header.Get("X-Diverge-Proxy-Token"))
+
+	// 6. Path-confusion/traversal attempts without token never invoke PreviewResolverService (never 200).
+	for _, p := range []string{
+		"//diverge.v1alpha1.PreviewResolverService/ResolvePreview",
+		"/foo/../diverge.v1alpha1.PreviewResolverService/ResolvePreview",
+	} {
+		reqTraversal := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"previewId":"pr-1"}`))
+		reqTraversal.Header.Set("Content-Type", "application/json")
+		recTraversal := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recTraversal, reqTraversal)
+		assert.NotEqual(t, http.StatusOK, recTraversal.Code, "path %q must never bypass resolver auth", p)
+		assert.True(t, recTraversal.Code == http.StatusUnauthorized ||
+			recTraversal.Code == http.StatusMovedPermanently ||
+			recTraversal.Code == http.StatusTemporaryRedirect ||
+			recTraversal.Code == http.StatusPermanentRedirect,
+			"unexpected status %d for traversal path %q", recTraversal.Code, p)
+	}
+
+	// 7. Resolver path WITH X-Diverge-Env routing intent and no token -> tunnel proxy (502), never ResolvePreview.
+	reqIntent := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqIntent.Header.Set("Content-Type", "application/json")
+	reqIntent.Header.Set("X-Diverge-Env", "pr-1")
+	recIntent := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recIntent, reqIntent)
+	assert.Equal(t, http.StatusBadGateway, recIntent.Code)
+}

@@ -364,6 +364,9 @@ func TestRunDev_TunnelFatalErrorAfterReadyStopsSessionAndCleansUp(t *testing.T) 
 		require.Eventually(t, func() bool {
 			return c.Get(context.Background(), types.NamespacedName{Name: "dev-alice-web"}, &pg) == nil
 		}, 3*time.Second, 20*time.Millisecond)
+		require.Len(t, pg.Spec.Services, 1)
+		assert.Equal(t, divergeiov1alpha1.ServiceModeLocal, pg.Spec.Services[0].Mode)
+		assert.Empty(t, pg.Spec.Services[0].Endpoint)
 
 		triggerClose <- pb.CloseCode_CLOSE_CODE_EVICTED
 
@@ -432,6 +435,9 @@ func TestRunDev_TunnelFatalErrorAfterReadyStopsSessionAndCleansUp(t *testing.T) 
 		require.Eventually(t, func() bool {
 			return c.Get(context.Background(), types.NamespacedName{Name: "dev-alice-web"}, &pg) == nil
 		}, 3*time.Second, 20*time.Millisecond)
+		require.Len(t, pg.Spec.Services, 1)
+		assert.Equal(t, divergeiov1alpha1.ServiceModeLocal, pg.Spec.Services[0].Mode)
+		assert.Empty(t, pg.Spec.Services[0].Endpoint)
 
 		cancel()
 

@@ -71,8 +71,11 @@ type PreviewGroupServiceSpec struct {
 	Mode ServiceMode `json:"mode,omitempty"`
 
 	// Endpoint is the external endpoint for mode=local
-	// (e.g. "100.64.23.42:8080" for a developer's Tailscale IP).
-	// Required when mode is "local", ignored otherwise.
+	// (e.g. "100.64.23.42:8080" for a developer's Tailscale IP): an IPv4
+	// address and port. When mode is "local" and endpoint is empty, traffic
+	// routes to the developer tunnel registered with diverge-server for this
+	// group's routing header value, service namespace, and service name.
+	// Not valid for other modes.
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 

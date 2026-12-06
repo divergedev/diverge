@@ -372,6 +372,7 @@
             "defaultNamespace": { "type": "string" },
             "sharedPreviewOwners": { "type": "array", "items": { "type": "string" } },
             "proxyServiceAddr": { "type": "string" },
+            "authTokenResolverOnly": { "type": "boolean" },
             "authTokenSecretRef": {
               "type": "object",
               "properties": {
