@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.31.0] - 2026-12-06
+
+### 🚀 Highlights & New Features
+- **Tunnel-Backed `mode: local` Previews (`api/v1alpha1/`, `internal/deployer/`, `internal/controller/`, `internal/routing/`, `internal/cli/dev.go`, `cmd/controller/main.go`, `charts/diverge/`) (#363)**: Added `Environment.spec.serviceConfig.tunnel` (mutually exclusive with static IPv4 `endpoint`) and allowed `PreviewGroup` services with `mode: local` to omit `endpoint` for reverse-tunnel routing. Upgraded `LocalDeployer` to provision ClusterIP `Service` + `EndpointSlice` resources, resolve ready pod IPs from `--tunnel-server-service` (port `--tunnel-proxy-port`, default `8081`), and return an empty status slice once deleted during teardown; wired `LocalRoutingDeployer` and a `TunnelServerService` `EndpointSlice` watch in `EnvironmentReconciler`; injected `X-Diverge-Env`, `X-Diverge-Namespace`, and `X-Diverge-Service` via `GatewayRouter` on tunnel-backed routes; and aligned `diverge dev` to omit `endpoint` on tunnel-backed `PreviewGroup`s.
+- **Resolver-Only `:8081` Proxy Authentication (`internal/server/tunnel_proxy.go`, `internal/server/tunnel.go`, `cmd/server/main.go`, `charts/diverge/`) (#363)**: Added `--tunnel-proxy-auth-resolver-only` (`DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY` / Helm `server.tunnelProxy.authTokenResolverOnly`) so `PreviewResolverService` on `:8081` continues enforcing `X-Diverge-Proxy-Token` (with path-cleaned routing) while gateway and waypoint data-plane requests omit the shared secret and strip any inbound `X-Diverge-Proxy-Token` header before entering developer tunnels.
+
+---
+
 ## [v0.30.1] - 2026-12-01
 
 ### 🐛 Bug Fixes
