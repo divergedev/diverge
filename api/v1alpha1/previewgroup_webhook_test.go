@@ -126,7 +126,7 @@ func TestValidatePreviewGroup(t *testing.T) {
 			wantField: "endpoint",
 		},
 		{
-			name: "local mode missing endpoint",
+			name: "local mode without endpoint uses tunnel",
 			pg: &PreviewGroup{
 				Spec: PreviewGroupSpec{
 					Source:  EnvironmentSource{Provider: "gitlab", Project: "azra/platform", Branch: "main"},
@@ -136,8 +136,21 @@ func TestValidatePreviewGroup(t *testing.T) {
 					},
 				},
 			},
+			wantErrs: 0,
+		},
+		{
+			name: "local mode without endpoint and with image is invalid",
+			pg: &PreviewGroup{
+				Spec: PreviewGroupSpec{
+					Source:  EnvironmentSource{Provider: "gitlab", Project: "azra/platform", Branch: "main"},
+					Routing: PreviewGroupRouting{HeaderValue: "42"},
+					Services: []PreviewGroupServiceSpec{
+						{Name: "svc", Mode: ServiceModeLocal, Image: "img:v1"},
+					},
+				},
+			},
 			wantErrs:  1,
-			wantField: "endpoint",
+			wantField: "image",
 		},
 		{
 			name: "local mode with image is invalid",
@@ -287,7 +300,7 @@ func TestValidatePreviewGroup(t *testing.T) {
 					Source:  EnvironmentSource{Provider: "gitlab", Project: "azra/platform", Branch: "main"},
 					Routing: PreviewGroupRouting{}, // missing headerValue
 					Services: []PreviewGroupServiceSpec{
-						{Name: "", Mode: ServiceModeLocal}, // missing name, missing endpoint
+						{Name: "", Mode: ServiceModeLocal, Endpoint: "bad"}, // missing name, invalid endpoint
 					},
 				},
 			},

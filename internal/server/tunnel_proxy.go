@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -72,18 +73,31 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var token string
+	var resolverOnly bool
+	if tm != nil {
+		token = strings.TrimSpace(tm.ProxyAuthToken())
+		resolverOnly = tm.ProxyAuthResolverOnly()
+	}
+
 	mux := http.NewServeMux()
 	if tm != nil {
 		resolvePath, resolveHandler := divergev1alpha1connect.NewPreviewResolverServiceHandler(
 			tm,
 			connect.WithInterceptors(NewMetricsInterceptor()),
 		)
+		if token != "" && resolverOnly {
+			resolveHandler = tunnelProxyAuthMiddleware(token, logger, resolveHandler)
+		}
 		proxyHandler := tm.NewTunnelProxyHandler()
 		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && strings.HasPrefix(r.URL.Path, resolvePath) {
+			cleanedPath := path.Clean(r.URL.Path)
+			isResolverPath := strings.HasPrefix(r.URL.Path, resolvePath) || strings.HasPrefix(cleanedPath, resolvePath)
+			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isResolverPath {
 				resolveHandler.ServeHTTP(w, r)
 				return
 			}
+			r.Header.Del("X-Diverge-Proxy-Token")
 			proxyHandler.ServeHTTP(w, r)
 		}))
 	} else {
@@ -93,10 +107,8 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 	}
 
 	var handler http.Handler = mux
-	if tm != nil {
-		if token := strings.TrimSpace(tm.ProxyAuthToken()); token != "" {
-			handler = tunnelProxyAuthMiddleware(token, logger, mux)
-		}
+	if token != "" && !resolverOnly {
+		handler = tunnelProxyAuthMiddleware(token, logger, mux)
 	}
 
 	protocols := new(http.Protocols)

@@ -948,6 +948,8 @@ func (r *PreviewGroupReconciler) buildChildEnvironmentWithSharedDB(
 		HeaderKey:       pg.Spec.Routing.HeaderKey,
 		Env:             svc.Env,
 		Protocol:        string(svc.Protocol),
+		Endpoint:        svc.Endpoint,
+		Tunnel:          svc.Mode == divergeiov1alpha1.ServiceModeLocal && strings.TrimSpace(svc.Endpoint) == "",
 		Resources:       svc.Resources,
 		KEDA:            svc.KEDA,
 	}

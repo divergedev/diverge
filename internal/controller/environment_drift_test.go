@@ -463,4 +463,19 @@ func TestBaselineDrift_ExtendedFingerprintAndWatchFilters(t *testing.T) {
 	assert.Equal(t, []ctrl.Request{
 		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "pr-active"}},
 	}, reqs)
+
+	// Local/tunnel environments skip baseline fingerprinting
+	envTunnel := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-tunnel", Namespace: "default"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{
+				ServiceName: "api",
+				Port:        8080,
+				Tunnel:      true,
+			},
+		},
+	}
+	fpTunnel, err := computeBaselineFingerprint(ctx, fakeClient, envTunnel)
+	require.NoError(t, err)
+	assert.Empty(t, fpTunnel)
 }

@@ -362,6 +362,8 @@ dev:
 		fmt.Print(confErr.FormatWarning(conflictPolicy))
 	}
 
+	displayTarget := endpoint
+	pgEndpoint := endpoint
 	if !p.NoTunnel {
 		fmt.Println("▸ Establishing tunnel...          ")
 
@@ -446,7 +448,8 @@ dev:
 			return ctx.Err()
 		}
 
-		endpoint = resolveDevTunnelEndpoint(tc.ReadyInfo(), headerValue, ns, port)
+		displayTarget = resolveDevTunnelEndpoint(tc.ReadyInfo(), headerValue, ns, port)
+		pgEndpoint = ""
 	}
 
 	// 6. Create PreviewGroup CR
@@ -461,7 +464,7 @@ dev:
 					Name:      serviceName,
 					Namespace: p.App.Namespace,
 					Mode:      divergeiov1alpha1.ServiceModeLocal,
-					Endpoint:  endpoint,
+					Endpoint:  pgEndpoint,
 				},
 			},
 			Routing: divergeiov1alpha1.PreviewGroupRouting{
@@ -483,7 +486,7 @@ dev:
 	}
 
 	fmt.Printf("Starting dev session for service %q...\n", serviceName)
-	fmt.Printf("Routing traffic with header %s: %s to %s\n", "x-diverge-env", headerValue, endpoint)
+	fmt.Printf("Routing traffic with header %s: %s to %s\n", "x-diverge-env", headerValue, displayTarget)
 
 	// Atomic Create — handle collision
 	pgManaged := false

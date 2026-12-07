@@ -140,14 +140,23 @@ func ValidateEnvironment(env *Environment) field.ErrorList {
 		}
 	}
 
-	// Validate serviceConfig.endpoint
-	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.Endpoint != "" {
-		if err := validateEndpoint(env.Spec.ServiceConfig.Endpoint); err != nil {
+	// Validate serviceConfig.endpoint and serviceConfig.tunnel
+	if env.Spec.ServiceConfig != nil {
+		if env.Spec.ServiceConfig.Tunnel && strings.TrimSpace(env.Spec.ServiceConfig.Endpoint) != "" {
 			allErrs = append(allErrs, field.Invalid(
-				specPath.Child("serviceConfig", "endpoint"),
-				env.Spec.ServiceConfig.Endpoint,
-				err.Error(),
+				specPath.Child("serviceConfig", "tunnel"),
+				env.Spec.ServiceConfig.Tunnel,
+				"tunnel and endpoint are mutually exclusive",
 			))
+		}
+		if env.Spec.ServiceConfig.Endpoint != "" {
+			if err := validateEndpoint(env.Spec.ServiceConfig.Endpoint); err != nil {
+				allErrs = append(allErrs, field.Invalid(
+					specPath.Child("serviceConfig", "endpoint"),
+					env.Spec.ServiceConfig.Endpoint,
+					err.Error(),
+				))
+			}
 		}
 	}
 

@@ -301,6 +301,8 @@ server:
     authTokenSecretRef:
       name: ""
       key: "token"
+    # -- Check the shared secret on PreviewResolverService only; data-plane requests on :8081 are served without it so gateway/waypoint routes can target the tunnel proxy
+    authTokenResolverOnly: false
     service:
       # -- Expose cluster-internal :8081 tunnel proxy & PreviewResolverService
       enabled: false

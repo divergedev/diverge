@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -400,4 +401,69 @@ func TestReconcile_Teardown_PartialFailure(t *testing.T) {
 
 	assert.Contains(t, err.Error(), "deploy teardown")
 	assert.Contains(t, err.Error(), "db teardown")
+}
+
+func TestMapTunnelServerEndpointSliceToEnvironments(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, discoveryv1.AddToScheme(scheme))
+
+	now := metav1.Now()
+	envTunnel := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "tun-active", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Tunnel: true},
+		},
+	}
+	envDeleting := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "tun-deleting",
+			Namespace:         "apps",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{environmentFinalizer},
+		},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Tunnel: true},
+		},
+	}
+	envImage := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "img-env", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Image: "img:1"},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envTunnel, envDeleting, envImage).Build()
+	r := &EnvironmentReconciler{
+		Client:              c,
+		TunnelServerService: types.NamespacedName{Namespace: "diverge-system", Name: "diverge-server"},
+	}
+
+	matchingSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "diverge-server-xyz",
+			Namespace: "diverge-system",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "diverge-server"},
+		},
+	}
+	reqs := r.mapTunnelServerEndpointSliceToEnvironments(context.Background(), matchingSlice)
+	assert.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "tun-active"}}}, reqs)
+
+	otherServiceSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-xyz",
+			Namespace: "diverge-system",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "other-svc"},
+		},
+	}
+	assert.Empty(t, r.mapTunnelServerEndpointSliceToEnvironments(context.Background(), otherServiceSlice))
+
+	otherNamespaceSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "diverge-server-xyz",
+			Namespace: "default",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "diverge-server"},
+		},
+	}
+	assert.Empty(t, r.mapTunnelServerEndpointSliceToEnvironments(context.Background(), otherNamespaceSlice))
 }

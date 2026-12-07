@@ -142,6 +142,10 @@ spec:
                   name: {{ .Values.server.tunnelProxy.authTokenSecretRef.name }}
                   key: {{ .Values.server.tunnelProxy.authTokenSecretRef.key | default "token" }}
             {{- end }}
+            {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.authTokenResolverOnly }}
+            - name: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY
+              value: "true"
+            {{- end }}
             {{- if and .Values.server.auth.oidc.enabled .Values.server.auth.oidc.clientSecretSecretRef .Values.server.auth.oidc.clientSecretSecretRef.name }}
             - name: DIVERGE_OIDC_CLIENT_SECRET
               valueFrom:

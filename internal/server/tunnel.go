@@ -68,6 +68,7 @@ type TunnelManagerConfig struct {
 	DefaultNamespace        string
 	CreatePerTunnelServices *bool
 	ProxyAuthToken          string
+	ProxyAuthResolverOnly   bool
 	ProxyServiceAddr        string
 	SharedPreviewOwners     []string
 	SARRecheckInterval      time.Duration
@@ -94,6 +95,7 @@ type TunnelManager struct {
 	defaultNamespace        string
 	createPerTunnelServices bool
 	proxyAuthToken          string
+	proxyAuthResolverOnly   bool
 	proxyServiceAddr        string
 	sharedPreviewOwners     map[string]bool
 	sarRecheckInterval      time.Duration
@@ -212,6 +214,7 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 		defaultNamespace:        strings.TrimSpace(cfg.DefaultNamespace),
 		createPerTunnelServices: createServices,
 		proxyAuthToken:          strings.TrimSpace(cfg.ProxyAuthToken),
+		proxyAuthResolverOnly:   cfg.ProxyAuthResolverOnly,
 		proxyServiceAddr:        strings.TrimSpace(cfg.ProxyServiceAddr),
 		sharedPreviewOwners:     sharedOwners,
 		sarRecheckInterval:      sarInterval,
@@ -232,6 +235,11 @@ func (tm *TunnelManager) holderIdentity(tunnelID string) string {
 // ProxyAuthToken returns the configured shared secret for :8081 tunnel proxy requests.
 func (tm *TunnelManager) ProxyAuthToken() string {
 	return tm.proxyAuthToken
+}
+
+// ProxyAuthResolverOnly reports whether ProxyAuthToken is enforced only on PreviewResolverService on :8081.
+func (tm *TunnelManager) ProxyAuthResolverOnly() bool {
+	return tm.proxyAuthResolverOnly
 }
 
 // IsReady returns false once graceful server shutdown has started.

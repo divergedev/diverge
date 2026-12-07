@@ -510,4 +510,26 @@ func TestEnvironmentValidateUpdate_ClusterRefImmutability(t *testing.T) {
 	if _, err := v.ValidateCreate(ctx, explicitLocalHub); err != nil {
 		t.Fatalf("expected local hub clusterRef without kubeconfigSecretRef to be allowed, got: %v", err)
 	}
+
+	// serviceConfig.tunnel is allowed alone, and rejected when combined with endpoint.
+	tunnelOnly := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-tunnel", Namespace: "default"},
+		Spec: EnvironmentSpec{
+			Source: EnvironmentSource{Provider: "local", Branch: "feat/a"},
+			ServiceConfig: &ServicePreviewConfig{
+				ServiceName: "api",
+				Port:        8080,
+				Tunnel:      true,
+			},
+		},
+	}
+	if _, err := v.ValidateCreate(ctx, tunnelOnly); err != nil {
+		t.Fatalf("expected serviceConfig.tunnel without endpoint to be allowed, got: %v", err)
+	}
+
+	tunnelAndEndpoint := tunnelOnly.DeepCopy()
+	tunnelAndEndpoint.Spec.ServiceConfig.Endpoint = "100.64.1.2:8080"
+	if _, err := v.ValidateCreate(ctx, tunnelAndEndpoint); err == nil {
+		t.Fatal("expected serviceConfig.tunnel combined with endpoint to be rejected")
+	}
 }

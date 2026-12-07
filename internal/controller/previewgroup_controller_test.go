@@ -564,3 +564,36 @@ func TestPreviewGroupReconcile_OrphanCleanupOnNamespaceChange(t *testing.T) {
 	err = c.Get(context.Background(), types.NamespacedName{Name: envName, Namespace: "ns-old"}, &oldChild)
 	assert.True(t, apierrors.IsNotFound(err), "old Environment in previous namespace should be deleted as orphaned")
 }
+
+func TestBuildChildEnvironment_LocalModeTunnelAndEndpoint(t *testing.T) {
+	r := &PreviewGroupReconciler{EnableGAMMA: true}
+	pg := &divergeiov1alpha1.PreviewGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "dev-alice"},
+		Spec: divergeiov1alpha1.PreviewGroupSpec{
+			Source: divergeiov1alpha1.EnvironmentSource{Provider: "local", Branch: "dev-alice"},
+			Routing: divergeiov1alpha1.PreviewGroupRouting{
+				HeaderKey:   "x-diverge-env",
+				HeaderValue: "dev-alice",
+			},
+		},
+	}
+
+	tunnelEnv := r.buildChildEnvironment(pg, divergeiov1alpha1.PreviewGroupServiceSpec{
+		Name:      "api",
+		Namespace: "apps",
+		Mode:      divergeiov1alpha1.ServiceModeLocal,
+	}, "dev-alice-api", "apps")
+	require.NotNil(t, tunnelEnv.Spec.ServiceConfig)
+	assert.True(t, tunnelEnv.Spec.ServiceConfig.Tunnel)
+	assert.Empty(t, tunnelEnv.Spec.ServiceConfig.Endpoint)
+
+	staticEnv := r.buildChildEnvironment(pg, divergeiov1alpha1.PreviewGroupServiceSpec{
+		Name:      "web",
+		Namespace: "apps",
+		Mode:      divergeiov1alpha1.ServiceModeLocal,
+		Endpoint:  "100.64.10.2:3000",
+	}, "dev-alice-web", "apps")
+	require.NotNil(t, staticEnv.Spec.ServiceConfig)
+	assert.False(t, staticEnv.Spec.ServiceConfig.Tunnel)
+	assert.Equal(t, "100.64.10.2:3000", staticEnv.Spec.ServiceConfig.Endpoint)
+}

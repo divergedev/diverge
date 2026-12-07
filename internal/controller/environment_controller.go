@@ -13,7 +13,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,22 +45,23 @@ const environmentFinalizer = "divergedev.com/environment-protection"
 // EnvironmentReconciler reconciles a Environment object
 type EnvironmentReconciler struct {
 	client.Client
-	APIReader        client.Reader
-	Scheme           *runtime.Scheme
-	Recorder         *events.Recorder
-	Router           routing.Router
-	DatabaseProvider database.DatabaseProvider
-	ChangeDetector   changeset.ChangeDetector
-	Notifier         notifier.Notifier
-	StatusReporter   notifier.StatusReporter
-	Deployer         deployer.Deployer
-	TestRunner       divtesting.TestRunner
-	AsyncProvisioner async.Provisioner
-	FeatureProvider  features.FeatureProvider
-	BudgetAlerter    *finops.BudgetAlertDispatcher
-	ClusterClients   multicluster.Resolver
-	SetupJobImage    string
-	SetupRunner      SetupRunner
+	APIReader           client.Reader
+	Scheme              *runtime.Scheme
+	Recorder            *events.Recorder
+	Router              routing.Router
+	DatabaseProvider    database.DatabaseProvider
+	ChangeDetector      changeset.ChangeDetector
+	Notifier            notifier.Notifier
+	StatusReporter      notifier.StatusReporter
+	Deployer            deployer.Deployer
+	TestRunner          divtesting.TestRunner
+	AsyncProvisioner    async.Provisioner
+	FeatureProvider     features.FeatureProvider
+	BudgetAlerter       *finops.BudgetAlertDispatcher
+	ClusterClients      multicluster.Resolver
+	SetupJobImage       string
+	SetupRunner         SetupRunner
+	TunnelServerService types.NamespacedName
 }
 
 func (r *EnvironmentReconciler) resolveTarget(ctx context.Context, env *divergeiov1alpha1.Environment) (*multicluster.Target, error) {
@@ -255,12 +258,47 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return res, err
 }
 
+func (r *EnvironmentReconciler) mapTunnelServerEndpointSliceToEnvironments(ctx context.Context, obj client.Object) []ctrl.Request {
+	if obj == nil || r.TunnelServerService.Namespace == "" || r.TunnelServerService.Name == "" {
+		return nil
+	}
+	if obj.GetNamespace() != r.TunnelServerService.Namespace {
+		return nil
+	}
+	if obj.GetLabels()[discoveryv1.LabelServiceName] != r.TunnelServerService.Name {
+		return nil
+	}
+
+	var envList divergeiov1alpha1.EnvironmentList
+	if err := r.List(ctx, &envList); err != nil {
+		return nil
+	}
+
+	var reqs []ctrl.Request
+	for i := range envList.Items {
+		env := &envList.Items[i]
+		if !env.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if env.Spec.ServiceConfig == nil || !env.Spec.ServiceConfig.Tunnel {
+			continue
+		}
+		reqs = append(reqs, ctrl.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: env.Namespace,
+				Name:      env.Name,
+			},
+		})
+	}
+	return reqs
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil && mgr != nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&divergeiov1alpha1.Environment{}).
 		Owns(&batchv1.Job{}).
 		Owns(&appsv1.Deployment{}).
@@ -274,6 +312,22 @@ func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 					n, ok2 := e.ObjectNew.(*corev1.ConfigMap)
 					return !ok1 || !ok2 || !reflect.DeepEqual(o.Data, n.Data) || !reflect.DeepEqual(o.BinaryData, n.BinaryData)
 				},
-			})).
-		Complete(r)
+			}))
+
+	if r.TunnelServerService.Namespace != "" && r.TunnelServerService.Name != "" {
+		matchesTunnelServer := func(obj client.Object) bool {
+			return obj != nil &&
+				obj.GetNamespace() == r.TunnelServerService.Namespace &&
+				obj.GetLabels()[discoveryv1.LabelServiceName] == r.TunnelServerService.Name
+		}
+		b = b.Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(r.mapTunnelServerEndpointSliceToEnvironments),
+			builder.WithPredicates(predicate.Funcs{
+				CreateFunc:  func(e event.CreateEvent) bool { return matchesTunnelServer(e.Object) },
+				UpdateFunc:  func(e event.UpdateEvent) bool { return matchesTunnelServer(e.ObjectNew) },
+				DeleteFunc:  func(e event.DeleteEvent) bool { return matchesTunnelServer(e.Object) },
+				GenericFunc: func(e event.GenericEvent) bool { return matchesTunnelServer(e.Object) },
+			}))
+	}
+
+	return b.Complete(r)
 }

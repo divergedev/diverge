@@ -330,14 +330,28 @@ func (r *GatewayRouter) reconcileRoute(ctx context.Context, env *v1alpha1.Enviro
 
 	var filters []interface{}
 
+	reqHeaderModifier := map[string]interface{}{}
+	isTunnel := env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.Tunnel
+	if isTunnel {
+		reqHeaderModifier["set"] = []interface{}{
+			map[string]interface{}{"name": "X-Diverge-Env", "value": headerValue},
+			map[string]interface{}{"name": "X-Diverge-Namespace", "value": ns},
+			map[string]interface{}{"name": "X-Diverge-Service", "value": svc},
+		}
+	}
+
 	// A group member keeps the header: the services it calls route on that
 	// same value, and they can only see it if this one receives it.
 	if !isServiceParent && env.Spec.Routing.Mode != "subdomain" && env.Labels[LabelPreviewGroup] == "" {
+		if !isTunnel || !strings.EqualFold(headerKey, "X-Diverge-Env") {
+			reqHeaderModifier["remove"] = []interface{}{headerKey}
+		}
+	}
+
+	if len(reqHeaderModifier) > 0 {
 		filters = append(filters, map[string]interface{}{
-			"type": "RequestHeaderModifier",
-			"requestHeaderModifier": map[string]interface{}{
-				"remove": []interface{}{headerKey},
-			},
+			"type":                  "RequestHeaderModifier",
+			"requestHeaderModifier": reqHeaderModifier,
 		})
 	}
 

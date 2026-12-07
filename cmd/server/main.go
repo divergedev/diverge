@@ -80,12 +80,13 @@ func main() {
 		// Macaroon capability token auth
 		macaroonRootKey string
 		// Tunnel policy flags
-		tunnelNamespaces          string
-		defaultTunnelNamespace    string
-		tunnelCreateServices      bool
-		tunnelProxyAuthToken      string
-		tunnelProxyServiceAddr    string
-		tunnelSharedPreviewOwners string
+		tunnelNamespaces            string
+		defaultTunnelNamespace      string
+		tunnelCreateServices        bool
+		tunnelProxyAuthToken        string
+		tunnelProxyAuthResolverOnly bool
+		tunnelProxyServiceAddr      string
+		tunnelSharedPreviewOwners   string
 	)
 
 	flag.StringVar(&addr, "addr", ":8443", "Main server listen address")
@@ -126,6 +127,7 @@ func main() {
 	flag.StringVar(&defaultTunnelNamespace, "default-tunnel-namespace", "", "Default namespace when omitted by tunnel clients")
 	flag.BoolVar(&tunnelCreateServices, "tunnel-create-services", true, "Create per-tunnel Kubernetes Services/EndpointSlices/Endpoints for v3 tunnels")
 	flag.StringVar(&tunnelProxyAuthToken, "tunnel-proxy-auth-token", "", "Optional shared secret checked via X-Diverge-Proxy-Token on :8081 (or DIVERGE_TUNNEL_PROXY_TOKEN)")
+	flag.BoolVar(&tunnelProxyAuthResolverOnly, "tunnel-proxy-auth-resolver-only", false, "Check --tunnel-proxy-auth-token on PreviewResolverService only; allow data-plane tunnel requests on :8081 without it (or DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY)")
 	flag.StringVar(&tunnelProxyServiceAddr, "tunnel-proxy-service-addr", "", "Cluster-internal host:port of the tunnel proxy service returned to ConnectRPC callers (or DIVERGE_TUNNEL_PROXY_SERVICE_ADDR)")
 	flag.StringVar(&tunnelSharedPreviewOwners, "shared-preview-owners", "", "Comma-separated owner usernames onto whose disjoint multi-service previews other users may attach unforced")
 	flag.Parse()
@@ -162,6 +164,11 @@ func main() {
 		tunnelProxyAuthToken = os.Getenv("DIVERGE_TUNNEL_PROXY_TOKEN")
 	}
 	tunnelProxyAuthToken = strings.TrimSpace(tunnelProxyAuthToken)
+	if !explicitFlags["tunnel-proxy-auth-resolver-only"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY")); v != "" {
+			tunnelProxyAuthResolverOnly = strings.EqualFold(v, "true") || v == "1"
+		}
+	}
 	if !explicitFlags["tunnel-proxy-service-addr"] && tunnelProxyServiceAddr == "" {
 		tunnelProxyServiceAddr = os.Getenv("DIVERGE_TUNNEL_PROXY_SERVICE_ADDR")
 	}
@@ -432,6 +439,7 @@ func main() {
 			DefaultNamespace:        defaultTunnelNamespace,
 			CreatePerTunnelServices: &tunnelCreateServices,
 			ProxyAuthToken:          tunnelProxyAuthToken,
+			ProxyAuthResolverOnly:   tunnelProxyAuthResolverOnly,
 			ProxyServiceAddr:        tunnelProxyServiceAddr,
 			SharedPreviewOwners:     parsedSharedOwners,
 		},

@@ -50,6 +50,12 @@ spec:
         {{- if .Values.defaultNamespace }}
         - --default-namespace={{ .Values.defaultNamespace }}
         {{- end }}
+        {{- if .Values.server.enabled }}
+        - --tunnel-server-service={{ .Release.Namespace }}/{{ include "diverge.fullname" . }}-server
+        {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.service .Values.server.tunnelProxy.service.port }}
+        - --tunnel-proxy-port={{ .Values.server.tunnelProxy.service.port }}
+        {{- end }}
+        {{- end }}
         {{- if .Values.notifierProvider }}
         - --notifier-provider={{ .Values.notifierProvider }}
         {{- else if .Values.notifier }}

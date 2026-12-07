@@ -1837,3 +1837,131 @@ func TestGatewayRouter_Reconcile_PreviewGroupMemberKeepsHeader(t *testing.T) {
 		assert.NotContains(t, removes, "x-diverge-env", "a group member must receive the header so its downstream calls can carry it")
 	}
 }
+
+func TestGatewayRouter_Reconcile_TunnelHeaderInjection(t *testing.T) {
+	ctx := context.Background()
+
+	assertTunnelHeaders := func(t *testing.T, obj *unstructured.Unstructured, expectedEnv, expectedNS, expectedSvc string, wantRemove []string) {
+		t.Helper()
+		rules, found, err := unstructured.NestedSlice(obj.Object, "spec", "rules")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.NotEmpty(t, rules)
+
+		filters, found, err := unstructured.NestedSlice(rules[0].(map[string]interface{}), "filters")
+		require.NoError(t, err)
+		require.True(t, found)
+
+		var modifierCount int
+		for _, f := range filters {
+			fMap := f.(map[string]interface{})
+			if fMap["type"] != "RequestHeaderModifier" {
+				continue
+			}
+			modifierCount++
+			mod := fMap["requestHeaderModifier"].(map[string]interface{})
+			sets, _, _ := unstructured.NestedSlice(mod, "set")
+			gotSet := map[string]string{}
+			for _, item := range sets {
+				m := item.(map[string]interface{})
+				gotSet[m["name"].(string)] = m["value"].(string)
+			}
+			assert.Equal(t, map[string]string{
+				"X-Diverge-Env":       expectedEnv,
+				"X-Diverge-Namespace": expectedNS,
+				"X-Diverge-Service":   expectedSvc,
+			}, gotSet)
+
+			removes, _, _ := unstructured.NestedStringSlice(mod, "remove")
+			assert.Equal(t, wantRemove, removes)
+		}
+		assert.Equal(t, 1, modifierCount, "expected exactly one RequestHeaderModifier filter")
+	}
+
+	t.Run("standalone tunnel HTTPRoute sets headers without removing X-Diverge-Env", func(t *testing.T) {
+		c := fake.NewClientBuilder().Build()
+		r := &GatewayRouter{Client: c}
+		env := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "tun-web", Namespace: "apps"},
+			Spec: v1alpha1.EnvironmentSpec{
+				Deploy: v1alpha1.EnvironmentDeploy{ChangedServices: []string{"web"}},
+				Routing: v1alpha1.EnvironmentRouting{
+					HeaderKey:   "x-diverge-env",
+					HeaderValue: "alice",
+				},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					ServiceName: "web",
+					Port:        8080,
+					Tunnel:      true,
+				},
+			},
+		}
+		require.NoError(t, r.Reconcile(ctx, env))
+
+		httpRoute := &unstructured.Unstructured{}
+		httpRoute.SetAPIVersion("gateway.networking.k8s.io/v1")
+		httpRoute.SetKind("HTTPRoute")
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "tun-web-web", Namespace: "apps"}, httpRoute))
+		assertTunnelHeaders(t, httpRoute, "alice", "apps", "web", nil)
+
+		meshRoute := &unstructured.Unstructured{}
+		meshRoute.SetAPIVersion("gateway.networking.k8s.io/v1")
+		meshRoute.SetKind("HTTPRoute")
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "tun-web-web-mesh", Namespace: "apps"}, meshRoute))
+		assertTunnelHeaders(t, meshRoute, "alice", "apps", "web", nil)
+	})
+
+	t.Run("standalone tunnel HTTPRoute with custom headerKey combines set and remove in one filter", func(t *testing.T) {
+		c := fake.NewClientBuilder().Build()
+		r := &GatewayRouter{Client: c}
+		env := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "tun-custom", Namespace: "apps"},
+			Spec: v1alpha1.EnvironmentSpec{
+				Deploy: v1alpha1.EnvironmentDeploy{ChangedServices: []string{"web"}},
+				Routing: v1alpha1.EnvironmentRouting{
+					HeaderKey:   "x-preview-env",
+					HeaderValue: "alice",
+				},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					Port:   8080,
+					Tunnel: true,
+				},
+			},
+		}
+		require.NoError(t, r.Reconcile(ctx, env))
+
+		httpRoute := &unstructured.Unstructured{}
+		httpRoute.SetAPIVersion("gateway.networking.k8s.io/v1")
+		httpRoute.SetKind("HTTPRoute")
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "tun-custom-web", Namespace: "apps"}, httpRoute))
+		assertTunnelHeaders(t, httpRoute, "alice", "apps", "web", []string{"x-preview-env"})
+	})
+
+	t.Run("tunnel GRPCRoute sets headers", func(t *testing.T) {
+		c := fake.NewClientBuilder().Build()
+		r := &GatewayRouter{Client: c}
+		env := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "tun-grpc", Namespace: "apps"},
+			Spec: v1alpha1.EnvironmentSpec{
+				Deploy: v1alpha1.EnvironmentDeploy{ChangedServices: []string{"api"}},
+				Routing: v1alpha1.EnvironmentRouting{
+					HeaderKey:   "x-diverge-env",
+					HeaderValue: "alice",
+				},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					ServiceName: "api",
+					Port:        9090,
+					Protocol:    "grpc",
+					Tunnel:      true,
+				},
+			},
+		}
+		require.NoError(t, r.Reconcile(ctx, env))
+
+		grpcRoute := &unstructured.Unstructured{}
+		grpcRoute.SetAPIVersion("gateway.networking.k8s.io/v1")
+		grpcRoute.SetKind("GRPCRoute")
+		require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "tun-grpc-api", Namespace: "apps"}, grpcRoute))
+		assertTunnelHeaders(t, grpcRoute, "alice", "apps", "api", nil)
+	})
+}

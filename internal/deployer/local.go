@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	discoveryv1apply "k8s.io/client-go/applyconfigurations/discovery/v1"
 	metav1apply "k8s.io/client-go/applyconfigurations/meta/v1"
@@ -19,16 +23,31 @@ import (
 	"github.com/divergedev/diverge/api/v1alpha1"
 )
 
+const defaultTunnelProxyPort int32 = 8081
+
 var (
-	// ErrInvalidEndpoint ...
+	// ErrInvalidEndpoint indicates the local endpoint is not a valid IPv4 host:port.
 	ErrInvalidEndpoint = errors.New("invalid endpoint format: expected host:port")
-	// ErrMissingEndpoint ...
-	ErrMissingEndpoint = errors.New("local mode requires endpoint to be set")
+	// ErrMissingEndpoint indicates neither tunnel mode nor a static endpoint was configured.
+	ErrMissingEndpoint = errors.New("local mode requires endpoint or tunnel to be set")
+	// ErrTunnelServerNotConfigured indicates tunnel mode was requested without --tunnel-server-service.
+	ErrTunnelServerNotConfigured = errors.New("tunnel mode requires --tunnel-server-service to be configured")
+	// ErrNoTunnelServerEndpoints indicates no ready diverge-server pod IPs were found for the tunnel server service.
+	ErrNoTunnelServerEndpoints = errors.New("no ready tunnel server endpoints found")
 )
 
-// LocalDeployer represents the configuration or state for this type.
+// IsLocalEnvironment reports whether env uses local/tunnel mode rather than container workload deployment.
+func IsLocalEnvironment(env *v1alpha1.Environment) bool {
+	return env != nil && env.Spec.ServiceConfig != nil &&
+		(strings.TrimSpace(env.Spec.ServiceConfig.Endpoint) != "" || env.Spec.ServiceConfig.Tunnel)
+}
+
+// LocalDeployer provisions a ClusterIP Service and EndpointSlice for local or tunnel-backed previews.
 type LocalDeployer struct {
-	Client client.Client
+	Client              client.Client
+	APIReader           client.Reader
+	TunnelServerService types.NamespacedName
+	TunnelProxyPort     int32
 }
 
 func (d *LocalDeployer) targetNamespace(env *v1alpha1.Environment) string {
@@ -39,64 +58,189 @@ func (d *LocalDeployer) targetNamespace(env *v1alpha1.Environment) string {
 	return targetNS
 }
 
-// Deploy performs its designated operation.
+func localServiceName(env *v1alpha1.Environment) (svcName string, serviceLabel string) {
+	if env.Spec.ServiceConfig != nil {
+		if s := strings.TrimSpace(env.Spec.ServiceConfig.ServiceName); s != "" {
+			return v1alpha1.ServiceConfigServiceName(env.Name, s), s
+		}
+	}
+	if len(env.Spec.Deploy.ChangedServices) > 0 {
+		if s := strings.TrimSpace(env.Spec.Deploy.ChangedServices[0]); s != "" {
+			return v1alpha1.ServiceConfigServiceName(env.Name, s), s
+		}
+	}
+	return env.Name, ""
+}
+
+func (d *LocalDeployer) resolveTunnelEndpoints(ctx context.Context) ([]string, discoveryv1.AddressType, error) {
+	if strings.TrimSpace(d.TunnelServerService.Namespace) == "" || strings.TrimSpace(d.TunnelServerService.Name) == "" {
+		return nil, "", ErrTunnelServerNotConfigured
+	}
+
+	reader := client.Reader(d.Client)
+	if d.APIReader != nil {
+		reader = d.APIReader
+	}
+
+	var sliceList discoveryv1.EndpointSliceList
+	if err := reader.List(ctx, &sliceList,
+		client.InNamespace(d.TunnelServerService.Namespace),
+		client.MatchingLabels{discoveryv1.LabelServiceName: d.TunnelServerService.Name},
+	); err != nil {
+		return nil, "", fmt.Errorf("failed to list tunnel server endpointslices: %w", err)
+	}
+
+	ipv4Set := make(map[string]struct{})
+	ipv6Set := make(map[string]struct{})
+	for i := range sliceList.Items {
+		slice := &sliceList.Items[i]
+		for _, ep := range slice.Endpoints {
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			for _, addr := range ep.Addresses {
+				ip := net.ParseIP(strings.TrimSpace(addr))
+				if ip == nil {
+					continue
+				}
+				if ip.To4() != nil || slice.AddressType == discoveryv1.AddressTypeIPv4 {
+					ipv4Set[ip.String()] = struct{}{}
+				} else if slice.AddressType == discoveryv1.AddressTypeIPv6 {
+					ipv6Set[ip.String()] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if len(ipv4Set) > 0 {
+		addrs := make([]string, 0, len(ipv4Set))
+		for a := range ipv4Set {
+			addrs = append(addrs, a)
+		}
+		sort.Strings(addrs)
+		return addrs, discoveryv1.AddressTypeIPv4, nil
+	}
+	if len(ipv6Set) > 0 {
+		addrs := make([]string, 0, len(ipv6Set))
+		for a := range ipv6Set {
+			addrs = append(addrs, a)
+		}
+		sort.Strings(addrs)
+		return addrs, discoveryv1.AddressTypeIPv6, nil
+	}
+	return nil, "", ErrNoTunnelServerEndpoints
+}
+
+// Deploy creates or updates a ClusterIP Service and EndpointSlice backing a local or tunnel-backed Environment.
 func (d *LocalDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) error {
-	if env.Spec.ServiceConfig == nil || env.Spec.ServiceConfig.Endpoint == "" {
+	if env == nil || env.Spec.ServiceConfig == nil {
 		return ErrMissingEndpoint
 	}
 
+	cfg := env.Spec.ServiceConfig
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	if !cfg.Tunnel && endpoint == "" {
+		return ErrMissingEndpoint
+	}
+	if cfg.Tunnel && endpoint != "" {
+		return fmt.Errorf("%w: tunnel and endpoint are mutually exclusive", ErrInvalidEndpoint)
+	}
+
 	targetNS := d.targetNamespace(env)
-	svcName := env.Name // Using environment name as service name for preview config
+	svcName, serviceLabel := localServiceName(env)
 
-	host, portStr, err := net.SplitHostPort(env.Spec.ServiceConfig.Endpoint)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidEndpoint, err)
-	}
+	var (
+		addresses   []string
+		addressType discoveryv1.AddressType
+		svcPort     int32
+		targetPort  int32
+	)
 
-	if net.ParseIP(host).To4() == nil {
-		return fmt.Errorf("%w: invalid IPv4 address %q", ErrInvalidEndpoint, host)
+	if cfg.Tunnel {
+		var err error
+		addresses, addressType, err = d.resolveTunnelEndpoints(ctx)
+		if err != nil {
+			return err
+		}
+		targetPort = d.TunnelProxyPort
+		if targetPort <= 0 {
+			targetPort = defaultTunnelProxyPort
+		}
+		svcPort = cfg.Port
+		if svcPort <= 0 {
+			svcPort = 8080
+		}
+	} else {
+		host, portStr, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidEndpoint, err)
+		}
+		if net.ParseIP(host).To4() == nil {
+			return fmt.Errorf("%w: invalid IPv4 address %q", ErrInvalidEndpoint, host)
+		}
+		portNum, err := strconv.ParseInt(portStr, 10, 32)
+		if err != nil {
+			return fmt.Errorf("%w: invalid port %q: %v", ErrInvalidEndpoint, portStr, err)
+		}
+		if portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("%w: port must be between 1 and 65535", ErrInvalidEndpoint)
+		}
+		addresses = []string{host}
+		addressType = discoveryv1.AddressTypeIPv4
+		targetPort = int32(portNum)
+		svcPort = cfg.Port
+		if svcPort <= 0 {
+			svcPort = targetPort
+		}
 	}
-
-	portNum, err := strconv.ParseInt(portStr, 10, 32)
-	if err != nil {
-		return fmt.Errorf("%w: invalid port %q: %v", ErrInvalidEndpoint, portStr, err)
-	}
-	if portNum < 1 || portNum > 65535 {
-		return fmt.Errorf("%w: port must be between 1 and 65535", ErrInvalidEndpoint)
-	}
-	port := int32(portNum)
 
 	labels := map[string]string{
 		"divergedev.com/managed-by":  "diverge",
 		"divergedev.com/environment": env.Name,
 	}
+	if serviceLabel != "" {
+		labels["divergedev.com/service"] = serviceLabel
+	}
 
-	// Create or Update Headless Service
+	appProtocol := "http"
+	if strings.EqualFold(strings.TrimSpace(cfg.Protocol), "grpc") {
+		appProtocol = "kubernetes.io/h2c"
+	}
+
+	// Create or Update ClusterIP Service (Envoy/Istio Ambient/GAMMA route reliably to ClusterIP VIPs).
 	svcApply := corev1apply.Service(svcName, targetNS).
 		WithLabels(labels).
 		WithSpec(corev1apply.ServiceSpec().
 			WithType(corev1.ServiceTypeClusterIP).
-			WithClusterIP(corev1.ClusterIPNone).
-			WithPorts(corev1apply.ServicePort().WithName("http").WithPort(port)))
+			WithPorts(corev1apply.ServicePort().
+				WithName("http").
+				WithProtocol(corev1.ProtocolTCP).
+				WithPort(svcPort).
+				WithTargetPort(intstr.FromInt32(targetPort)).
+				WithAppProtocol(appProtocol)))
 
-	err = d.Client.Apply(ctx, svcApply, client.FieldOwner("diverge"), client.ForceOwnership)
-	if err != nil {
-		return fmt.Errorf("failed to apply headless service: %w", err)
+	if err := d.Client.Apply(ctx, svcApply, client.FieldOwner("diverge"), client.ForceOwnership); err != nil {
+		return fmt.Errorf("failed to apply local service: %w", err)
 	}
 
-	// Create or Update EndpointSlice
-	isReady := true
-	epsLabels := make(map[string]string)
+	// Fetch the Service UID so the EndpointSlice is garbage-collected with it.
+	var actualSvc corev1.Service
+	if err := d.Client.Get(ctx, client.ObjectKey{Name: svcName, Namespace: targetNS}, &actualSvc); err != nil {
+		return fmt.Errorf("failed to get local service to set owner reference: %w", err)
+	}
+
+	epsLabels := make(map[string]string, len(labels)+2)
 	for k, v := range labels {
 		epsLabels[k] = v
 	}
 	epsLabels["endpointslice.kubernetes.io/managed-by"] = "diverge"
-	epsLabels["kubernetes.io/service-name"] = svcName
+	epsLabels[discoveryv1.LabelServiceName] = svcName
 
-	// To set the owner reference properly, we need the UID of the created service.
-	var actualSvc corev1.Service
-	if err := d.Client.Get(ctx, client.ObjectKey{Name: svcName, Namespace: targetNS}, &actualSvc); err != nil {
-		return fmt.Errorf("failed to get headless service to set owner reference: %w", err)
+	epApplyConfigs := make([]*discoveryv1apply.EndpointApplyConfiguration, 0, len(addresses))
+	for _, addr := range addresses {
+		epApplyConfigs = append(epApplyConfigs, discoveryv1apply.Endpoint().
+			WithAddresses(addr).
+			WithConditions(discoveryv1apply.EndpointConditions().WithReady(true)))
 	}
 
 	epsApply := discoveryv1apply.EndpointSlice(svcName, targetNS).
@@ -106,11 +250,12 @@ func (d *LocalDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) e
 			WithKind("Service").
 			WithName(svcName).
 			WithUID(actualSvc.UID)).
-		WithAddressType(discoveryv1.AddressTypeIPv4).
-		WithEndpoints(discoveryv1apply.Endpoint().
-			WithAddresses(host).
-			WithConditions(discoveryv1apply.EndpointConditions().WithReady(isReady))).
-		WithPorts(discoveryv1apply.EndpointPort().WithPort(port))
+		WithAddressType(addressType).
+		WithEndpoints(epApplyConfigs...).
+		WithPorts(discoveryv1apply.EndpointPort().
+			WithName("http").
+			WithProtocol(corev1.ProtocolTCP).
+			WithPort(targetPort))
 
 	if err := d.Client.Apply(ctx, epsApply, client.FieldOwner("diverge"), client.ForceOwnership); err != nil {
 		return fmt.Errorf("failed to apply endpointslice: %w", err)
@@ -119,10 +264,10 @@ func (d *LocalDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) e
 	return nil
 }
 
-// Teardown performs its designated operation.
+// Teardown removes the local EndpointSlice and Service created for env.
 func (d *LocalDeployer) Teardown(ctx context.Context, env *v1alpha1.Environment) error {
 	targetNS := d.targetNamespace(env)
-	svcName := env.Name
+	svcName, _ := localServiceName(env)
 
 	eps := &discoveryv1.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
@@ -141,39 +286,64 @@ func (d *LocalDeployer) Teardown(ctx context.Context, env *v1alpha1.Environment)
 		},
 	}
 	if err := d.Client.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete headless service: %w", err)
+		return fmt.Errorf("failed to delete local service: %w", err)
 	}
 
 	return nil
 }
 
-// Status performs its designated operation.
+// Status reports the EndpointSlice/Service readiness for env, returning an empty slice once deleted during teardown.
 func (d *LocalDeployer) Status(ctx context.Context, env *v1alpha1.Environment) ([]ServiceStatus, error) {
 	targetNS := d.targetNamespace(env)
-	svcName := env.Name
+	svcName, serviceLabel := localServiceName(env)
+	serviceField := serviceLabel
+	if serviceField == "" {
+		serviceField = svcName
+	}
 
 	eps := &discoveryv1.EndpointSlice{}
-	err := d.Client.Get(ctx, client.ObjectKey{Name: svcName, Namespace: targetNS}, eps)
+	epsErr := d.Client.Get(ctx, client.ObjectKey{Name: svcName, Namespace: targetNS}, eps)
+
+	if !env.DeletionTimestamp.IsZero() {
+		if epsErr != nil && !apierrors.IsNotFound(epsErr) {
+			return nil, fmt.Errorf("failed to get endpointslice status: %w", epsErr)
+		}
+		svc := &corev1.Service{}
+		svcErr := d.Client.Get(ctx, client.ObjectKey{Name: svcName, Namespace: targetNS}, svc)
+		if svcErr != nil && !apierrors.IsNotFound(svcErr) {
+			return nil, fmt.Errorf("failed to get service status: %w", svcErr)
+		}
+		if apierrors.IsNotFound(epsErr) && apierrors.IsNotFound(svcErr) {
+			return nil, nil
+		}
+		return []ServiceStatus{{
+			Name:       svcName,
+			Service:    serviceField,
+			SyncStatus: "Applied",
+			Health:     "Terminating",
+		}}, nil
+	}
 
 	status := ServiceStatus{
 		Name:       svcName,
-		Service:    svcName, // The Diverge service name
+		Service:    serviceField,
 		SyncStatus: "Applied",
 	}
 
-	if err != nil {
-		if apierrors.IsNotFound(err) {
+	if epsErr != nil {
+		if apierrors.IsNotFound(epsErr) {
 			status.Health = "Missing"
 			return []ServiceStatus{status}, nil
 		}
-		return nil, fmt.Errorf("failed to get endpointslice status: %w", err)
+		return nil, fmt.Errorf("failed to get endpointslice status: %w", epsErr)
 	}
 
-	if len(eps.Endpoints) > 0 && eps.Endpoints[0].Conditions.Ready != nil && *eps.Endpoints[0].Conditions.Ready {
-		status.Health = "Healthy"
-	} else {
-		status.Health = "Missing" // Or some other degraded state
+	for _, ep := range eps.Endpoints {
+		if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+			status.Health = "Healthy"
+			return []ServiceStatus{status}, nil
+		}
 	}
-
+	status.Health = "Missing"
 	return []ServiceStatus{status}, nil
 }
