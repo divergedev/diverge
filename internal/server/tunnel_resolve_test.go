@@ -858,22 +858,34 @@ func TestTunnelManager_PrometheusMetrics(t *testing.T) {
 	_ = respBadNS.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, respBadNS.StatusCode)
 
-	assert.Equal(t, baseReqOK+1, testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("ns-metrics", "200")))
-	assert.Equal(t, baseReqBad+1, testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("unknown", "400")))
-	assert.Greater(t, testutil.CollectAndCount(tunnelRequestDuration), 0)
-
-	// Check histogram sample count recorded in gathered Registry
-	families, err := crmetrics.Registry.Gather()
-	require.NoError(t, err)
-	var durationSamples uint64
-	for _, mf := range families {
-		if mf.GetName() == "diverge_server_tunnel_request_duration_seconds" && len(mf.Metric) > 0 {
-			durationSamples = mf.Metric[0].Histogram.GetSampleCount()
+	require.Eventually(t, func() bool {
+		if testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("ns-metrics", "200")) != baseReqOK+1 {
+			return false
 		}
-	}
-	assert.GreaterOrEqual(t, durationSamples, uint64(2))
+		if testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("unknown", "400")) != baseReqBad+1 {
+			return false
+		}
+		if testutil.CollectAndCount(tunnelRequestDuration) == 0 {
+			return false
+		}
+		families, gatherErr := crmetrics.Registry.Gather()
+		if gatherErr != nil {
+			return false
+		}
+		for _, mf := range families {
+			if mf.GetName() == "diverge_server_tunnel_request_duration_seconds" && len(mf.Metric) > 0 {
+				return mf.Metric[0].Histogram.GetSampleCount() >= 2
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
 
 	// ResolvePreview metrics: hit, miss, invalid_argument, permission_denied
+	baseHit := testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("hit"))
+	baseMiss := testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("miss"))
+	baseInvalid := testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("invalid_argument"))
+	baseDenied := testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("permission_denied"))
+
 	_, err = resolveClient.ResolvePreview(ctx2, connect.NewRequest(&pb.ResolvePreviewRequest{
 		PreviewId: "m-prev",
 		Namespace: "ns-metrics",
@@ -892,10 +904,12 @@ func TestTunnelManager_PrometheusMetrics(t *testing.T) {
 		Namespace: "kube-system",
 	}))
 
-	assert.Equal(t, float64(1), testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("hit")))
-	assert.Equal(t, float64(1), testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("miss")))
-	assert.Equal(t, float64(1), testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("invalid_argument")))
-	assert.Equal(t, float64(1), testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("permission_denied")))
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("hit")) == baseHit+1 &&
+			testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("miss")) == baseMiss+1 &&
+			testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("invalid_argument")) == baseInvalid+1 &&
+			testutil.ToFloat64(resolveRequestsTotal.WithLabelValues("permission_denied")) == baseDenied+1
+	}, 2*time.Second, 10*time.Millisecond)
 
 	// Shutdown decrements active gauge to 0
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)

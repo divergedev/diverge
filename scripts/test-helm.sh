@@ -157,6 +157,47 @@ if helm template diverge charts/diverge/ | grep -q 'DIVERGE_NOTIFIER_TOKEN'; the
   exit 1
 fi
 
+echo '=== Helm template (tunnel proxy, resolver-only auth, and dedicated resolver port/service) ==='
+tunnel_default=$(helm template diverge charts/diverge/ --set server.enabled=true)
+if ! grep -q -- '--tunnel-server-service=default/diverge-server' <<< "$tunnel_default"; then
+  echo 'FAIL: Expected --tunnel-server-service=default/diverge-server in controller deployment'
+  exit 1
+fi
+if ! grep -q -- '--tunnel-proxy-port=8081' <<< "$tunnel_default"; then
+  echo 'FAIL: Expected --tunnel-proxy-port=8081 in controller deployment'
+  exit 1
+fi
+if grep -q 'DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY' <<< "$tunnel_default"; then
+  echo 'FAIL: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY should not render by default'
+  exit 1
+fi
+if grep -q -- '--resolver-port' <<< "$tunnel_default" || grep -q 'name: diverge-resolver' <<< "$tunnel_default"; then
+  echo 'FAIL: Dedicated resolver port/service should not render when resolverService.enabled=false'
+  exit 1
+fi
+
+tunnel_custom=$(helm template diverge charts/diverge/ \
+  --namespace diverge-system \
+  --set server.enabled=true \
+  --set server.tunnelProxy.service.port=18081 \
+  --set server.tunnelProxy.authTokenResolverOnly=true \
+  --set server.tunnelProxy.resolverService.enabled=true \
+  --set server.tunnelProxy.resolverService.port=18082)
+for expected in \
+  '--tunnel-server-service=diverge-system/diverge-server' \
+  '--tunnel-proxy-port=18081' \
+  'name: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY' \
+  '--resolver-port=18082' \
+  'containerPort: 18082' \
+  'name: diverge-resolver' \
+  'port: 18082' \
+  'targetPort: http-resolver'; do
+  if ! grep -qF -- "$expected" <<< "$tunnel_custom"; then
+    echo "FAIL: Expected '$expected' in tunnel/resolver helm output"
+    exit 1
+  fi
+done
+
 echo '✅ All Helm tests passed'
 
 

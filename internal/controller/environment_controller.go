@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -12,6 +13,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -293,6 +295,102 @@ func (r *EnvironmentReconciler) mapTunnelServerEndpointSliceToEnvironments(ctx c
 	return reqs
 }
 
+func isTunnelLeaseObject(obj client.Object) bool {
+	if obj == nil {
+		return false
+	}
+	labels := obj.GetLabels()
+	if labels["divergedev.com/tunnel"] != "true" {
+		return false
+	}
+	name := obj.GetName()
+	return strings.HasPrefix(name, "diverge-tunnel-lease-") || strings.HasPrefix(name, "diverge-tlease-")
+}
+
+func leaseHolderIdentity(lease *coordinationv1.Lease) string {
+	if lease == nil || lease.Spec.HolderIdentity == nil {
+		return ""
+	}
+	return *lease.Spec.HolderIdentity
+}
+
+func tunnelLeasePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return isTunnelLeaseObject(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isTunnelLeaseObject(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return isTunnelLeaseObject(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldMatch := isTunnelLeaseObject(e.ObjectOld)
+			newMatch := isTunnelLeaseObject(e.ObjectNew)
+			if !oldMatch && !newMatch {
+				return false
+			}
+			if oldMatch != newMatch {
+				return true
+			}
+			oldLease, ok1 := e.ObjectOld.(*coordinationv1.Lease)
+			newLease, ok2 := e.ObjectNew.(*coordinationv1.Lease)
+			if !ok1 || !ok2 {
+				return true
+			}
+			if leaseHolderIdentity(oldLease) != leaseHolderIdentity(newLease) {
+				return true
+			}
+			if oldLease.DeletionTimestamp.IsZero() != newLease.DeletionTimestamp.IsZero() {
+				return true
+			}
+			return oldLease.Labels["divergedev.com/preview-id"] != newLease.Labels["divergedev.com/preview-id"] ||
+				oldLease.Labels["divergedev.com/service"] != newLease.Labels["divergedev.com/service"]
+		},
+	}
+}
+
+func (r *EnvironmentReconciler) mapTunnelLeaseToEnvironments(ctx context.Context, obj client.Object) []ctrl.Request {
+	if !isTunnelLeaseObject(obj) || r.TunnelServerService.Namespace == "" || r.TunnelServerService.Name == "" {
+		return nil
+	}
+
+	var envList divergeiov1alpha1.EnvironmentList
+	if err := r.List(ctx, &envList); err != nil {
+		return nil
+	}
+
+	leaseNS := obj.GetNamespace()
+	leaseName := obj.GetName()
+	leaseLabels := obj.GetLabels()
+	leasePreview := leaseLabels["divergedev.com/preview-id"]
+	leaseService := leaseLabels["divergedev.com/service"]
+
+	var reqs []ctrl.Request
+	for i := range envList.Items {
+		env := &envList.Items[i]
+		if !env.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if env.Spec.ServiceConfig == nil || !env.Spec.ServiceConfig.Tunnel {
+			continue
+		}
+		targetNS, headerValue, serviceLabel := deployer.EnvironmentTunnelKey(env)
+		if targetNS != leaseNS {
+			continue
+		}
+		if leasePreview != "" {
+			if leasePreview != headerValue || leaseService != serviceLabel {
+				continue
+			}
+		} else if deployer.TunnelLeaseName(headerValue, serviceLabel) != leaseName {
+			continue
+		}
+		reqs = append(reqs, ctrl.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: env.Namespace,
+				Name:      env.Name,
+			},
+		})
+	}
+	return reqs
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil && mgr != nil {
@@ -327,6 +425,8 @@ func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				DeleteFunc:  func(e event.DeleteEvent) bool { return matchesTunnelServer(e.Object) },
 				GenericFunc: func(e event.GenericEvent) bool { return matchesTunnelServer(e.Object) },
 			}))
+		b = b.Watches(&coordinationv1.Lease{}, handler.EnqueueRequestsFromMapFunc(r.mapTunnelLeaseToEnvironments),
+			builder.WithPredicates(tunnelLeasePredicate()))
 	}
 
 	return b.Complete(r)

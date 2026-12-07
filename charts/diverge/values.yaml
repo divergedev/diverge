@@ -308,6 +308,11 @@ server:
       enabled: false
       port: 8081
       appProtocol: "http"
+    resolverService:
+      # -- Expose PreviewResolverService on a dedicated port & Service (disables PreviewResolverService on :8081)
+      enabled: false
+      port: 8082
+      appProtocol: "http"
   metrics:
     serviceMonitor:
       enabled: false

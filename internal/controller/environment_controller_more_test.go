@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -17,9 +18,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8sevents "k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"errors"
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
@@ -466,4 +469,141 @@ func TestMapTunnelServerEndpointSliceToEnvironments(t *testing.T) {
 		},
 	}
 	assert.Empty(t, r.mapTunnelServerEndpointSliceToEnvironments(context.Background(), otherNamespaceSlice))
+}
+
+func TestMapTunnelLeaseToEnvironments(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+	require.NoError(t, coordinationv1.AddToScheme(scheme))
+
+	now := metav1.Now()
+	envMatching := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-42-api", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Routing:       divergeiov1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Tunnel: true},
+		},
+	}
+	envOtherService := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-42-web", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Routing:       divergeiov1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "web", Port: 8080, Tunnel: true},
+		},
+	}
+	envDeleting := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pr-42-del",
+			Namespace:         "apps",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{environmentFinalizer},
+		},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Routing:       divergeiov1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Tunnel: true},
+		},
+	}
+	envCreateNS := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-99", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Deploy:        divergeiov1alpha1.EnvironmentDeploy{Namespace: "create"},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{Port: 8080, Tunnel: true},
+		},
+	}
+	envNonTunnel := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-42-img", Namespace: "apps"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Routing:       divergeiov1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{ServiceName: "api", Port: 8080, Image: "img:1"},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envMatching, envOtherService, envDeleting, envCreateNS, envNonTunnel).Build()
+	r := &EnvironmentReconciler{
+		Client:              c,
+		TunnelServerService: types.NamespacedName{Namespace: "diverge-system", Name: "diverge-server"},
+	}
+
+	namedLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deployer.TunnelLeaseName("pr-42", "api"),
+			Namespace: "apps",
+			Labels: map[string]string{
+				"divergedev.com/tunnel":     "true",
+				"divergedev.com/preview-id": "pr-42",
+				"divergedev.com/service":    "api",
+			},
+		},
+	}
+	reqs := r.mapTunnelLeaseToEnvironments(context.Background(), namedLease)
+	assert.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "pr-42-api"}}}, reqs)
+
+	unnamedCreateNSLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deployer.TunnelLeaseName("pr-99", ""),
+			Namespace: envCreateNS.PreviewNamespace(),
+			Labels: map[string]string{
+				"divergedev.com/tunnel":     "true",
+				"divergedev.com/preview-id": "pr-99",
+			},
+		},
+	}
+	reqs = r.mapTunnelLeaseToEnvironments(context.Background(), unnamedCreateNSLease)
+	assert.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "pr-99"}}}, reqs)
+
+	// Non-tunnel lease (e.g. controller leader-election lease) is ignored.
+	leaderLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "diverge-controller-leader-election",
+			Namespace: "apps",
+		},
+	}
+	assert.Empty(t, r.mapTunnelLeaseToEnvironments(context.Background(), leaderLease))
+
+	// Unconfigured TunnelServerService returns nil.
+	rNoSvc := &EnvironmentReconciler{Client: c}
+	assert.Empty(t, rNoSvc.mapTunnelLeaseToEnvironments(context.Background(), namedLease))
+}
+
+func TestTunnelLeasePredicate(t *testing.T) {
+	pred := tunnelLeasePredicate()
+	baseTime := metav1.NewMicroTime(time.Now())
+	laterTime := metav1.NewMicroTime(time.Now().Add(15 * time.Second))
+
+	tunnelLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deployer.TunnelLeaseName("pr-42", "api"),
+			Namespace: "apps",
+			Labels: map[string]string{
+				"divergedev.com/tunnel":     "true",
+				"divergedev.com/preview-id": "pr-42",
+				"divergedev.com/service":    "api",
+			},
+		},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity: ptr.To("diverge-server-0:tun-1"),
+			RenewTime:      &baseTime,
+		},
+	}
+	otherLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "leader-lock",
+			Namespace: "diverge-system",
+		},
+	}
+
+	assert.True(t, pred.Create(event.CreateEvent{Object: tunnelLease}))
+	assert.False(t, pred.Create(event.CreateEvent{Object: otherLease}))
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: tunnelLease}))
+	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherLease}))
+
+	// Routine RenewTime-only heartbeat update does not trigger re-reconcile.
+	renewOnly := tunnelLease.DeepCopy()
+	renewOnly.Spec.RenewTime = &laterTime
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: tunnelLease, ObjectNew: renewOnly}))
+
+	// HolderIdentity move to another pod triggers re-reconcile.
+	movedPod := tunnelLease.DeepCopy()
+	movedPod.Spec.HolderIdentity = ptr.To("diverge-server-1:tun-2")
+	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: tunnelLease, ObjectNew: movedPod}))
 }

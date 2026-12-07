@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -87,6 +89,7 @@ func main() {
 		tunnelProxyAuthResolverOnly bool
 		tunnelProxyServiceAddr      string
 		tunnelSharedPreviewOwners   string
+		resolverPort                int
 	)
 
 	flag.StringVar(&addr, "addr", ":8443", "Main server listen address")
@@ -130,6 +133,7 @@ func main() {
 	flag.BoolVar(&tunnelProxyAuthResolverOnly, "tunnel-proxy-auth-resolver-only", false, "Check --tunnel-proxy-auth-token on PreviewResolverService only; allow data-plane tunnel requests on :8081 without it (or DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY)")
 	flag.StringVar(&tunnelProxyServiceAddr, "tunnel-proxy-service-addr", "", "Cluster-internal host:port of the tunnel proxy service returned to ConnectRPC callers (or DIVERGE_TUNNEL_PROXY_SERVICE_ADDR)")
 	flag.StringVar(&tunnelSharedPreviewOwners, "shared-preview-owners", "", "Comma-separated owner usernames onto whose disjoint multi-service previews other users may attach unforced")
+	flag.IntVar(&resolverPort, "resolver-port", 0, "Dedicated port for PreviewResolverService (0 = share :8081 tunnel proxy port; or DIVERGE_RESOLVER_PORT)")
 	flag.Parse()
 
 	explicitFlags := make(map[string]bool)
@@ -176,6 +180,17 @@ func main() {
 	if !explicitFlags["shared-preview-owners"] && tunnelSharedPreviewOwners == "" {
 		tunnelSharedPreviewOwners = os.Getenv("DIVERGE_SHARED_PREVIEW_OWNERS")
 	}
+	var resolverPortEnvErr error
+	if !explicitFlags["resolver-port"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_RESOLVER_PORT")); v != "" {
+			parsed, parseErr := strconv.Atoi(v)
+			if parseErr != nil {
+				resolverPortEnvErr = fmt.Errorf("invalid DIVERGE_RESOLVER_PORT %q: %w", v, parseErr)
+			} else {
+				resolverPort = parsed
+			}
+		}
+	}
 
 	// Structured logger
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -196,10 +211,20 @@ func main() {
 	logger.Info("starting diverge-server",
 		"addr", addr,
 		"metrics_addr", metricsAddr,
+		"resolver_port", resolverPort,
 		"token_cache_ttl", tokenCacheTTL,
 		"max_streams", maxStreams,
 		"max_streams_per_user", maxStreamsPerUser,
 	)
+
+	if resolverPortEnvErr != nil {
+		logger.Error("invalid resolver port", "error", resolverPortEnvErr)
+		os.Exit(1)
+	}
+	if err := validateResolverPort(resolverPort, addr, metricsAddr); err != nil {
+		logger.Error("invalid resolver port", "error", err, "resolver_port", resolverPort)
+		os.Exit(1)
+	}
 
 	// Validate stream limits
 	if maxStreamsPerUser <= 0 || maxStreamsPerUser > maxStreams {
@@ -440,6 +465,7 @@ func main() {
 			CreatePerTunnelServices: &tunnelCreateServices,
 			ProxyAuthToken:          tunnelProxyAuthToken,
 			ProxyAuthResolverOnly:   tunnelProxyAuthResolverOnly,
+			DedicatedResolverPort:   resolverPort > 0,
 			ProxyServiceAddr:        tunnelProxyServiceAddr,
 			SharedPreviewOwners:     parsedSharedOwners,
 		},
@@ -542,6 +568,11 @@ func main() {
 	// Start tunnel proxy server on dedicated port (no auth, cluster-internal)
 	tunnelProxySrv := server.NewTunnelProxyServer(tunnelMgr, server.TunnelProxyPort, logger)
 
+	var resolverSrv *http.Server
+	if resolverPort > 0 {
+		resolverSrv = server.NewResolverServer(tunnelMgr, resolverPort, logger)
+	}
+
 	// Use errgroup to tie server lifecycles together
 	g, gCtx := errgroup.WithContext(ctx)
 
@@ -579,6 +610,17 @@ func main() {
 		return nil
 	})
 
+	// Start dedicated PreviewResolverService server if configured
+	if resolverSrv != nil {
+		g.Go(func() error {
+			logger.Info("resolver server listening", "port", resolverPort)
+			if err := resolverSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				return fmt.Errorf("resolver server listen failed: %w", err)
+			}
+			return nil
+		})
+	}
+
 	// Graceful shutdown goroutine
 	g.Go(func() error {
 		<-gCtx.Done()
@@ -599,6 +641,9 @@ func main() {
 		// 2. Drain HTTP servers concurrently (sends GOAWAY, waits for handlers)
 		var shutdownWg sync.WaitGroup
 		servers := []*http.Server{mainSrv, metricsSrv, tunnelProxySrv}
+		if resolverSrv != nil {
+			servers = append(servers, resolverSrv)
+		}
 		for _, srv := range servers {
 			shutdownWg.Add(1)
 			go func(s *http.Server) {
@@ -710,4 +755,32 @@ func resolveGCNamespaces(parsedTunnelNamespaces []string, defaultNamespace, watc
 		gcNamespaces = append(gcNamespaces, def)
 	}
 	return gcNamespaces
+}
+
+func validateResolverPort(resolverPort int, addr, metricsAddr string) error {
+	if resolverPort == 0 {
+		return nil
+	}
+	if resolverPort < 1 || resolverPort > 65535 {
+		return fmt.Errorf("--resolver-port must be 0 or between 1 and 65535, got %d", resolverPort)
+	}
+	if resolverPort == server.TunnelProxyPort {
+		return fmt.Errorf("--resolver-port %d conflicts with tunnel proxy port %d", resolverPort, server.TunnelProxyPort)
+	}
+	for _, entry := range []struct {
+		flag string
+		val  string
+	}{
+		{flag: "--addr", val: addr},
+		{flag: "--metrics-addr", val: metricsAddr},
+	} {
+		_, portStr, err := net.SplitHostPort(strings.TrimSpace(entry.val))
+		if err != nil {
+			continue
+		}
+		if p, parseErr := strconv.Atoi(portStr); parseErr == nil && p == resolverPort {
+			return fmt.Errorf("--resolver-port %d conflicts with %s (%s)", resolverPort, entry.flag, entry.val)
+		}
+	}
+	return nil
 }

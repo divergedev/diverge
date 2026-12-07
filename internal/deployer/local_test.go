@@ -4,12 +4,15 @@ import (
 	"context"
 	stderrors "errors"
 	"testing"
+	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	k8sptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -335,6 +338,309 @@ func TestLocalDeployer_TunnelMode(t *testing.T) {
 		err := d.Deploy(context.Background(), env)
 		if !stderrors.Is(err, ErrInvalidEndpoint) {
 			t.Fatalf("Expected ErrInvalidEndpoint, got %v", err)
+		}
+	})
+}
+
+func TestLocalDeployer_TunnelMode_HALeaseTargeting(t *testing.T) {
+	ready := true
+	notReady := false
+
+	haServerSlice := func() *discoveryv1.EndpointSlice {
+		return &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "diverge-server-ha",
+				Namespace: "diverge-system",
+				Labels: map[string]string{
+					discoveryv1.LabelServiceName: "diverge-server",
+				},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{
+				{
+					Addresses:  []string{"10.0.0.1"},
+					Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+					TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "diverge-server-0"},
+				},
+				{
+					Addresses:  []string{"10.0.0.2"},
+					Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+					TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "diverge-server-1"},
+				},
+				{
+					Addresses:  []string{"10.0.0.3"},
+					Conditions: discoveryv1.EndpointConditions{Ready: &notReady},
+					TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "diverge-server-2"},
+				},
+			},
+		}
+	}
+
+	t.Run("routes exclusively to active lease holder pod and updates on failover", func(t *testing.T) {
+		now := metav1.NewMicroTime(time.Now())
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      TunnelLeaseName("pr-42", "api"),
+				Namespace: "apps",
+				Labels: map[string]string{
+					"divergedev.com/tunnel":     "true",
+					"divergedev.com/preview-id": "pr-42",
+					"divergedev.com/service":    "api",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity:       k8sptr.To("diverge-server-1:tun-111"),
+				LeaseDurationSeconds: k8sptr.To(int32(60)),
+				RenewTime:            &now,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithObjects(haServerSlice(), lease).WithInterceptorFuncs(withApplyMock()).Build()
+		d := &LocalDeployer{
+			Client:              c,
+			APIReader:           c,
+			TunnelServerService: types.NamespacedName{Namespace: "diverge-system", Name: "diverge-server"},
+			TunnelProxyPort:     8081,
+		}
+		env := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-pr-42", Namespace: "apps"},
+			Spec: v1alpha1.EnvironmentSpec{
+				Routing: v1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					ServiceName: "api",
+					Port:        8080,
+					Tunnel:      true,
+				},
+			},
+		}
+
+		if err := d.Deploy(context.Background(), env); err != nil {
+			t.Fatalf("Deploy failed: %v", err)
+		}
+
+		eps := &discoveryv1.EndpointSlice{}
+		if err := c.Get(context.Background(), client.ObjectKey{Name: "env-pr-42-api", Namespace: "apps"}, eps); err != nil {
+			t.Fatalf("Get endpointslice failed: %v", err)
+		}
+		if len(eps.Endpoints) != 1 || eps.Endpoints[0].Addresses[0] != "10.0.0.2" {
+			t.Fatalf("Expected exclusive endpoint [10.0.0.2], got %+v", eps.Endpoints)
+		}
+
+		// Simulate tunnel reconnecting to diverge-server-0.
+		lease.Spec.HolderIdentity = k8sptr.To("diverge-server-0:tun-222")
+		if err := c.Update(context.Background(), lease); err != nil {
+			t.Fatalf("Update lease failed: %v", err)
+		}
+		if err := d.Deploy(context.Background(), env); err != nil {
+			t.Fatalf("Deploy after failover failed: %v", err)
+		}
+		if err := c.Get(context.Background(), client.ObjectKey{Name: "env-pr-42-api", Namespace: "apps"}, eps); err != nil {
+			t.Fatalf("Get endpointslice after failover failed: %v", err)
+		}
+		if len(eps.Endpoints) != 1 || eps.Endpoints[0].Addresses[0] != "10.0.0.1" {
+			t.Fatalf("Expected exclusive endpoint [10.0.0.1] after failover, got %+v", eps.Endpoints)
+		}
+	})
+
+	t.Run("matches unnamed tunnel lease using env.Name fallback and created preview namespace", func(t *testing.T) {
+		now := metav1.NewMicroTime(time.Now())
+		env := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "pr-99", Namespace: "apps"},
+			Spec: v1alpha1.EnvironmentSpec{
+				Deploy: v1alpha1.EnvironmentDeploy{Namespace: "create"},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					Port:   8080,
+					Tunnel: true,
+				},
+			},
+		}
+		targetNS := env.PreviewNamespace()
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      TunnelLeaseName("pr-99", ""),
+				Namespace: targetNS,
+				Labels: map[string]string{
+					"divergedev.com/tunnel":     "true",
+					"divergedev.com/preview-id": "pr-99",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity:       k8sptr.To("diverge-server-0:tun-unnamed"),
+				LeaseDurationSeconds: k8sptr.To(int32(60)),
+				RenewTime:            &now,
+			},
+		}
+
+		c := fake.NewClientBuilder().WithObjects(haServerSlice(), lease).WithInterceptorFuncs(withApplyMock()).Build()
+		d := &LocalDeployer{
+			Client:              c,
+			APIReader:           c,
+			TunnelServerService: types.NamespacedName{Namespace: "diverge-system", Name: "diverge-server"},
+		}
+		if err := d.Deploy(context.Background(), env); err != nil {
+			t.Fatalf("Deploy failed: %v", err)
+		}
+
+		eps := &discoveryv1.EndpointSlice{}
+		if err := c.Get(context.Background(), client.ObjectKey{Name: "pr-99", Namespace: targetNS}, eps); err != nil {
+			t.Fatalf("Get endpointslice failed: %v", err)
+		}
+		if len(eps.Endpoints) != 1 || eps.Endpoints[0].Addresses[0] != "10.0.0.1" {
+			t.Fatalf("Expected exclusive endpoint [10.0.0.1], got %+v", eps.Endpoints)
+		}
+	})
+
+	t.Run("falls back to all ready endpoints when lease is expired, pod not ready, or holder malformed", func(t *testing.T) {
+		now := time.Now()
+		expiredRenew := metav1.NewMicroTime(now.Add(-120 * time.Second))
+		freshRenew := metav1.NewMicroTime(now)
+
+		cases := []struct {
+			name  string
+			lease *coordinationv1.Lease
+		}{
+			{
+				name: "expired lease",
+				lease: &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      TunnelLeaseName("pr-42", "api"),
+						Namespace: "apps",
+						Labels: map[string]string{
+							"divergedev.com/tunnel":     "true",
+							"divergedev.com/preview-id": "pr-42",
+							"divergedev.com/service":    "api",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       k8sptr.To("diverge-server-1:tun-expired"),
+						LeaseDurationSeconds: k8sptr.To(int32(60)),
+						RenewTime:            &expiredRenew,
+					},
+				},
+			},
+			{
+				name: "holder pod not ready in EndpointSlice",
+				lease: &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      TunnelLeaseName("pr-42", "api"),
+						Namespace: "apps",
+						Labels: map[string]string{
+							"divergedev.com/tunnel":     "true",
+							"divergedev.com/preview-id": "pr-42",
+							"divergedev.com/service":    "api",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       k8sptr.To("diverge-server-2:tun-notready"),
+						LeaseDurationSeconds: k8sptr.To(int32(60)),
+						RenewTime:            &freshRenew,
+					},
+				},
+			},
+			{
+				name: "holder pod absent from EndpointSlice",
+				lease: &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      TunnelLeaseName("pr-42", "api"),
+						Namespace: "apps",
+						Labels: map[string]string{
+							"divergedev.com/tunnel":     "true",
+							"divergedev.com/preview-id": "pr-42",
+							"divergedev.com/service":    "api",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       k8sptr.To("diverge-server-99:tun-gone"),
+						LeaseDurationSeconds: k8sptr.To(int32(60)),
+						RenewTime:            &freshRenew,
+					},
+				},
+			},
+			{
+				name: "malformed holderIdentity without tunnelID",
+				lease: &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      TunnelLeaseName("pr-42", "api"),
+						Namespace: "apps",
+						Labels: map[string]string{
+							"divergedev.com/tunnel":     "true",
+							"divergedev.com/preview-id": "pr-42",
+							"divergedev.com/service":    "api",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       k8sptr.To("diverge-server-1"),
+						LeaseDurationSeconds: k8sptr.To(int32(60)),
+						RenewTime:            &freshRenew,
+					},
+				},
+			},
+			{
+				name: "mismatched tunnel label",
+				lease: &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      TunnelLeaseName("pr-42", "api"),
+						Namespace: "apps",
+						Labels: map[string]string{
+							"divergedev.com/tunnel":     "true",
+							"divergedev.com/preview-id": "other-pr",
+							"divergedev.com/service":    "api",
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       k8sptr.To("diverge-server-1:tun-other"),
+						LeaseDurationSeconds: k8sptr.To(int32(60)),
+						RenewTime:            &freshRenew,
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := fake.NewClientBuilder().WithObjects(haServerSlice(), tc.lease).WithInterceptorFuncs(withApplyMock()).Build()
+				d := &LocalDeployer{
+					Client:              c,
+					APIReader:           c,
+					TunnelServerService: types.NamespacedName{Namespace: "diverge-system", Name: "diverge-server"},
+				}
+				env := &v1alpha1.Environment{
+					ObjectMeta: metav1.ObjectMeta{Name: "env-pr-42", Namespace: "apps"},
+					Spec: v1alpha1.EnvironmentSpec{
+						Routing: v1alpha1.EnvironmentRouting{HeaderValue: "pr-42"},
+						ServiceConfig: &v1alpha1.ServicePreviewConfig{
+							ServiceName: "api",
+							Port:        8080,
+							Tunnel:      true,
+						},
+					},
+				}
+				if err := d.Deploy(context.Background(), env); err != nil {
+					t.Fatalf("Deploy failed: %v", err)
+				}
+				eps := &discoveryv1.EndpointSlice{}
+				if err := c.Get(context.Background(), client.ObjectKey{Name: "env-pr-42-api", Namespace: "apps"}, eps); err != nil {
+					t.Fatalf("Get endpointslice failed: %v", err)
+				}
+				if len(eps.Endpoints) != 2 || eps.Endpoints[0].Addresses[0] != "10.0.0.1" || eps.Endpoints[1].Addresses[0] != "10.0.0.2" {
+					t.Fatalf("Expected fallback to all ready endpoints [10.0.0.1, 10.0.0.2], got %+v", eps.Endpoints)
+				}
+			})
+		}
+	})
+
+	t.Run("TunnelLeaseName avoids collisions and enforces DNS-1123 length", func(t *testing.T) {
+		if got := TunnelLeaseName("pr-42", ""); got != "diverge-tunnel-lease-pr-42" {
+			t.Fatalf("Unexpected unnamed lease name: %s", got)
+		}
+		a := TunnelLeaseName("a-b", "c")
+		b := TunnelLeaseName("a", "b-c")
+		if a == b {
+			t.Fatalf("Expected distinct hashed lease names for (a-b, c) and (a, b-c), got %s", a)
+		}
+		long := TunnelLeaseName("very-long-preview-identifier-exceeding-limit", "very-long-service-name")
+		if len(long) > 63 {
+			t.Fatalf("Expected lease name <= 63 chars, got %d (%s)", len(long), long)
 		}
 	})
 }
