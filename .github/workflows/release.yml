@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
       - uses: bufbuild/buf-action@e8b15693be91ae73e965d157c722987338c768b3 # v1
         with:
           setup_only: true
@@ -47,9 +49,59 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+      - name: Generate SBOM
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          syft "ghcr.io/divergedev/diverge:${RELEASE_TAG}" -o spdx-json > diverge-sbom.spdx.json
+          syft "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}" -o spdx-json > activator-proxy-sbom.spdx.json
+          syft "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}" -o spdx-json > diverge-cli-sbom.spdx.json
+      - name: Sign container image
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cosign sign --yes "ghcr.io/divergedev/diverge:${RELEASE_TAG}"
+          cosign sign --yes "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}"
+          cosign sign --yes "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}"
+      - name: Attach SBOM
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cosign attach sbom --sbom diverge-sbom.spdx.json "ghcr.io/divergedev/diverge:${RELEASE_TAG}"
+          cosign attach sbom --sbom activator-proxy-sbom.spdx.json "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}"
+          cosign attach sbom --sbom diverge-cli-sbom.spdx.json "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}"
+      - name: Update floating v1 GitHub Action tag and branch
+        if: "!contains(github.ref_name, '-')"
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v1\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping v1 update for non-stable tag ${RELEASE_TAG}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa v1 -m "Update v1 action tag to ${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin refs/tags/v1 --force
+          git push origin "${GITHUB_SHA}:refs/heads/v1" --force
+
+  release-helm:
+    if: "!contains(github.ref_name, '-')"
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract tag
         id: tag
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
       - name: Sync CRDs to Helm chart
         run: |
           rm -f charts/diverge/crds/*.yaml
@@ -65,24 +117,43 @@ jobs:
           CHART_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           helm push "diverge-${CHART_VERSION}.tgz" oci://ghcr.io/divergedev/charts
+
+  release-agent-runner:
+    if: "!contains(github.ref_name, '-')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@61119d458adab75f756bc0b9e4bde25725f86a7a # v0
       - name: Build and push agent-runner image
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --push \
-            -f Dockerfile.agent-runner \
-            -t "ghcr.io/divergedev/agent-runner:${RELEASE_TAG}" \
-            -t "ghcr.io/divergedev/agent-runner:latest" \
-            .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.agent-runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/divergedev/agent-runner:${{ github.ref_name }}
+            ghcr.io/divergedev/agent-runner:latest
+          cache-from: type=gha,scope=agent-runner
+          cache-to: type=gha,mode=max,scope=agent-runner
       - name: Generate SBOM
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          syft "ghcr.io/divergedev/diverge:${RELEASE_TAG}" -o spdx-json > diverge-sbom.spdx.json
-          syft "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}" -o spdx-json > activator-proxy-sbom.spdx.json
-          syft "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}" -o spdx-json > diverge-cli-sbom.spdx.json
           for arch in amd64 arm64; do
             DIGEST=$(docker buildx imagetools inspect "ghcr.io/divergedev/agent-runner:${RELEASE_TAG}" --raw | jq -r ".manifests[] | select(.platform.os == \"linux\" and .platform.architecture == \"${arch}\") | .digest")
             syft --platform "linux/${arch}" "ghcr.io/divergedev/agent-runner@${DIGEST}" -o spdx-json > "agent-runner-${arch}-sbom.spdx.json"
@@ -91,35 +162,15 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          cosign sign --yes "ghcr.io/divergedev/diverge:${RELEASE_TAG}"
-          cosign sign --yes "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}"
-          cosign sign --yes "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}"
           cosign sign --yes "ghcr.io/divergedev/agent-runner:${RELEASE_TAG}"
       - name: Attach SBOM
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          cosign attach sbom --sbom diverge-sbom.spdx.json "ghcr.io/divergedev/diverge:${RELEASE_TAG}"
-          cosign attach sbom --sbom activator-proxy-sbom.spdx.json "ghcr.io/divergedev/activator-proxy:${RELEASE_TAG}"
-          cosign attach sbom --sbom diverge-cli-sbom.spdx.json "ghcr.io/divergedev/diverge-cli:${RELEASE_TAG}"
           for arch in amd64 arm64; do
             DIGEST=$(docker buildx imagetools inspect "ghcr.io/divergedev/agent-runner:${RELEASE_TAG}" --raw | jq -r ".manifests[] | select(.platform.os == \"linux\" and .platform.architecture == \"${arch}\") | .digest")
             cosign attach sbom --sbom "agent-runner-${arch}-sbom.spdx.json" "ghcr.io/divergedev/agent-runner@${DIGEST}"
           done
-      - name: Update floating v1 GitHub Action tag and branch
-        if: "!contains(github.ref_name, '-')"
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if [[ ! "${RELEASE_TAG}" =~ ^v1\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Skipping v1 update for non-stable tag ${RELEASE_TAG}"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -fa v1 -m "Update v1 action tag to ${RELEASE_TAG}" "${GITHUB_SHA}"
-          git push origin refs/tags/v1 --force
-          git push origin "${GITHUB_SHA}:refs/heads/v1" --force
 
   release-sdks:
     runs-on: ubuntu-latest
@@ -147,6 +198,8 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
           registry-url: 'https://registry.npmjs.org'
       - name: Build and publish Node.js SDK (@divergedev/sdk)
         env:

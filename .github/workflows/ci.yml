@@ -10,8 +10,72 @@ on:
     branches: [ "main" ]
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            go:
+              - 'api/**'
+              - 'charts/**'
+              - 'ci/**'
+              - 'cmd/**'
+              - 'config/**'
+              - 'examples/**'
+              - 'gen/**'
+              - 'internal/**'
+              - 'pkg/**'
+              - '!pkg/sdk/node/**'
+              - '!pkg/sdk/python/**'
+              - '!**/*.md'
+              - 'scripts/**'
+              - 'templates/**'
+              - 'test/**'
+              - 'action.yml'
+              - 'go.mod'
+              - 'go.sum'
+              - 'Makefile'
+              - 'buf.yaml'
+              - 'buf.gen.yaml'
+              - '.golangci*'
+              - '.github/workflows/ci.yml'
+            docker:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'api/**'
+              - 'cmd/**'
+              - 'config/**'
+              - 'gen/**'
+              - 'internal/**'
+              - 'pkg/**'
+              - '!pkg/sdk/node/**'
+              - '!pkg/sdk/python/**'
+              - '!**/*.md'
+              - 'web/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'buf.yaml'
+              - 'buf.gen.web.yaml'
+              - '.github/workflows/ci.yml'
+
   build-and-test:
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.go == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cli, controller-deployer, core]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Set up Go
@@ -19,23 +83,71 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build
+        if: matrix.shard == 'cli'
         run: |
           go build ./...
           (cd api/gen && go build ./...)
           go build -tags=no_knative,no_schema,no_temporal,no_kafka -o /tmp/diverge-controller-slim ./cmd/controller/
       - name: Vet
+        if: matrix.shard == 'cli'
         run: |
           go vet ./...
           (cd api/gen && go vet ./...)
-      - name: Test
+      - name: Test (${{ matrix.shard }})
         run: |
           # E2E tests in /test/ are filtered out because they require a real cluster
           # and are run in a separate workflow (e2e.yaml) using the 'e2e' build tag.
-          PACKAGES=$(go list ./... | grep -v '/gen/' | grep -v '/test/' | tr '\n' ' ')
-          go test $PACKAGES -race -coverprofile=coverage.out
-          (cd pkg/sdk/temporal && go test -race ./...)
+          ALL_PACKAGES=$(go list ./... | grep -v '/gen/' | grep -v '/test/')
+          case "${{ matrix.shard }}" in
+            cli)
+              PACKAGES=$(echo "$ALL_PACKAGES" | grep -E '/(cmd|internal/cli)(/|$)' | tr '\n' ' ')
+              ;;
+            controller-deployer)
+              PACKAGES=$(echo "$ALL_PACKAGES" | grep -E '/(api|internal/controller|internal/deployer|internal/webhook|internal/routing)(/|$)' | tr '\n' ' ')
+              ;;
+            core)
+              PACKAGES=$(echo "$ALL_PACKAGES" | grep -vE '/(cmd|internal/cli|api|internal/controller|internal/deployer|internal/webhook|internal/routing)(/|$)' | tr '\n' ' ')
+              ;;
+            *)
+              echo "Unknown shard: ${{ matrix.shard }}" >&2
+              exit 1
+              ;;
+          esac
+          test -n "$PACKAGES"
+          go test $PACKAGES -race -coverprofile="coverage-${{ matrix.shard }}.out"
+          if [ "${{ matrix.shard }}" = "cli" ]; then
+            (cd pkg/sdk/temporal && go test -race ./...)
+          fi
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage-${{ matrix.shard }}.out
+          retention-days: 1
+
+  coverage-gate:
+    runs-on: ubuntu-latest
+    needs: [changes, build-and-test]
+    if: github.event_name == 'push' || needs.changes.outputs.go == 'true'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Download coverage profiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          merge-multiple: true
       - name: Coverage Check
         run: |
+          {
+            echo "mode: atomic"
+            awk '!/^mode:/ { key = $1 " " $2; counts[key] += $3 } END { for (k in counts) print k, counts[k] }' coverage-*.out
+          } > coverage.out
           COVERAGE=$(go tool cover -func=coverage.out | grep total: | awk '{print $3}' | tr -d '%')
           echo "Total coverage: ${COVERAGE}%"
           if (( $(echo "$COVERAGE < 60" | bc -l) )); then
@@ -43,6 +155,22 @@ jobs:
             exit 1
           fi
           echo "✅ Coverage ${COVERAGE}% meets threshold"
+
+  integration-test:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.go == 'true'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache envtest binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/envtest
+          key: ${{ runner.os }}-envtest-1.32.x-v1
       - name: Integration Tests (envtest)
         run: |
           go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.21
@@ -62,12 +190,21 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.go == 'true'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
+      - name: Cache golangci-lint
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: ${{ runner.os }}-golangci-lint-${{ hashFiles('go.mod', 'go.sum', '.golangci*') }}
+          restore-keys: |
+            ${{ runner.os }}-golangci-lint-
       - name: Run golangci-lint
         run: go tool golangci-lint run
 
@@ -124,6 +261,8 @@ jobs:
 
   check-generated:
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.go == 'true'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -192,12 +331,22 @@ jobs:
 
   vulnerability-scan:
     runs-on: ubuntu-latest
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.docker == 'true'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
       - name: Build image
-        run: docker build -t diverge:local -f Dockerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: diverge:local
+          cache-from: type=gha,scope=diverge
+          cache-to: type=gha,mode=max,scope=diverge
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297
         with:

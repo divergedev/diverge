@@ -1,6 +1,7 @@
 package ci_test
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -40,9 +41,12 @@ func runGoInAPIGen(t *testing.T, args ...string) string {
 	cmd := exec.CommandContext(t.Context(), goBin, args...)
 	cmd.Dir = filepath.Join("..", "api", "gen")
 	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "go %s in api/gen failed:\n%s", strings.Join(args, " "), string(out))
-	return string(out)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	require.NoError(t, err, "go %s in api/gen failed:\nstdout:\n%s\nstderr:\n%s", strings.Join(args, " "), stdout.String(), stderr.String())
+	return stdout.String()
 }
 
 func TestRootModule_NoReplaceDirectives(t *testing.T) {
