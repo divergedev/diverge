@@ -87,6 +87,7 @@ jobs:
 
   release-helm:
     if: "!contains(github.ref_name, '-')"
+    needs: release
     runs-on: ubuntu-latest
     permissions:
       contents: read

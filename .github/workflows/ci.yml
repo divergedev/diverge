@@ -27,6 +27,7 @@ jobs:
           filters: |
             go:
               - 'api/**'
+              - 'charts/**'
               - 'ci/**'
               - 'cmd/**'
               - 'config/**'
@@ -38,7 +39,9 @@ jobs:
               - '!pkg/sdk/python/**'
               - '!**/*.md'
               - 'scripts/**'
+              - 'templates/**'
               - 'test/**'
+              - 'action.yml'
               - 'go.mod'
               - 'go.sum'
               - 'Makefile'
@@ -48,6 +51,7 @@ jobs:
               - '.github/workflows/ci.yml'
             docker:
               - 'Dockerfile'
+              - '.dockerignore'
               - 'api/**'
               - 'cmd/**'
               - 'config/**'
