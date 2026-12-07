@@ -82,24 +82,31 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 
 	mux := http.NewServeMux()
 	if tm != nil {
-		resolvePath, resolveHandler := divergev1alpha1connect.NewPreviewResolverServiceHandler(
-			tm,
-			connect.WithInterceptors(NewMetricsInterceptor()),
-		)
-		if token != "" && resolverOnly {
-			resolveHandler = tunnelProxyAuthMiddleware(token, logger, resolveHandler)
-		}
 		proxyHandler := tm.NewTunnelProxyHandler()
-		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			cleanedPath := path.Clean(r.URL.Path)
-			isResolverPath := strings.HasPrefix(r.URL.Path, resolvePath) || strings.HasPrefix(cleanedPath, resolvePath)
-			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isResolverPath {
-				resolveHandler.ServeHTTP(w, r)
-				return
+		if tm.DedicatedResolverPort() {
+			mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Header.Del("X-Diverge-Proxy-Token")
+				proxyHandler.ServeHTTP(w, r)
+			}))
+		} else {
+			resolvePath, resolveHandler := divergev1alpha1connect.NewPreviewResolverServiceHandler(
+				tm,
+				connect.WithInterceptors(NewMetricsInterceptor()),
+			)
+			if token != "" && resolverOnly {
+				resolveHandler = tunnelProxyAuthMiddleware(token, logger, resolveHandler)
 			}
-			r.Header.Del("X-Diverge-Proxy-Token")
-			proxyHandler.ServeHTTP(w, r)
-		}))
+			mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cleanedPath := path.Clean(r.URL.Path)
+				isResolverPath := strings.HasPrefix(r.URL.Path, resolvePath) || strings.HasPrefix(cleanedPath, resolvePath)
+				if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isResolverPath {
+					resolveHandler.ServeHTTP(w, r)
+					return
+				}
+				r.Header.Del("X-Diverge-Proxy-Token")
+				proxyHandler.ServeHTTP(w, r)
+			}))
+		}
 	} else {
 		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "tunnel manager unavailable", http.StatusServiceUnavailable)
@@ -109,6 +116,43 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 	var handler http.Handler = mux
 	if token != "" && !resolverOnly {
 		handler = tunnelProxyAuthMiddleware(token, logger, mux)
+	}
+
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+
+	return &http.Server{
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           handler,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		Protocols:         protocols,
+	}
+}
+
+// NewResolverServer creates a dedicated HTTP/1.1 + h2c server serving only PreviewResolverService.
+func NewResolverServer(tm *TunnelManager, port int, logger *slog.Logger) *http.Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	mux := http.NewServeMux()
+	var handler http.Handler = mux
+	if tm != nil {
+		resolvePath, resolveHandler := divergev1alpha1connect.NewPreviewResolverServiceHandler(
+			tm,
+			connect.WithInterceptors(NewMetricsInterceptor()),
+		)
+		mux.Handle(resolvePath, resolveHandler)
+		if token := strings.TrimSpace(tm.ProxyAuthToken()); token != "" {
+			handler = tunnelProxyAuthMiddleware(token, logger, mux)
+		}
+	} else {
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "tunnel manager unavailable", http.StatusServiceUnavailable)
+		}))
 	}
 
 	protocols := new(http.Protocols)

@@ -2,13 +2,17 @@ package deployer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,6 +28,11 @@ import (
 )
 
 const defaultTunnelProxyPort int32 = 8081
+
+const (
+	dns1123LabelMaxLen  = 63
+	tunnelHashSuffixLen = 8
+)
 
 var (
 	// ErrInvalidEndpoint indicates the local endpoint is not a valid IPv4 host:port.
@@ -72,7 +81,119 @@ func localServiceName(env *v1alpha1.Environment) (svcName string, serviceLabel s
 	return env.Name, ""
 }
 
-func (d *LocalDeployer) resolveTunnelEndpoints(ctx context.Context) ([]string, discoveryv1.AddressType, error) {
+// EnvironmentTunnelKey returns the target namespace, routing header value (preview ID),
+// and service label used to match a tunnel-backed Environment to its tunnel Lease.
+func EnvironmentTunnelKey(env *v1alpha1.Environment) (targetNS, headerValue, serviceLabel string) {
+	if env == nil {
+		return "", "", ""
+	}
+	targetNS = env.Namespace
+	if env.Spec.Deploy.Namespace == "create" {
+		targetNS = env.PreviewNamespace()
+	}
+	headerValue = strings.TrimSpace(env.Spec.Routing.HeaderValue)
+	if headerValue == "" {
+		headerValue = env.Name
+	}
+	_, serviceLabel = localServiceName(env)
+	return targetNS, headerValue, serviceLabel
+}
+
+// TunnelLeaseName computes the deterministic DNS-1123 Kubernetes Lease name for a tunnel,
+// matching internal/server/tunnel_naming.go.
+func TunnelLeaseName(previewID, service string) string {
+	if service == "" {
+		return tunnelResourceName("diverge-tunnel-lease", previewID, "")
+	}
+	return tunnelResourceName("diverge-tlease", previewID, service)
+}
+
+func tunnelResourceName(prefix, previewID, service string) string {
+	raw := prefix + "-" + previewID
+	if service != "" {
+		raw += "-" + service
+	}
+	if service == "" && len(raw) <= dns1123LabelMaxLen {
+		return raw
+	}
+
+	hashInput := prefix + "/" + previewID + "/" + service
+	sum := sha256.Sum256([]byte(hashInput))
+	hashSuffix := hex.EncodeToString(sum[:])[:tunnelHashSuffixLen]
+
+	maxPrefixLen := dns1123LabelMaxLen - 1 - tunnelHashSuffixLen // 54
+	if len(raw) > maxPrefixLen {
+		raw = raw[:maxPrefixLen]
+	}
+	raw = strings.Trim(raw, "-")
+	if raw == "" {
+		return "t-" + hashSuffix
+	}
+	return raw + "-" + hashSuffix
+}
+
+func sortedSetKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func activeTunnelHolderPod(lease *coordinationv1.Lease, previewID, service string, now time.Time) string {
+	if lease == nil || !lease.DeletionTimestamp.IsZero() {
+		return ""
+	}
+	if lease.Labels["divergedev.com/tunnel"] != "true" {
+		return ""
+	}
+	if lease.Labels["divergedev.com/preview-id"] != previewID {
+		return ""
+	}
+	if lease.Labels["divergedev.com/service"] != service {
+		return ""
+	}
+	if lease.Spec.HolderIdentity == nil {
+		return ""
+	}
+	if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 {
+		return ""
+	}
+	expiresAt := lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)
+	if now.After(expiresAt) {
+		return ""
+	}
+	podName, tunnelID, ok := strings.Cut(strings.TrimSpace(*lease.Spec.HolderIdentity), ":")
+	if !ok || strings.TrimSpace(podName) == "" || strings.TrimSpace(tunnelID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(podName)
+}
+
+func (d *LocalDeployer) resolveTunnelHolderPod(ctx context.Context, targetNS, headerValue, serviceLabel string) (string, error) {
+	if targetNS == "" || headerValue == "" {
+		return "", nil
+	}
+
+	reader := client.Reader(d.Client)
+	if d.APIReader != nil {
+		reader = d.APIReader
+	}
+
+	leaseName := TunnelLeaseName(headerValue, serviceLabel)
+	var lease coordinationv1.Lease
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: targetNS, Name: leaseName}, &lease); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get tunnel lease %q: %w", leaseName, err)
+	}
+
+	return activeTunnelHolderPod(&lease, headerValue, serviceLabel, time.Now()), nil
+}
+
+func (d *LocalDeployer) resolveTunnelEndpoints(ctx context.Context, targetPodName string) ([]string, discoveryv1.AddressType, error) {
 	if strings.TrimSpace(d.TunnelServerService.Namespace) == "" || strings.TrimSpace(d.TunnelServerService.Name) == "" {
 		return nil, "", ErrTunnelServerNotConfigured
 	}
@@ -90,43 +211,53 @@ func (d *LocalDeployer) resolveTunnelEndpoints(ctx context.Context) ([]string, d
 		return nil, "", fmt.Errorf("failed to list tunnel server endpointslices: %w", err)
 	}
 
-	ipv4Set := make(map[string]struct{})
-	ipv6Set := make(map[string]struct{})
+	allIPv4 := make(map[string]struct{})
+	allIPv6 := make(map[string]struct{})
+	podIPv4 := make(map[string]struct{})
+	podIPv6 := make(map[string]struct{})
+
 	for i := range sliceList.Items {
 		slice := &sliceList.Items[i]
 		for _, ep := range slice.Endpoints {
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 				continue
 			}
+			matchesPod := targetPodName != "" &&
+				ep.TargetRef != nil &&
+				(ep.TargetRef.Kind == "" || ep.TargetRef.Kind == "Pod") &&
+				ep.TargetRef.Name == targetPodName
 			for _, addr := range ep.Addresses {
 				ip := net.ParseIP(strings.TrimSpace(addr))
 				if ip == nil {
 					continue
 				}
+				ipStr := ip.String()
 				if ip.To4() != nil || slice.AddressType == discoveryv1.AddressTypeIPv4 {
-					ipv4Set[ip.String()] = struct{}{}
+					allIPv4[ipStr] = struct{}{}
+					if matchesPod {
+						podIPv4[ipStr] = struct{}{}
+					}
 				} else if slice.AddressType == discoveryv1.AddressTypeIPv6 {
-					ipv6Set[ip.String()] = struct{}{}
+					allIPv6[ipStr] = struct{}{}
+					if matchesPod {
+						podIPv6[ipStr] = struct{}{}
+					}
 				}
 			}
 		}
 	}
 
-	if len(ipv4Set) > 0 {
-		addrs := make([]string, 0, len(ipv4Set))
-		for a := range ipv4Set {
-			addrs = append(addrs, a)
-		}
-		sort.Strings(addrs)
-		return addrs, discoveryv1.AddressTypeIPv4, nil
+	if len(podIPv4) > 0 {
+		return sortedSetKeys(podIPv4), discoveryv1.AddressTypeIPv4, nil
 	}
-	if len(ipv6Set) > 0 {
-		addrs := make([]string, 0, len(ipv6Set))
-		for a := range ipv6Set {
-			addrs = append(addrs, a)
-		}
-		sort.Strings(addrs)
-		return addrs, discoveryv1.AddressTypeIPv6, nil
+	if len(podIPv6) > 0 {
+		return sortedSetKeys(podIPv6), discoveryv1.AddressTypeIPv6, nil
+	}
+	if len(allIPv4) > 0 {
+		return sortedSetKeys(allIPv4), discoveryv1.AddressTypeIPv4, nil
+	}
+	if len(allIPv6) > 0 {
+		return sortedSetKeys(allIPv6), discoveryv1.AddressTypeIPv6, nil
 	}
 	return nil, "", ErrNoTunnelServerEndpoints
 }
@@ -157,8 +288,12 @@ func (d *LocalDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) e
 	)
 
 	if cfg.Tunnel {
-		var err error
-		addresses, addressType, err = d.resolveTunnelEndpoints(ctx)
+		_, headerValue, _ := EnvironmentTunnelKey(env)
+		targetPodName, err := d.resolveTunnelHolderPod(ctx, targetNS, headerValue, serviceLabel)
+		if err != nil {
+			return err
+		}
+		addresses, addressType, err = d.resolveTunnelEndpoints(ctx, targetPodName)
 		if err != nil {
 			return err
 		}

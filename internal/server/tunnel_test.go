@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -179,10 +180,23 @@ func dialV3TestTunnel(
 	if err := stream.Send(&pb.TunnelServiceTunnelRequest{
 		Payload: &pb.TunnelServiceTunnelRequest_Register{Register: reg},
 	}); err != nil {
+		// When the server rejects the stream before reading TunnelRegister (e.g. shutting down),
+		// connect-go closes the request pipe with io.EOF; call Receive() to retrieve the Connect error.
+		if errors.Is(err, io.EOF) {
+			if _, recvErr := stream.Receive(); recvErr != nil {
+				_ = stream.CloseRequest()
+				_ = stream.CloseResponse()
+				return nil, nil, recvErr
+			}
+		}
+		_ = stream.CloseRequest()
+		_ = stream.CloseResponse()
 		return nil, nil, err
 	}
 	msg, err := stream.Receive()
 	if err != nil {
+		_ = stream.CloseRequest()
+		_ = stream.CloseResponse()
 		return nil, nil, err
 	}
 	ready := msg.GetReady()

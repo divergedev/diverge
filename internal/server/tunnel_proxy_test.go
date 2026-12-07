@@ -212,3 +212,104 @@ func TestTunnelProxy_AuthTokenResolverOnly(t *testing.T) {
 	srv.Handler.ServeHTTP(recIntent, reqIntent)
 	assert.Equal(t, http.StatusBadGateway, recIntent.Code)
 }
+
+func TestTunnelProxy_DedicatedResolverPort(t *testing.T) {
+	tm := NewTunnelManagerWithConfig(TunnelManagerConfig{
+		ProxyAuthToken:        "secret-proxy-token",
+		ProxyAuthResolverOnly: true,
+		DedicatedResolverPort: true,
+		ProxyServiceAddr:      "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081",
+	})
+
+	proxySrv := NewTunnelProxyServer(tm, 18081, slog.Default())
+	resolverSrv := NewResolverServer(tm, 18082, slog.Default())
+	require.NotNil(t, resolverSrv)
+	assert.Equal(t, ":18082", resolverSrv.Addr)
+	require.NotNil(t, resolverSrv.Protocols)
+	assert.True(t, resolverSrv.Protocols.HTTP1())
+	assert.True(t, resolverSrv.Protocols.UnencryptedHTTP2())
+
+	resolverPath := "/diverge.v1alpha1.PreviewResolverService/ResolvePreview"
+
+	// 1. :8081 must NEVER serve PreviewResolverService when DedicatedResolverPort is true,
+	// even with central proxy Host or plain Host and valid token.
+	reqProxyResolver := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqProxyResolver.Header.Set("Content-Type", "application/json")
+	reqProxyResolver.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	reqProxyResolver.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+	recProxyResolver := httptest.NewRecorder()
+	proxySrv.Handler.ServeHTTP(recProxyResolver, reqProxyResolver)
+	assert.Equal(t, http.StatusBadGateway, recProxyResolver.Code)
+
+	reqProxyResolverPlain := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqProxyResolverPlain.Header.Set("Content-Type", "application/json")
+	reqProxyResolverPlain.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	reqProxyResolverPlain.Host = "localhost:8081"
+	recProxyResolverPlain := httptest.NewRecorder()
+	proxySrv.Handler.ServeHTTP(recProxyResolverPlain, reqProxyResolverPlain)
+	assert.Equal(t, http.StatusBadRequest, recProxyResolverPlain.Code)
+
+	// 2. :8081 still serves data-plane tunnel proxy requests (502 when no active tunnel).
+	reqProxyData := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqProxyData.Header.Set("X-Diverge-Env", "demo")
+	recProxyData := httptest.NewRecorder()
+	proxySrv.Handler.ServeHTTP(recProxyData, reqProxyData)
+	assert.Equal(t, http.StatusBadGateway, recProxyData.Code)
+
+	// 3. Dedicated resolver server rejects missing/wrong/duplicate X-Diverge-Proxy-Token with 401.
+	reqResNoTok := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResNoTok.Header.Set("Content-Type", "application/json")
+	recResNoTok := httptest.NewRecorder()
+	resolverSrv.Handler.ServeHTTP(recResNoTok, reqResNoTok)
+	assert.Equal(t, http.StatusUnauthorized, recResNoTok.Code)
+
+	reqResWrong := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResWrong.Header.Set("Content-Type", "application/json")
+	reqResWrong.Header.Set("X-Diverge-Proxy-Token", "wrong")
+	recResWrong := httptest.NewRecorder()
+	resolverSrv.Handler.ServeHTTP(recResWrong, reqResWrong)
+	assert.Equal(t, http.StatusUnauthorized, recResWrong.Code)
+
+	reqResDup := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResDup.Header.Set("Content-Type", "application/json")
+	reqResDup.Header.Add("X-Diverge-Proxy-Token", "secret-proxy-token")
+	reqResDup.Header.Add("X-Diverge-Proxy-Token", "extra")
+	recResDup := httptest.NewRecorder()
+	resolverSrv.Handler.ServeHTTP(recResDup, reqResDup)
+	assert.Equal(t, http.StatusUnauthorized, recResDup.Code)
+
+	// 4. Dedicated resolver server accepts valid token, strips it, and serves ResolvePreview (200).
+	reqResValid := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqResValid.Header.Set("Content-Type", "application/json")
+	reqResValid.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	recResValid := httptest.NewRecorder()
+	resolverSrv.Handler.ServeHTTP(recResValid, reqResValid)
+	assert.Equal(t, http.StatusOK, recResValid.Code)
+	assert.Empty(t, reqResValid.Header.Get("X-Diverge-Proxy-Token"))
+
+	// 5. Dedicated resolver server does NOT proxy data-plane requests (returns 404).
+	reqResData := httptest.NewRequest(http.MethodGet, "/hello", nil)
+	reqResData.Header.Set("X-Diverge-Env", "demo")
+	reqResData.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+	recResData := httptest.NewRecorder()
+	resolverSrv.Handler.ServeHTTP(recResData, reqResData)
+	assert.Equal(t, http.StatusNotFound, recResData.Code)
+
+	// 6. Dedicated resolver server without ProxyAuthToken serves ResolvePreview unauthenticated.
+	tmOpen := NewTunnelManagerWithConfig(TunnelManagerConfig{
+		DedicatedResolverPort: true,
+	})
+	resolverOpen := NewResolverServer(tmOpen, 18083, slog.Default())
+	reqOpen := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	reqOpen.Header.Set("Content-Type", "application/json")
+	recOpen := httptest.NewRecorder()
+	resolverOpen.Handler.ServeHTTP(recOpen, reqOpen)
+	assert.Equal(t, http.StatusOK, recOpen.Code)
+
+	// 7. Nil TunnelManager returns 503 on dedicated resolver server.
+	resolverNil := NewResolverServer(nil, 18084, slog.Default())
+	reqNil := httptest.NewRequest(http.MethodPost, resolverPath, strings.NewReader(`{"previewId":"pr-1"}`))
+	recNil := httptest.NewRecorder()
+	resolverNil.Handler.ServeHTTP(recNil, reqNil)
+	assert.Equal(t, http.StatusServiceUnavailable, recNil.Code)
+}

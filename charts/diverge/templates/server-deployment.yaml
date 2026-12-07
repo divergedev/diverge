@@ -94,6 +94,9 @@ spec:
             {{- else if and .service .service.enabled }}
             - --tunnel-proxy-service-addr={{ include "diverge.fullname" $ }}-tunnel-proxy.{{ $.Release.Namespace }}.svc.cluster.local:{{ .service.port | default 8081 }}
             {{- end }}
+            {{- if and .resolverService .resolverService.enabled }}
+            - --resolver-port={{ .resolverService.port | default 8082 }}
+            {{- end }}
             {{- end }}
           env:
             {{- if .Values.observability.otel.enabled }}
@@ -202,6 +205,11 @@ spec:
             - name: http-tunnel
               containerPort: 8081
               protocol: TCP
+            {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.resolverService .Values.server.tunnelProxy.resolverService.enabled }}
+            - name: http-resolver
+              containerPort: {{ .Values.server.tunnelProxy.resolverService.port | default 8082 }}
+              protocol: TCP
+            {{- end }}
             - name: metrics
               containerPort: 9090
               protocol: TCP
