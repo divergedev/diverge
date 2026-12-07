@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.32.0] - 2026-12-06
+
+### 🚀 Highlights & New Features
+- **Dedicated Resolver Port & Separate Helm Service (`cmd/server/main.go`, `internal/server/tunnel_proxy.go`, `charts/diverge/`) (#367)**: Added `--resolver-port` (`DIVERGE_RESOLVER_PORT` / Helm `server.resolverPort` and `server.resolverService.*` creating `server-resolver-service.yaml`) so `PreviewResolverService` can run on a dedicated authenticated listener separated from the `:8081` tunnel data-plane port.
+- **HA Lease-Based Tunnel-Proxy Pod Targeting (`internal/deployer/local.go`, `internal/controller/environment_controller.go`, `internal/server/tunnel.go`) (#367)**: Added `Lease`-based tunnel-proxy pod IP resolution and controller watch so tunnel-backed `mode: local` `EndpointSlice`s route directly to the `diverge-server` pod holding the active tunnel lease in multi-replica deployments.
+
+### 🐛 Bug Fixes, Testing & CI
+- **Server Test Flake Fixes & Helm Assertions (`internal/server/tunnel_resolve_test.go`, `internal/server/tunnel_test.go`, `scripts/test-helm.sh`) (#367)**: Eliminated nondeterministic races in `TestTunnelManager_PrometheusMetrics` and `TestTunnelManager_ShutdownEvictsEarlyHandshake`, and added Helm template rendering assertions in `scripts/test-helm.sh`.
+- **Istio Ambient Tunnel-Backed Local E2E Conformance (`test/e2e/istio_test.go`, `test/e2e/setup_istio.sh`) (#366)**: Added `TestIstio_TunnelBackedLocalPreview` verifying real reverse-tunnel `mode: local` traffic end-to-end through an Istio Ambient waypoint mesh.
+- **Faster Sharded CI & Release Pipeline (`.github/workflows/ci.yml`, `.github/workflows/e2e.yaml`, `.github/workflows/release.yml`, `.goreleaser.yaml`, `Dockerfile.agent-runner`, `ci/proto_module_test.go`) (#365)**: Added `dorny/paths-filter` gating, 3-way sharded `go test -race` with `coverage-gate`, parallel `integration-test` with cached `envtest`, BuildKit/npm/golangci-lint caching, native-platform `agent-runner` parallel release builds, trimmed darwin builds from cluster-only GoReleaser targets, and separated stderr in `runGoInAPIGen`.
+
+---
+
 ## [v0.31.0] - 2026-12-06
 
 ### 🚀 Highlights & New Features
