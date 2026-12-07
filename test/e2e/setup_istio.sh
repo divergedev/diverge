@@ -54,13 +54,36 @@ if [ "${LEGACY_INJECTION}" = "enabled" ] || [ -n "${SIDECAR_PODS}" ]; then
   fi
 fi
 
+echo "==> Configuring north-south Istio Gateway (default/diverge-gateway)..."
+kubectl apply --context "kind-${CLUSTER_NAME}" -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: diverge-gateway
+  namespace: default
+  annotations:
+    networking.istio.io/service-type: ClusterIP
+spec:
+  gatewayClassName: istio
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+EOF
+kubectl wait gateway/diverge-gateway -n default --for=condition=Programmed \
+  --context "kind-${CLUSTER_NAME}" --timeout=120s
+
 echo "==> Building and loading controller image..."
 make docker-build
 kind load docker-image divergedev/diverge:latest --name "${CLUSTER_NAME}"
 
-echo "==> Deploying Diverge CRDs and controller..."
+echo "==> Deploying Diverge CRDs, controller, and server..."
 kubectl apply -f config/crd/bases/ --context "kind-${CLUSTER_NAME}"
 kubectl create namespace diverge-system --dry-run=client -o yaml | kubectl apply --context "kind-${CLUSTER_NAME}" -f -
+kubectl label namespace diverge-system istio-injection- istio.io/dataplane-mode=ambient --context "kind-${CLUSTER_NAME}" --overwrite
 TLS_DIR="$(mktemp -d)"
 cleanup() {
   local rc=$?
@@ -76,6 +99,10 @@ kubectl -n diverge-system create secret tls diverge-webhook-tls \
   --dry-run=client -o yaml | kubectl apply --context "kind-${CLUSTER_NAME}" -f -
 rm -rf "${TLS_DIR}"
 
+kubectl -n diverge-system create secret generic diverge-tunnel-proxy-token \
+  --from-literal=token=e2e-tunnel-proxy-token \
+  --dry-run=client -o yaml | kubectl apply --context "kind-${CLUSTER_NAME}" -f -
+
 helm upgrade --install diverge charts/diverge --namespace diverge-system \
   --skip-crds \
   --set image.repository=divergedev/diverge \
@@ -85,11 +112,21 @@ helm upgrade --install diverge charts/diverge --namespace diverge-system \
   --set deploy.provider=direct \
   --set deploy.manifestSourceType=serviceconfig \
   --set sandbox.provider=noop \
+  --set server.enabled=true \
+  --set server.tunnelProxy.service.enabled=true \
+  --set server.tunnelProxy.authTokenResolverOnly=true \
+  --set server.tunnelProxy.authTokenSecretRef.name=diverge-tunnel-proxy-token \
+  --set "extraArgs={--enable-gamma}" \
   --kube-context "kind-${CLUSTER_NAME}"
 kubectl -n diverge-system wait --for=condition=available \
   deployment/diverge-controller-manager --timeout=120s \
   --context "kind-${CLUSTER_NAME}" || \
   (kubectl -n diverge-system describe pods --context "kind-${CLUSTER_NAME}" && \
     kubectl -n diverge-system logs -l control-plane=controller-manager --all-containers --context "kind-${CLUSTER_NAME}" && exit 1)
+kubectl -n diverge-system wait --for=condition=available \
+  deployment/diverge-server --timeout=120s \
+  --context "kind-${CLUSTER_NAME}" || \
+  (kubectl -n diverge-system describe pods --context "kind-${CLUSTER_NAME}" && \
+    kubectl -n diverge-system logs -l app.kubernetes.io/component=server --all-containers --context "kind-${CLUSTER_NAME}" && exit 1)
 
 echo "==> Istio E2E setup complete!"
