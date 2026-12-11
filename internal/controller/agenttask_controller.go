@@ -9,6 +9,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -350,19 +351,25 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				}
 				patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				oldPhase := task.Status.Phase
+				now := metav1.Now()
 				task.Status.Phase = v1alpha1.AgentTaskPhaseFailed
 				task.Status.Message = fmt.Sprintf("Sandbox execution timed out after %ds", task.Spec.Sandbox.TimeoutSeconds)
+				if task.Status.CompletionTime == nil {
+					task.Status.CompletionTime = &now
+				}
 				if err := r.Status().Patch(ctx, task, patch); err != nil {
 					return ctrl.Result{}, err
 				}
-				if r.Notifier != nil && oldPhase != task.Status.Phase {
-					_ = r.Notifier.NotifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+				if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+					if r.Notifier != nil && oldPhase != task.Status.Phase {
+						_ = r.Notifier.NotifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+					}
+					_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
+					if err := r.revokeToken(ctx, task, "sandbox timeout exceeded"); err != nil {
+						return ctrl.Result{}, err
+					}
 				}
-				_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
-				if err := r.revokeToken(ctx, task, "sandbox timeout exceeded"); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{}, nil
+				return r.reconcileTerminalTTL(ctx, task)
 			}
 		}
 
@@ -493,9 +500,32 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.revokeToken(ctx, task, "task in terminal phase"); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
+		return r.reconcileTerminalTTL(ctx, task)
 	}
 
+	return ctrl.Result{}, nil
+}
+
+func (r *AgentTaskReconciler) reconcileTerminalTTL(ctx context.Context, task *v1alpha1.AgentTask) (ctrl.Result, error) {
+	if task.Spec.TTLSecondsAfterFinished == nil {
+		return ctrl.Result{}, nil
+	}
+	ttl := time.Duration(*task.Spec.TTLSecondsAfterFinished) * time.Second
+	var base time.Time
+	if task.Status.CompletionTime != nil && !task.Status.CompletionTime.IsZero() {
+		base = task.Status.CompletionTime.Time
+	} else if !task.CreationTimestamp.IsZero() {
+		base = task.CreationTimestamp.Time
+	} else {
+		base = time.Now()
+	}
+	remaining := time.Until(base.Add(ttl))
+	if remaining > 0 {
+		return ctrl.Result{RequeueAfter: remaining}, nil
+	}
+	if err := r.Delete(ctx, task); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -512,6 +542,10 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 		task.Status.SandboxIP = sbStatus.PodIP
 	}
 	var revokeReason string
+	now := metav1.Now()
+	if task.Status.CompletionTime == nil {
+		task.Status.CompletionTime = &now
+	}
 	if sbStatus.Phase == "Succeeded" {
 		task.Status.Phase = v1alpha1.AgentTaskPhaseCompleted
 		task.Status.Message = "Agent task completed successfully"
@@ -528,14 +562,17 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 	if err := r.Status().Patch(ctx, task, patch); err != nil {
 		return true, ctrl.Result{}, err
 	}
-	if r.Notifier != nil && oldPhase != task.Status.Phase {
-		_ = r.Notifier.NotifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+		if r.Notifier != nil && oldPhase != task.Status.Phase {
+			_ = r.Notifier.NotifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+		}
+		_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
+		if err := r.revokeToken(ctx, task, revokeReason); err != nil {
+			return true, ctrl.Result{}, err
+		}
 	}
-	_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
-	if err := r.revokeToken(ctx, task, revokeReason); err != nil {
-		return true, ctrl.Result{}, err
-	}
-	return true, ctrl.Result{}, nil
+	ttlRes, ttlErr := r.reconcileTerminalTTL(ctx, task)
+	return true, ttlRes, ttlErr
 }
 
 func (r *AgentTaskReconciler) ensureActiveTokenMatchesSpec(ctx context.Context, task *v1alpha1.AgentTask) error {
@@ -586,7 +623,7 @@ func (r *AgentTaskReconciler) checkBudgetOrIterationLimit(task *v1alpha1.AgentTa
 // mintAndSaveToken mints a namespace- and task-bound Macaroon capability token for the
 // given AgentTask and persists it via the configured TokenStore.
 func (r *AgentTaskReconciler) mintAndSaveToken(ctx context.Context, task *v1alpha1.AgentTask) error {
-	if r.TokenMinter == nil {
+	if r.TokenMinter == nil || task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal {
 		return nil
 	}
 	logger := log.FromContext(ctx).WithValues("agenttask", client.ObjectKeyFromObject(task))
@@ -686,6 +723,9 @@ func (r *AgentTaskReconciler) mintAndSaveToken(ctx context.Context, task *v1alph
 // revokeToken marks the AgentTask's capability token as revoked in the TokenStore and records an audit event.
 // Missing or already-revoked tokens are treated as idempotent success.
 func (r *AgentTaskReconciler) revokeToken(ctx context.Context, task *v1alpha1.AgentTask, reason string) error {
+	if task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal {
+		return nil
+	}
 	store := r.resolveTokenStore()
 	if store.IsRevoked(ctx, task.Name, task.Namespace) {
 		return nil

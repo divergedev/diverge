@@ -114,7 +114,7 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
         "secretName": { "type": "string" },
         "tlsSecretName": { "type": "string" },
         "validatingWebhook": {
@@ -464,7 +464,9 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "blockCloudMetadata": { "type": "boolean" },
-            "blockKubernetesAPI": { "type": "boolean" }
+            "blockKubernetesAPI": { "type": "boolean" },
+            "disableServerEgress": { "type": "boolean" },
+            "disablePublicEgress": { "type": "boolean" }
           }
         }
       }

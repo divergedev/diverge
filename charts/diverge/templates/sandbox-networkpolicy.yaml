@@ -43,6 +43,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- if not $.Values.sandbox.networkPolicy.disableServerEgress }}
     # 2. Allow egress to diverge-server (ConnectRPC on 8443 TLS or 8080 plaintext) in the release namespace
     - to:
         - namespaceSelector:
@@ -57,6 +58,7 @@ spec:
           port: 8443
         - protocol: TCP
           port: 8080
+    {{- end }}
     {{- if not $.Values.sandbox.networkPolicy.blockKubernetesAPI }}
     # 2b. Allow Kubernetes API access when blockKubernetesAPI is false
     - to:
@@ -66,6 +68,7 @@ spec:
         - protocol: TCP
           port: 443
     {{- end }}
+    {{- if not $.Values.sandbox.networkPolicy.disablePublicEgress }}
     # 3. Allow public internet egress (HTTPS/Git/LLM APIs)
     # Strictly blocks cloud metadata (169.254.0.0/16) and RFC 1918 internal VPC subnets
     - to:
@@ -88,5 +91,6 @@ spec:
           port: 443
         - protocol: TCP
           port: 22
+    {{- end }}
 {{- end }}
 {{- end }}

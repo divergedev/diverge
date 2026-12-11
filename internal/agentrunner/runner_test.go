@@ -1,13 +1,19 @@
 package agentrunner
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1128,4 +1134,183 @@ func TestRunner_CreatePullRequest_GitLabAndIdempotentGitHub422(t *testing.T) {
 			t.Errorf("expected error when sending self-hosted GitLab repo SCM token to default GitLab API")
 		}
 	})
+}
+
+func makeTestTarGz(t *testing.T, files map[string]string, extraEntries []struct {
+	name     string
+	typeflag byte
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0644,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatalf("write header %s: %v", name, err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatalf("write body %s: %v", name, err)
+		}
+	}
+	for _, extra := range extraEntries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     extra.name,
+			Mode:     0644,
+			Typeflag: extra.typeflag,
+		}); err != nil {
+			t.Fatalf("write extra header %s: %v", extra.name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestLoadConfigFromEnv_PushModeNoneAndExternal(t *testing.T) {
+	env := map[string]string{
+		"DIVERGE_TASK_NAME":          "factory-t1",
+		"DIVERGE_OBJECTIVE":          "Clean unused var",
+		"DIVERGE_ORCHESTRATION_MODE": "external",
+		"DIVERGE_PUSH_MODE":          "none",
+		"DIVERGE_TARBALL_URL":        "https://storage.googleapis.com/b/base.tar.gz",
+		"DIVERGE_BASE_SHA":           "sha123",
+		"DIVERGE_UPLOAD_PATCH_URL":   "https://storage.googleapis.com/b/patch.diff",
+		"DIVERGE_UPLOAD_META_URL":    "https://storage.googleapis.com/b/meta.json",
+		"DIVERGE_SCM_TOKEN":          "should-be-cleared",
+		"GITHUB_TOKEN":               "should-be-cleared",
+		"GITLAB_TOKEN":               "should-be-cleared",
+	}
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv() unexpected error = %v", err)
+	}
+	if cfg.SCMToken != "" || cfg.GitHubToken != "" || cfg.GitLabToken != "" {
+		t.Fatalf("expected all SCM tokens cleared in pushMode=none, got scm=%q gh=%q gl=%q", cfg.SCMToken, cfg.GitHubToken, cfg.GitLabToken)
+	}
+	if cfg.OutDir != DefaultOutDir {
+		t.Fatalf("OutDir = %q, want %q", cfg.OutDir, DefaultOutDir)
+	}
+}
+
+func TestUnpackTarGzSafely_BlocksTraversalAndSymlinks(t *testing.T) {
+	traversal := makeTestTarGz(t, map[string]string{"../evil.txt": "pwn"}, nil)
+	if err := unpackTarGzSafely(bytes.NewReader(traversal), t.TempDir()); err == nil {
+		t.Fatalf("expected error on path traversal entry")
+	}
+
+	abs := makeTestTarGz(t, map[string]string{"/etc/passwd": "pwn"}, nil)
+	if err := unpackTarGzSafely(bytes.NewReader(abs), t.TempDir()); err == nil {
+		t.Fatalf("expected error on absolute path entry")
+	}
+
+	symlink := makeTestTarGz(t, nil, []struct {
+		name     string
+		typeflag byte
+	}{{name: "link", typeflag: tar.TypeSymlink}})
+	if err := unpackTarGzSafely(bytes.NewReader(symlink), t.TempDir()); err == nil {
+		t.Fatalf("expected error on symlink entry")
+	}
+}
+
+func TestRunner_PushModeNone_External_TarballPatchMetaUpload(t *testing.T) {
+	tarBytes := makeTestTarGz(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+	}, nil)
+
+	var (
+		mu          sync.Mutex
+		uploadedDif string
+		uploadedMet BuilderMeta
+		meterCalls  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarBytes)
+		case r.Method == http.MethodPut && r.URL.Path == "/patch.diff":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploadedDif = string(body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/builder_meta.json":
+			body, _ := io.ReadAll(r.Body)
+			var m BuilderMeta
+			_ = json.Unmarshal(body, &m)
+			mu.Lock()
+			uploadedMet = m
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			mu.Lock()
+			meterCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	workRoot := t.TempDir()
+	workspace := filepath.Join(workRoot, "repo")
+	outDir := filepath.Join(workRoot, "out")
+
+	runner := &Runner{
+		Config: &Config{
+			TaskName:          "factory-task-none",
+			TaskNamespace:     "factory-sandboxes",
+			Objective:         "Add README note",
+			OrchestrationMode: "external",
+			PushMode:          "none",
+			TarballURL:        srv.URL + "/base.tar.gz",
+			BaseSHA:           "base0001",
+			UploadPatchURL:    srv.URL + "/patch.diff",
+			UploadMetaURL:     srv.URL + "/builder_meta.json",
+			WorkspaceDir:      workspace,
+			OutDir:            outDir,
+			MaxIterations:     2,
+			TokenFile:         filepath.Join(workRoot, "nonexistent-token"),
+			AgentCommand:      `echo "// changed" >> main.go && echo "hello" > NOTE.txt`,
+			VerifyCommand:     "test -f NOTE.txt",
+		},
+		Exec:       OSCommandExecutor{},
+		HTTPClient: srv.Client(),
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	res, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run() error = %v", err)
+	}
+	if !res.Succeeded || !res.Committed || res.PRURL != "" {
+		t.Fatalf("unexpected RunResult = %+v", res)
+	}
+	if meterCalls != 0 {
+		t.Fatalf("external mode must never call Diverge server/meter endpoints, got %d calls", meterCalls)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(uploadedDif, "// changed") || !strings.Contains(uploadedDif, "NOTE.txt") {
+		t.Fatalf("uploaded patch.diff missing expected hunks:\n%s", uploadedDif)
+	}
+	if !uploadedMet.VerifyPassed || uploadedMet.BaseSHA != "base0001" || uploadedMet.DiffBytes != len(uploadedDif) {
+		t.Fatalf("unexpected builder_meta.json = %+v", uploadedMet)
+	}
+	sum := sha256.Sum256([]byte(uploadedDif))
+	if uploadedMet.PatchSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("patch sha256 mismatch: got %q", uploadedMet.PatchSHA256)
+	}
 }

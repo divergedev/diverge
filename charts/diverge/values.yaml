@@ -354,3 +354,7 @@ sandbox:
     enabled: true
     blockCloudMetadata: true
     blockKubernetesAPI: true
+    # -- Disable sandbox egress to diverge-server (for external orchestration / zero server egress)
+    disableServerEgress: false
+    # -- Disable wildcard public internet egress from sandbox pods (enforce tight proxy-only policies)
+    disablePublicEgress: false

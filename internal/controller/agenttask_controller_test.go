@@ -951,3 +951,118 @@ func TestAgentTaskReconciler_TerminalSandboxPhaseAndLiveBudgetReMint(t *testing.
 	assert.Equal(t, "Agent task completed successfully", current.Status.Message)
 	assert.True(t, memStore.IsRevoked(ctx, task.Name, task.Namespace))
 }
+
+func TestAgentTaskReconciler_ExternalModeAndTTLCleanup(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	suspender := &trackingSuspenderProvider{phase: "Running"}
+	reg := registry.New[pkgsandbox.SandboxProvider]("test-external-ttl")
+	reg.Register("mock-ext", registry.Provider[pkgsandbox.SandboxProvider]{
+		Create: func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) {
+			return suspender, nil
+		},
+		Description: "test external ttl provider",
+	})
+
+	ttlZero := int32(0)
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-external-ttl",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:               "Run external credential-less build",
+			OrchestrationMode:       v1alpha1.AgentTaskOrchestrationModeExternal,
+			TTLSecondsAfterFinished: &ttlZero,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.googleapis.com/b/t.tar.gz",
+				UploadPatchURL: "https://storage.googleapis.com/b/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Provider: "mock-ext",
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.AgentTask{}).
+		WithObjects(task).
+		Build()
+
+	macProvider := auth.NewMacaroonProvider([]byte("0123456789abcdef0123456789abcdef"))
+	memStore := auth.NewInMemoryTokenStore()
+
+	reconciler := &AgentTaskReconciler{
+		Client:          fakeClient,
+		Scheme:          scheme,
+		SandboxRegistry: reg,
+		TokenMinter:     macProvider,
+		TokenStore:      memStore,
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-external-ttl"}}
+
+	// Pending -> Provisioning (must NOT mint a Macaroon token in external mode)
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = memStore.GetToken(ctx, task.Name, task.Namespace)
+	require.Error(t, err, "external orchestrationMode must not mint Macaroon tokens")
+
+	// Provisioning -> Active
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	// Sandbox Succeeded -> Completed + immediate TTL=0 deletion triggers DeletionTimestamp
+	suspender.phase = "Succeeded"
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	fetched := &v1alpha1.AgentTask{}
+	err = fakeClient.Get(ctx, req.NamespacedName, fetched)
+	if err == nil {
+		assert.False(t, fetched.DeletionTimestamp.IsZero(), "expired AgentTask CR with TTL=0 must be marked for deletion")
+		// Finalizer reconcile completes teardown and removes CR
+		_, err = reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		err = fakeClient.Get(ctx, req.NamespacedName, fetched)
+	}
+	assert.True(t, apierrors.IsNotFound(err), "expired AgentTask CR with TTL=0 should be garbage collected")
+
+	// Verify positive TTL schedules RequeueAfter without premature deletion
+	ttlLater := int32(600)
+	taskWait := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "task-external-wait",
+			Namespace:  "factory-sandboxes",
+			Finalizers: []string{agentTaskFinalizer},
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:               "Run external credential-less build",
+			OrchestrationMode:       v1alpha1.AgentTaskOrchestrationModeExternal,
+			TTLSecondsAfterFinished: &ttlLater,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.googleapis.com/b/t.tar.gz",
+				UploadPatchURL: "https://storage.googleapis.com/b/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{Provider: "mock-ext"},
+		},
+		Status: v1alpha1.AgentTaskStatus{
+			Phase:          v1alpha1.AgentTaskPhaseCompleted,
+			CompletionTime: &metav1.Time{Time: time.Now()},
+		},
+	}
+	require.NoError(t, fakeClient.Create(ctx, taskWait))
+	resWait, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-external-wait"}})
+	require.NoError(t, err)
+	assert.Greater(t, resWait.RequeueAfter, 500*time.Second)
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-external-wait"}, fetched))
+	assert.True(t, fetched.DeletionTimestamp.IsZero())
+}

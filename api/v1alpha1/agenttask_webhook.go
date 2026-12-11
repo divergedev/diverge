@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -62,17 +63,94 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		allErrs = append(allErrs, field.Required(specPath.Child("objective"), "objective is required"))
 	}
 
-	// Validate repository URL
+	// Validate orchestrationMode & pushMode enums
+	switch task.Spec.OrchestrationMode {
+	case "", AgentTaskOrchestrationModeInternal, AgentTaskOrchestrationModeExternal:
+	default:
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("orchestrationMode"),
+			task.Spec.OrchestrationMode,
+			`must be "internal" or "external"`,
+		))
+	}
+
+	switch task.Spec.Repository.PushMode {
+	case "", AgentTaskPushModeGit, AgentTaskPushModeNone:
+	default:
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("repository", "pushMode"),
+			task.Spec.Repository.PushMode,
+			`must be "git" or "none"`,
+		))
+	}
+
+	// Validate repository configuration according to pushMode
 	repoURLPath := specPath.Child("repository", "url")
 	repoURL := strings.TrimSpace(task.Spec.Repository.URL)
-	if repoURL == "" {
-		allErrs = append(allErrs, field.Required(repoURLPath, "repository URL is required"))
-	} else if !isValidRepoURL(repoURL) {
-		allErrs = append(allErrs, field.Invalid(
-			repoURLPath,
-			task.Spec.Repository.URL,
-			"must start with https://, http://, ssh://, or git@",
-		))
+	if task.Spec.Repository.PushMode == AgentTaskPushModeNone {
+		if repoURL != "" && !isValidRepoURL(repoURL) {
+			allErrs = append(allErrs, field.Invalid(
+				repoURLPath,
+				task.Spec.Repository.URL,
+				"must start with https://, http://, ssh://, or git@",
+			))
+		}
+		if strings.TrimSpace(task.Spec.Repository.TarballURL) == "" {
+			allErrs = append(allErrs, field.Required(
+				specPath.Child("repository", "tarballURL"),
+				`tarballURL is required when pushMode is "none"`,
+			))
+		} else if !isValidSignedHTTPURL(task.Spec.Repository.TarballURL) {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("repository", "tarballURL"),
+				task.Spec.Repository.TarballURL,
+				"must be a valid http:// or https:// URL",
+			))
+		}
+		if strings.TrimSpace(task.Spec.Repository.UploadPatchURL) == "" {
+			allErrs = append(allErrs, field.Required(
+				specPath.Child("repository", "uploadPatchURL"),
+				`uploadPatchURL is required when pushMode is "none"`,
+			))
+		} else if !isValidSignedHTTPURL(task.Spec.Repository.UploadPatchURL) {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("repository", "uploadPatchURL"),
+				task.Spec.Repository.UploadPatchURL,
+				"must be a valid http:// or https:// URL",
+			))
+		}
+		if metaURL := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); metaURL != "" && !isValidSignedHTTPURL(metaURL) {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("repository", "uploadMetaURL"),
+				task.Spec.Repository.UploadMetaURL,
+				"must be a valid http:// or https:// URL",
+			))
+		}
+		if strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]) != "" {
+			allErrs = append(allErrs, field.Forbidden(
+				field.NewPath("metadata", "annotations", "divergedev.com/scm-secret"),
+				`scm-secret annotation is forbidden when repository.pushMode is "none"`,
+			))
+		}
+		for i, env := range task.Spec.Sandbox.Env {
+			switch strings.TrimSpace(env.Name) {
+			case "DIVERGE_SCM_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN":
+				allErrs = append(allErrs, field.Forbidden(
+					specPath.Child("sandbox", "env").Index(i).Child("name"),
+					fmt.Sprintf("SCM credential env var %q is forbidden when pushMode is \"none\"", env.Name),
+				))
+			}
+		}
+	} else {
+		if repoURL == "" {
+			allErrs = append(allErrs, field.Required(repoURLPath, "repository URL is required"))
+		} else if !isValidRepoURL(repoURL) {
+			allErrs = append(allErrs, field.Invalid(
+				repoURLPath,
+				task.Spec.Repository.URL,
+				"must start with https://, http://, ssh://, or git@",
+			))
+		}
 	}
 
 	// Validate budgetUSD
@@ -114,7 +192,28 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		))
 	}
 
+	// Validate ttlSecondsAfterFinished
+	if task.Spec.TTLSecondsAfterFinished != nil && *task.Spec.TTLSecondsAfterFinished < 0 {
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("ttlSecondsAfterFinished"),
+			*task.Spec.TTLSecondsAfterFinished,
+			"must be non-negative",
+		))
+	}
+
 	return allErrs
+}
+
+func isValidSignedHTTPURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }
 
 func isValidRepoURL(u string) bool {

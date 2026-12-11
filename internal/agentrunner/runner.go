@@ -1,7 +1,9 @@
 package agentrunner
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -30,9 +32,12 @@ const (
 	DefaultMeterURL            = "http://diverge-server.diverge-system.svc:8080/api/v1/agenttask/meter"
 	DefaultPreviewHeaderKey    = "x-diverge-env"
 	DefaultWorkspaceDir        = "/workspace"
+	DefaultOutDir              = "/work/out"
 	DefaultModel               = "claude-3-7-sonnet"
 	DefaultTokensPerIteration  = int64(2500)
 	DefaultCostPerIterationUSD = 0.05
+	maxTarballBytes            = 256 << 20 // 256 MiB compressed tarball cap
+	maxUnpackedFileBytes       = 64 << 20  // 64 MiB per unpacked file cap
 	DefaultGitHubAPIURL        = "https://api.github.com"
 	DefaultGitLabAPIURL        = "https://gitlab.com/api/v4"
 )
@@ -55,6 +60,13 @@ type Config struct {
 	BaseBranch          string
 	WorkingBranch       string
 	DraftPR             bool
+	OrchestrationMode   string
+	PushMode            string
+	TarballURL          string
+	BaseSHA             string
+	UploadPatchURL      string
+	UploadMetaURL       string
+	OutDir              string
 	SCMToken            string
 	GitHubToken         string
 	GitLabToken         string
@@ -78,6 +90,20 @@ type Config struct {
 	CostPerIterationUSD float64
 }
 
+// BuilderMeta captures deterministic execution metadata uploaded to UploadMetaURL in PushMode=none.
+type BuilderMeta struct {
+	TaskName     string   `json:"taskName"`
+	BaseSHA      string   `json:"baseSHA,omitempty"`
+	ExitCode     int      `json:"exitCode"`
+	VerifyPassed bool     `json:"verifyPassed"`
+	Iterations   int      `json:"iterations"`
+	DurationMS   int64    `json:"durationMs"`
+	DiffBytes    int      `json:"diffBytes"`
+	ChangedFiles []string `json:"changedFiles,omitempty"`
+	PatchSHA256  string   `json:"patchSha256,omitempty"`
+	Error        string   `json:"error,omitempty"`
+}
+
 // LoadConfigFromEnv parses and validates the agent runner configuration from environment variables.
 func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	if getenv == nil {
@@ -94,8 +120,40 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		return nil, errors.New("DIVERGE_OBJECTIVE is required")
 	}
 
+	orchestrationMode := strings.TrimSpace(getenv("DIVERGE_ORCHESTRATION_MODE"))
+	if orchestrationMode == "" {
+		orchestrationMode = "internal"
+	}
+	if orchestrationMode != "internal" && orchestrationMode != "external" {
+		return nil, fmt.Errorf("invalid DIVERGE_ORCHESTRATION_MODE %q: want internal or external", orchestrationMode)
+	}
+
+	pushMode := strings.TrimSpace(getenv("DIVERGE_PUSH_MODE"))
+	if pushMode == "" {
+		pushMode = "git"
+	}
+	if pushMode != "git" && pushMode != "none" {
+		return nil, fmt.Errorf("invalid DIVERGE_PUSH_MODE %q: want git or none", pushMode)
+	}
+
+	tarballURL := strings.TrimSpace(getenv("DIVERGE_TARBALL_URL"))
+	baseSHA := strings.TrimSpace(getenv("DIVERGE_BASE_SHA"))
+	uploadPatchURL := strings.TrimSpace(getenv("DIVERGE_UPLOAD_PATCH_URL"))
+	uploadMetaURL := strings.TrimSpace(getenv("DIVERGE_UPLOAD_META_URL"))
+	outDir := strings.TrimSpace(getenv("DIVERGE_OUT_DIR"))
+	if outDir == "" {
+		outDir = DefaultOutDir
+	}
+
 	repoURL := strings.TrimSpace(getenv("DIVERGE_REPO_URL"))
-	if repoURL == "" {
+	if pushMode == "none" {
+		if tarballURL == "" {
+			return nil, errors.New("DIVERGE_TARBALL_URL is required when DIVERGE_PUSH_MODE=none")
+		}
+		if uploadPatchURL == "" {
+			return nil, errors.New("DIVERGE_UPLOAD_PATCH_URL is required when DIVERGE_PUSH_MODE=none")
+		}
+	} else if repoURL == "" {
 		return nil, errors.New("DIVERGE_REPO_URL is required")
 	}
 
@@ -126,6 +184,12 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	scmToken := strings.TrimSpace(getenv("DIVERGE_SCM_TOKEN"))
 	githubToken := strings.TrimSpace(getenv("GITHUB_TOKEN"))
 	gitlabToken := strings.TrimSpace(getenv("GITLAB_TOKEN"))
+	if pushMode == "none" {
+		// Never retain SCM tokens in PushMode=none sandboxes.
+		scmToken = ""
+		githubToken = ""
+		gitlabToken = ""
+	}
 
 	githubAPIURL := strings.TrimSpace(getenv("DIVERGE_GITHUB_API_URL"))
 	if githubAPIURL == "" {
@@ -210,6 +274,13 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		BaseBranch:          baseBranch,
 		WorkingBranch:       workingBranch,
 		DraftPR:             draftPR,
+		OrchestrationMode:   orchestrationMode,
+		PushMode:            pushMode,
+		TarballURL:          tarballURL,
+		BaseSHA:             baseSHA,
+		UploadPatchURL:      uploadPatchURL,
+		UploadMetaURL:       uploadMetaURL,
+		OutDir:              outDir,
 		SCMToken:            scmToken,
 		GitHubToken:         githubToken,
 		GitLabToken:         gitlabToken,
@@ -832,29 +903,44 @@ func (r *Runner) CheckPreviewHealth(ctx context.Context) error {
 	return fmt.Errorf("preview health check returned HTTP %d", resp.StatusCode)
 }
 
-// Run executes the end-to-end autonomous agent workflow: token resolution, repo clone,
-// iterative metered execution + verification, and git commit/push upon passing verification.
+// Run executes the end-to-end autonomous agent workflow: token resolution (in internal mode),
+// repository fetch (git clone or signed tarball), iterative execution + verification, and
+// either git commit/push or signed URL patch.diff + builder_meta.json upload.
 func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if r.Config == nil {
 		return nil, errors.New("runner config is nil")
 	}
 	r.runID = ""
+	startTime := time.Now()
+	isExternal := r.Config.OrchestrationMode == "external"
+	pushNone := r.Config.PushMode == "none"
 
-	token, err := r.ResolveToken()
-	if err != nil {
-		return nil, err
+	var token string
+	if !isExternal {
+		var err error
+		token, err = r.ResolveToken()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	exec := r.executor()
 
-	r.logf("cloning repository %s (branch %s) into %s", r.Config.RepoURL, r.Config.BaseBranch, r.Config.WorkspaceDir)
-	if _, err := exec.Run(ctx, "", nil, "git", "clone", "--depth=50", "--branch", r.Config.BaseBranch, r.Config.RepoURL, r.Config.WorkspaceDir); err != nil {
-		return nil, fmt.Errorf("git clone: %w", err)
-	}
+	if pushNone {
+		r.logf("downloading baseline tarball from signed URL into %s", r.Config.WorkspaceDir)
+		if err := r.prepareTarballWorkspace(ctx, exec); err != nil {
+			return nil, fmt.Errorf("prepare tarball workspace: %w", err)
+		}
+	} else {
+		r.logf("cloning repository %s (branch %s) into %s", r.Config.RepoURL, r.Config.BaseBranch, r.Config.WorkspaceDir)
+		if _, err := exec.Run(ctx, "", nil, "git", "clone", "--depth=50", "--branch", r.Config.BaseBranch, r.Config.RepoURL, r.Config.WorkspaceDir); err != nil {
+			return nil, fmt.Errorf("git clone: %w", err)
+		}
 
-	r.logf("checking out working branch %s", r.Config.WorkingBranch)
-	if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "checkout", "-B", r.Config.WorkingBranch); err != nil {
-		return nil, fmt.Errorf("git checkout working branch: %w", err)
+		r.logf("checking out working branch %s", r.Config.WorkingBranch)
+		if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "checkout", "-B", r.Config.WorkingBranch); err != nil {
+			return nil, fmt.Errorf("git checkout working branch: %w", err)
+		}
 	}
 
 	var (
@@ -863,35 +949,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		lastFailure string
 	)
 
-	for iter := 1; iter <= r.Config.MaxIterations; iter++ {
-		r.logf("starting iteration %d/%d", iter, r.Config.MaxIterations)
+	maxIter := r.Config.MaxIterations
+	if maxIter <= 0 {
+		maxIter = 1
+	}
 
-		if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
-			token = latestToken
-		}
+	for iter := 1; iter <= maxIter; iter++ {
+		r.logf("starting iteration %d/%d", iter, maxIter)
 
-		meterResp, err := r.ReportUsageForIteration(ctx, iter, token, r.Config.Model, r.Config.TokensPerIteration, r.Config.CostPerIterationUSD)
-		if meterResp != nil {
-			lastTokens = meterResp.TotalTokensUsed
-			lastCost = meterResp.TotalCostUSD
-			if meterResp.MaxIterations > 0 {
-				r.Config.MaxIterations = int(meterResp.MaxIterations)
-			}
-			if strings.TrimSpace(meterResp.PreviewURL) != "" {
-				r.Config.PreviewURL = strings.TrimSpace(meterResp.PreviewURL)
-			}
-			if liveGuidance := strings.TrimSpace(meterResp.Guidance); liveGuidance != "" {
-				r.Config.Guidance = liveGuidance
-				if r.Config.WorkspaceDir != "" {
-					ensureGitExcludeGuidance(r.Config.WorkspaceDir)
-					_ = os.WriteFile(filepath.Join(r.Config.WorkspaceDir, ".diverge-guidance.md"), []byte(liveGuidance+"\n"), 0600)
-					divergeDir := filepath.Join(r.Config.WorkspaceDir, ".diverge")
-					if mkErr := os.MkdirAll(divergeDir, 0755); mkErr == nil {
-						_ = os.WriteFile(filepath.Join(divergeDir, "guidance.md"), []byte(liveGuidance+"\n"), 0600)
-					}
-				}
-			}
-		}
 		failedResult := func() *RunResult {
 			return &RunResult{
 				Succeeded:       false,
@@ -901,8 +966,38 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				TotalCostUSD:    lastCost,
 			}
 		}
-		if err != nil {
-			return failedResult(), err
+
+		if !isExternal {
+			if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
+				token = latestToken
+			}
+
+			meterResp, err := r.ReportUsageForIteration(ctx, iter, token, r.Config.Model, r.Config.TokensPerIteration, r.Config.CostPerIterationUSD)
+			if meterResp != nil {
+				lastTokens = meterResp.TotalTokensUsed
+				lastCost = meterResp.TotalCostUSD
+				if meterResp.MaxIterations > 0 {
+					r.Config.MaxIterations = int(meterResp.MaxIterations)
+					maxIter = r.Config.MaxIterations
+				}
+				if strings.TrimSpace(meterResp.PreviewURL) != "" {
+					r.Config.PreviewURL = strings.TrimSpace(meterResp.PreviewURL)
+				}
+				if liveGuidance := strings.TrimSpace(meterResp.Guidance); liveGuidance != "" {
+					r.Config.Guidance = liveGuidance
+					if r.Config.WorkspaceDir != "" {
+						ensureGitExcludeGuidance(r.Config.WorkspaceDir)
+						_ = os.WriteFile(filepath.Join(r.Config.WorkspaceDir, ".diverge-guidance.md"), []byte(liveGuidance+"\n"), 0600)
+						divergeDir := filepath.Join(r.Config.WorkspaceDir, ".diverge")
+						if mkErr := os.MkdirAll(divergeDir, 0755); mkErr == nil {
+							_ = os.WriteFile(filepath.Join(divergeDir, "guidance.md"), []byte(liveGuidance+"\n"), 0600)
+						}
+					}
+				}
+			}
+			if err != nil {
+				return failedResult(), err
+			}
 		}
 
 		if r.Config.AgentCommand != "" {
@@ -912,7 +1007,20 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				fmt.Sprintf("DIVERGE_PREVIEW_URL=%s", r.Config.PreviewURL),
 				fmt.Sprintf("DIVERGE_PREVIEW_HEADER_KEY=%s", r.Config.PreviewHeaderKey),
 				fmt.Sprintf("DIVERGE_PREVIEW_HEADER_VALUE=%s", r.Config.PreviewHeaderValue),
-				fmt.Sprintf("DIVERGE_MCP_URL=%s", r.Config.MCPURL),
+			}
+			if !isExternal {
+				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_MCP_URL=%s", r.Config.MCPURL))
+			}
+			if pushNone {
+				// Shadow any ambient SCM credentials in subprocess environment.
+				agentEnv = append(agentEnv,
+					"DIVERGE_SCM_TOKEN=",
+					"GITHUB_TOKEN=",
+					"GITLAB_TOKEN=",
+				)
+			}
+			if isExternal {
+				agentEnv = append(agentEnv, "DIVERGE_MACAROON_TOKEN=")
 			}
 			if lastFailure != "" {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_LAST_FAILURE=%s", lastFailure))
@@ -921,7 +1029,18 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_GUIDANCE=%s", r.Config.Guidance))
 			}
 			if _, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, "sh", "-c", r.Config.AgentCommand); err != nil {
-				return failedResult(), fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
+				runErr := fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
+				if pushNone {
+					_ = r.uploadBuilderMeta(ctx, BuilderMeta{
+						TaskName:   r.Config.TaskName,
+						BaseSHA:    r.Config.BaseSHA,
+						ExitCode:   1,
+						Iterations: iter,
+						DurationMS: time.Since(startTime).Milliseconds(),
+						Error:      runErr.Error(),
+					})
+				}
+				return failedResult(), runErr
 			}
 		}
 
@@ -937,6 +1056,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				fmt.Sprintf("DIVERGE_PREVIEW_HEADER_KEY=%s", r.Config.PreviewHeaderKey),
 				fmt.Sprintf("DIVERGE_PREVIEW_HEADER_VALUE=%s", r.Config.PreviewHeaderValue),
 			}
+			if pushNone {
+				verifyEnv = append(verifyEnv, "DIVERGE_SCM_TOKEN=", "GITHUB_TOKEN=", "GITLAB_TOKEN=")
+			}
 			if verifyOut, err := exec.Run(ctx, r.Config.WorkspaceDir, verifyEnv, "sh", "-c", r.Config.VerifyCommand); err != nil {
 				lastFailure = strings.TrimSpace(verifyOut)
 				if lastFailure == "" {
@@ -945,6 +1067,21 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				r.logf("iteration %d verification failed: %v", iter, err)
 				continue
 			}
+		}
+
+		if pushNone {
+			committed, err := r.publishPatchArtifacts(ctx, exec, iter, startTime)
+			if err != nil {
+				return failedResult(), err
+			}
+			return &RunResult{
+				Succeeded:       true,
+				Iterations:      iter,
+				Committed:       committed,
+				WorkingBranch:   r.Config.WorkingBranch,
+				TotalTokensUsed: lastTokens,
+				TotalCostUSD:    lastCost,
+			}, nil
 		}
 
 		statusRaw, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "status", "--porcelain")
@@ -973,22 +1110,24 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				prURL = createdPRURL
 				r.logf("created pull request: %s", prURL)
 				reportToken := token
-				if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
-					reportToken = latestToken
-				}
-				var reportErr error
-				for attempt := 1; attempt <= 3; attempt++ {
-					if attempt > 1 {
-						if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
-							reportToken = latestToken
+				if !isExternal {
+					if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
+						reportToken = latestToken
+					}
+					var reportErr error
+					for attempt := 1; attempt <= 3; attempt++ {
+						if attempt > 1 {
+							if latestToken, tokErr := r.ResolveToken(); tokErr == nil && latestToken != "" {
+								reportToken = latestToken
+							}
+						}
+						if _, reportErr = r.ReportPullRequest(ctx, iter, reportToken, prURL); reportErr == nil {
+							break
 						}
 					}
-					if _, reportErr = r.ReportPullRequest(ctx, iter, reportToken, prURL); reportErr == nil {
-						break
+					if reportErr != nil {
+						r.logf("warning: failed to report pull request URL to metering server: %v", reportErr)
 					}
-				}
-				if reportErr != nil {
-					r.logf("warning: failed to report pull request URL to metering server: %v", reportErr)
 				}
 			}
 		}
@@ -1004,11 +1143,237 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}, nil
 	}
 
+	if pushNone {
+		_ = r.uploadBuilderMeta(ctx, BuilderMeta{
+			TaskName:     r.Config.TaskName,
+			BaseSHA:      r.Config.BaseSHA,
+			ExitCode:     1,
+			VerifyPassed: false,
+			Iterations:   maxIter,
+			DurationMS:   time.Since(startTime).Milliseconds(),
+			Error:        firstNonEmpty(lastFailure, ErrMaxIterationsReached.Error()),
+		})
+	}
+
 	return &RunResult{
 		Succeeded:       false,
-		Iterations:      r.Config.MaxIterations,
+		Iterations:      maxIter,
 		WorkingBranch:   r.Config.WorkingBranch,
 		TotalTokensUsed: lastTokens,
 		TotalCostUSD:    lastCost,
 	}, ErrMaxIterationsReached
+}
+
+func (r *Runner) prepareTarballWorkspace(ctx context.Context, exec CommandExecutor) error {
+	if r.Config.WorkspaceDir == "" {
+		return errors.New("workspace dir is required")
+	}
+	if err := os.MkdirAll(r.Config.WorkspaceDir, 0755); err != nil {
+		return fmt.Errorf("create workspace dir: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Config.TarballURL, nil)
+	if err != nil {
+		return fmt.Errorf("build tarball request: %w", err)
+	}
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("download tarball: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("tarball download returned HTTP %d", resp.StatusCode)
+	}
+	if err := unpackTarGzSafely(io.LimitReader(resp.Body, maxTarballBytes+1), r.Config.WorkspaceDir); err != nil {
+		return err
+	}
+
+	if _, err := os.Stat(filepath.Join(r.Config.WorkspaceDir, ".git")); os.IsNotExist(err) {
+		if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "init"); err != nil {
+			return fmt.Errorf("git init baseline: %w", err)
+		}
+		if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "add", "-A"); err != nil {
+			return fmt.Errorf("git add baseline: %w", err)
+		}
+		baselineEnv := []string{
+			"GIT_AUTHOR_NAME=Diverge Baseline",
+			"GIT_AUTHOR_EMAIL=baseline@divergedev.com",
+			"GIT_COMMITTER_NAME=Diverge Baseline",
+			"GIT_COMMITTER_EMAIL=baseline@divergedev.com",
+		}
+		if _, err := exec.Run(ctx, r.Config.WorkspaceDir, baselineEnv, "git", "commit", "--allow-empty", "-m", "baseline"); err != nil {
+			return fmt.Errorf("git commit baseline: %w", err)
+		}
+	}
+	return nil
+}
+
+func unpackTarGzSafely(r io.Reader, destDir string) error {
+	gzr, err := gzip.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("open gzip stream: %w", err)
+	}
+	defer func() { _ = gzr.Close() }()
+
+	cleanDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return fmt.Errorf("resolve workspace path: %w", err)
+	}
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read tar entry: %w", err)
+		}
+		cleanName := filepath.Clean(hdr.Name)
+		if cleanName == "." || cleanName == "" {
+			continue
+		}
+		if filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, "..") || strings.Contains(cleanName, string(filepath.Separator)+"..") {
+			return fmt.Errorf("tar entry %q escapes destination", hdr.Name)
+		}
+		target := filepath.Join(cleanDest, cleanName)
+		if target != cleanDest && !strings.HasPrefix(target, cleanDest+string(filepath.Separator)) {
+			return fmt.Errorf("tar entry %q resolved outside workspace", hdr.Name)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return fmt.Errorf("mkdir %q: %w", cleanName, err)
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return fmt.Errorf("mkdir parent for %q: %w", cleanName, err)
+			}
+			mode := os.FileMode(hdr.Mode) & os.ModePerm
+			if mode == 0 {
+				mode = 0644
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return fmt.Errorf("open unpacked file %q: %w", cleanName, err)
+			}
+			n, copyErr := io.Copy(f, io.LimitReader(tr, maxUnpackedFileBytes+1))
+			closeErr := f.Close()
+			if copyErr != nil {
+				return fmt.Errorf("write unpacked file %q: %w", cleanName, copyErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close unpacked file %q: %w", cleanName, closeErr)
+			}
+			if n > maxUnpackedFileBytes {
+				return fmt.Errorf("unpacked file %q exceeds %d bytes", cleanName, maxUnpackedFileBytes)
+			}
+		case tar.TypeXHeader, tar.TypeXGlobalHeader:
+			continue
+		default:
+			return fmt.Errorf("unsupported tar entry type %q for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor, iter int, startTime time.Time) (bool, error) {
+	if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "add", "-N", "."); err != nil {
+		return false, fmt.Errorf("git add -N: %w", err)
+	}
+	patchOut, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", "HEAD")
+	if err != nil {
+		return false, fmt.Errorf("git diff: %w", err)
+	}
+	changedRaw, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--name-only", "HEAD")
+	if err != nil {
+		return false, fmt.Errorf("git diff --name-only: %w", err)
+	}
+	var changedFiles []string
+	for _, line := range strings.Split(strings.TrimSpace(changedRaw), "\n") {
+		if f := strings.TrimSpace(line); f != "" {
+			changedFiles = append(changedFiles, f)
+		}
+	}
+
+	patchBytes := []byte(patchOut)
+	sum := sha256.Sum256(patchBytes)
+	patchSHA := hex.EncodeToString(sum[:])
+
+	outDir := r.Config.OutDir
+	if outDir == "" {
+		outDir = DefaultOutDir
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return false, fmt.Errorf("create output dir %q: %w", outDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "patch.diff"), patchBytes, 0600); err != nil {
+		return false, fmt.Errorf("write patch.diff: %w", err)
+	}
+	if err := r.putSignedURL(ctx, r.Config.UploadPatchURL, patchBytes); err != nil {
+		return false, fmt.Errorf("upload patch.diff: %w", err)
+	}
+
+	meta := BuilderMeta{
+		TaskName:     r.Config.TaskName,
+		BaseSHA:      r.Config.BaseSHA,
+		ExitCode:     0,
+		VerifyPassed: true,
+		Iterations:   iter,
+		DurationMS:   time.Since(startTime).Milliseconds(),
+		DiffBytes:    len(patchBytes),
+		ChangedFiles: changedFiles,
+		PatchSHA256:  patchSHA,
+	}
+	if err := r.uploadBuilderMeta(ctx, meta); err != nil {
+		return len(patchBytes) > 0, err
+	}
+	return len(patchBytes) > 0, nil
+}
+
+func (r *Runner) uploadBuilderMeta(ctx context.Context, meta BuilderMeta) error {
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal builder_meta.json: %w", err)
+	}
+	outDir := r.Config.OutDir
+	if outDir == "" {
+		outDir = DefaultOutDir
+	}
+	if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
+		_ = os.WriteFile(filepath.Join(outDir, "builder_meta.json"), metaBytes, 0600)
+	}
+	if strings.TrimSpace(r.Config.UploadMetaURL) == "" {
+		return nil
+	}
+	if err := r.putSignedURL(ctx, r.Config.UploadMetaURL, metaBytes); err != nil {
+		return fmt.Errorf("upload builder_meta.json: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) putSignedURL(ctx context.Context, signedURL string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("create PUT request: %w", err)
+	}
+	req.ContentLength = int64(len(data))
+	resp, err := r.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("PUT returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

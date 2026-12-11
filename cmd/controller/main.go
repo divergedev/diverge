@@ -108,6 +108,8 @@ func main() {
 	flag.StringVar(&defaultNamespace, "default-namespace", "default", "Default namespace to create environments in")
 	var enablePreviewGroups bool
 	flag.BoolVar(&enablePreviewGroups, "enable-previewgroups", true, "Enable the cluster-scoped PreviewGroup reconciler (set false in strictly namespace-scoped RBAC deployments)")
+	var enableEnvironments bool
+	flag.BoolVar(&enableEnvironments, "enable-environments", true, "Enable the Environment reconciler (set false in AgentTask-only deployments)")
 	var tunnelServerServiceRaw string
 	var tunnelProxyPort int
 	flag.StringVar(&tunnelServerServiceRaw, "tunnel-server-service", "", "Namespace/name of the diverge-server Service used to resolve pod IPs for tunnel-backed local previews (e.g. diverge-system/diverge-server)")
@@ -200,13 +202,22 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "divergedev.com",
-		WebhookServer:          webhookserver.NewServer(webhookserver.Options{Port: webhookPort}),
 	}
+	if webhookPort > 0 {
+		mgrOpts.WebhookServer = webhookserver.NewServer(webhookserver.Options{Port: webhookPort})
+	}
+	var disableCacheFor []client.Object
 	if !enablePreviewGroups {
-		// Prevent starting a cluster-wide PreviewGroup informer when rbac.namespaceScoped=true.
+		disableCacheFor = append(disableCacheFor, &divergeiov1alpha1.PreviewGroup{})
+	}
+	if !enableEnvironments {
+		disableCacheFor = append(disableCacheFor, &divergeiov1alpha1.Environment{})
+	}
+	if len(disableCacheFor) > 0 {
+		// Prevent starting unused informers when running scoped/AgentTask-only controller modes.
 		mgrOpts.Client = client.Options{
 			Cache: &client.CacheOptions{
-				DisableFor: []client.Object{&divergeiov1alpha1.PreviewGroup{}},
+				DisableFor: disableCacheFor,
 			},
 		}
 	}
@@ -335,26 +346,30 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = (&controller.EnvironmentReconciler{
-		Client:              mgr.GetClient(),
-		APIReader:           mgr.GetAPIReader(),
-		Scheme:              mgr.GetScheme(),
-		Recorder:            events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
-		Router:              routerImpl,
-		DatabaseProvider:    dbProviderImpl,
-		ChangeDetector:      detectorImpl,
-		Notifier:            notifierImpl,
-		StatusReporter:      statusReporterImpl,
-		Deployer:            deployerImpl,
-		TestRunner:          testRunnerImpl,
-		AsyncProvisioner:    asyncProviderImpl,
-		FeatureProvider:     featureProviderImpl,
-		BudgetAlerter:       finops.NewBudgetAlertDispatcher("", nil),
-		ClusterClients:      clusterMgr,
-		TunnelServerService: tunnelServerSvc,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "Environment")
-		os.Exit(1)
+	if enableEnvironments {
+		if err = (&controller.EnvironmentReconciler{
+			Client:              mgr.GetClient(),
+			APIReader:           mgr.GetAPIReader(),
+			Scheme:              mgr.GetScheme(),
+			Recorder:            events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
+			Router:              routerImpl,
+			DatabaseProvider:    dbProviderImpl,
+			ChangeDetector:      detectorImpl,
+			Notifier:            notifierImpl,
+			StatusReporter:      statusReporterImpl,
+			Deployer:            deployerImpl,
+			TestRunner:          testRunnerImpl,
+			AsyncProvisioner:    asyncProviderImpl,
+			FeatureProvider:     featureProviderImpl,
+			BudgetAlerter:       finops.NewBudgetAlertDispatcher("", nil),
+			ClusterClients:      clusterMgr,
+			TunnelServerService: tunnelServerSvc,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "Environment")
+			os.Exit(1)
+		}
+	} else {
+		setupLog.Info("Environment reconciler disabled via --enable-environments=false")
 	}
 
 	if enablePreviewGroups {
@@ -415,19 +430,25 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
-	if err = divergeiov1alpha1.SetupEnvironmentWebhookWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create webhook", "webhook", "Environment")
-		os.Exit(1)
-	}
-	if enablePreviewGroups {
-		if err = divergeiov1alpha1.SetupPreviewGroupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "PreviewGroup")
+	if webhookPort > 0 {
+		if enableEnvironments {
+			if err = divergeiov1alpha1.SetupEnvironmentWebhookWithManager(mgr); err != nil {
+				setupLog.Error(err, "unable to create webhook", "webhook", "Environment")
+				os.Exit(1)
+			}
+		}
+		if enablePreviewGroups {
+			if err = divergeiov1alpha1.SetupPreviewGroupWebhookWithManager(mgr); err != nil {
+				setupLog.Error(err, "unable to create webhook", "webhook", "PreviewGroup")
+				os.Exit(1)
+			}
+		}
+		if err = divergeiov1alpha1.SetupAgentTaskWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create webhook", "webhook", "AgentTask")
 			os.Exit(1)
 		}
-	}
-	if err = divergeiov1alpha1.SetupAgentTaskWebhookWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create webhook", "webhook", "AgentTask")
-		os.Exit(1)
+	} else {
+		setupLog.Info("Admission webhook server disabled via --webhook-port<=0")
 	}
 
 	// Setup webhook server for GitLab events

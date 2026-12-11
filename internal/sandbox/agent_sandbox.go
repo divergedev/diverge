@@ -298,145 +298,374 @@ var DefaultResourceBounds = map[string]interface{}{
 	},
 }
 
-// BuildSandboxClaimSpec constructs a modular SandboxClaim spec according to task configurations.
-func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
-	spec := map[string]interface{}{}
-	if task.Spec.Sandbox.PoolRef != "" {
-		spec["warmPoolRef"] = map[string]interface{}{
-			"name": task.Spec.Sandbox.PoolRef,
-		}
-		return spec
-	}
-	if task.Spec.Sandbox.TemplateRef != "" {
-		spec["sandboxTemplateRef"] = map[string]interface{}{
-			"name": task.Spec.Sandbox.TemplateRef,
-		}
-		return spec
-	}
-
+// buildTaskContainerEnv constructs the canonical environment variables for an AgentTask sandbox container,
+// enforcing external orchestration and PushMode=none credential isolation.
+func buildTaskContainerEnv(task *v1alpha1.AgentTask) []corev1.EnvVar {
 	baseBranch := task.Spec.Repository.BaseBranch
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
 
-	serverBaseURL := resolveServerBaseURL()
 	previewEnvName := strings.TrimSpace(task.Annotations["divergedev.com/preview-environment"])
 	if previewEnvName == "" {
 		previewEnvName = fmt.Sprintf("agent-preview-%s", pkgauth.TaskLabelValue(task.Name))
 	}
-	envVars := []interface{}{
-		map[string]interface{}{"name": "HOME", "value": "/tmp"},
-		map[string]interface{}{"name": "GIT_CONFIG_GLOBAL", "value": "/tmp/.gitconfig"},
-		map[string]interface{}{"name": "GIT_AUTHOR_NAME", "value": "Diverge Agent"},
-		map[string]interface{}{"name": "GIT_AUTHOR_EMAIL", "value": "agent@divergedev.com"},
-		map[string]interface{}{"name": "GIT_COMMITTER_NAME", "value": "Diverge Agent"},
-		map[string]interface{}{"name": "GIT_COMMITTER_EMAIL", "value": "agent@divergedev.com"},
-		map[string]interface{}{"name": "DIVERGE_TASK_NAME", "value": task.Name},
-		map[string]interface{}{"name": "DIVERGE_TASK_NAMESPACE", "value": task.Namespace},
-		map[string]interface{}{"name": "DIVERGE_OBJECTIVE", "value": task.Spec.Objective},
-		map[string]interface{}{"name": "DIVERGE_REPO_URL", "value": task.Spec.Repository.URL},
-		map[string]interface{}{"name": "DIVERGE_BASE_BRANCH", "value": baseBranch},
-		map[string]interface{}{"name": "DIVERGE_WORKING_BRANCH", "value": task.Spec.Repository.WorkingBranch},
-		map[string]interface{}{"name": "DIVERGE_DRAFT_PR", "value": strconv.FormatBool(task.Spec.DraftPR)},
-		map[string]interface{}{"name": "DIVERGE_BUDGET_USD", "value": task.Spec.BudgetUSD},
-		map[string]interface{}{"name": "DIVERGE_MAX_ITERATIONS", "value": strconv.Itoa(int(task.Spec.MaxIterations))},
-		map[string]interface{}{"name": "DIVERGE_TOKEN_FILE", "value": "/etc/diverge/token/token"},
-		map[string]interface{}{"name": "DIVERGE_MCP_URL", "value": serverBaseURL + "/mcp"},
-		map[string]interface{}{"name": "DIVERGE_METER_URL", "value": serverBaseURL + "/api/v1/agenttask/meter"},
-		map[string]interface{}{"name": "DIVERGE_PREVIEW_HEADER_KEY", "value": "x-diverge-env"},
-		map[string]interface{}{"name": "DIVERGE_PREVIEW_HEADER_VALUE", "value": previewEnvName},
+
+	env := []corev1.EnvVar{
+		{Name: "HOME", Value: "/tmp"},
+		{Name: "GIT_CONFIG_GLOBAL", Value: "/tmp/.gitconfig"},
+		{Name: "GIT_AUTHOR_NAME", Value: "Diverge Agent"},
+		{Name: "GIT_AUTHOR_EMAIL", Value: "agent@divergedev.com"},
+		{Name: "GIT_COMMITTER_NAME", Value: "Diverge Agent"},
+		{Name: "GIT_COMMITTER_EMAIL", Value: "agent@divergedev.com"},
+		{Name: "DIVERGE_TASK_NAME", Value: task.Name},
+		{Name: "DIVERGE_TASK_NAMESPACE", Value: task.Namespace},
+		{Name: "DIVERGE_OBJECTIVE", Value: task.Spec.Objective},
+		{Name: "DIVERGE_REPO_URL", Value: task.Spec.Repository.URL},
+		{Name: "DIVERGE_BASE_BRANCH", Value: baseBranch},
+		{Name: "DIVERGE_WORKING_BRANCH", Value: task.Spec.Repository.WorkingBranch},
+		{Name: "DIVERGE_DRAFT_PR", Value: strconv.FormatBool(task.Spec.DraftPR)},
+		{Name: "DIVERGE_BUDGET_USD", Value: task.Spec.BudgetUSD},
+		{Name: "DIVERGE_MAX_ITERATIONS", Value: strconv.Itoa(int(task.Spec.MaxIterations))},
+		{Name: "DIVERGE_PREVIEW_HEADER_KEY", Value: "x-diverge-env"},
+		{Name: "DIVERGE_PREVIEW_HEADER_VALUE", Value: previewEnvName},
+	}
+
+	if task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal {
+		env = append(env, corev1.EnvVar{Name: "DIVERGE_ORCHESTRATION_MODE", Value: string(v1alpha1.AgentTaskOrchestrationModeExternal)})
+	} else {
+		serverBaseURL := resolveServerBaseURL()
+		env = append(env,
+			corev1.EnvVar{Name: "DIVERGE_TOKEN_FILE", Value: "/etc/diverge/token/token"},
+			corev1.EnvVar{Name: "DIVERGE_MCP_URL", Value: serverBaseURL + "/mcp"},
+			corev1.EnvVar{Name: "DIVERGE_METER_URL", Value: serverBaseURL + "/api/v1/agenttask/meter"},
+		)
 	}
 
 	if previewURL := strings.TrimSpace(task.Annotations["divergedev.com/preview-url"]); previewURL != "" {
-		envVars = append(envVars, map[string]interface{}{"name": "DIVERGE_PREVIEW_URL", "value": previewURL})
+		env = append(env, corev1.EnvVar{Name: "DIVERGE_PREVIEW_URL", Value: previewURL})
 	}
 	if guidance := strings.TrimSpace(task.Annotations["divergedev.com/guidance"]); guidance != "" {
-		envVars = append(envVars, map[string]interface{}{"name": "DIVERGE_GUIDANCE", "value": guidance})
+		env = append(env, corev1.EnvVar{Name: "DIVERGE_GUIDANCE", Value: guidance})
 	}
-	if scmSecret := strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]); IsAllowedSCMSecretName(scmSecret) {
-		envVars = append(envVars, map[string]interface{}{
-			"name": "DIVERGE_SCM_TOKEN",
-			"valueFrom": map[string]interface{}{
-				"secretKeyRef": map[string]interface{}{
-					"name":     scmSecret,
-					"key":      "token",
-					"optional": true,
+
+	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone {
+		env = append(env,
+			corev1.EnvVar{Name: "DIVERGE_PUSH_MODE", Value: string(v1alpha1.AgentTaskPushModeNone)},
+			corev1.EnvVar{Name: "DIVERGE_OUT_DIR", Value: "/work/out"},
+		)
+		if u := strings.TrimSpace(task.Spec.Repository.TarballURL); u != "" {
+			env = append(env, corev1.EnvVar{Name: "DIVERGE_TARBALL_URL", Value: u})
+		}
+		if sha := strings.TrimSpace(task.Spec.Repository.BaseSHA); sha != "" {
+			env = append(env, corev1.EnvVar{Name: "DIVERGE_BASE_SHA", Value: sha})
+		}
+		if u := strings.TrimSpace(task.Spec.Repository.UploadPatchURL); u != "" {
+			env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_PATCH_URL", Value: u})
+		}
+		if u := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); u != "" {
+			env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_META_URL", Value: u})
+		}
+	} else if scmSecret := strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]); IsAllowedSCMSecretName(scmSecret) {
+		env = append(env, corev1.EnvVar{
+			Name: "DIVERGE_SCM_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: scmSecret},
+					Key:                  "token",
+					Optional:             ptr(true),
 				},
 			},
 		})
+	}
+
+	if len(task.Spec.Sandbox.Env) > 0 {
+		env = mergeTaskEnvVars(env, task.Spec.Sandbox.Env, task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone, task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal)
+	}
+	return env
+}
+
+func mergeTaskEnvVars(base, overrides []corev1.EnvVar, pushNone, external bool) []corev1.EnvVar {
+	indexByName := make(map[string]int, len(base))
+	out := make([]corev1.EnvVar, len(base))
+	copy(out, base)
+	for i, e := range out {
+		indexByName[e.Name] = i
+	}
+	for _, ov := range overrides {
+		name := strings.TrimSpace(ov.Name)
+		if name == "" {
+			continue
+		}
+		if pushNone && (name == "DIVERGE_SCM_TOKEN" || name == "GITHUB_TOKEN" || name == "GITLAB_TOKEN") {
+			continue
+		}
+		if external && (name == "DIVERGE_TOKEN_FILE" || name == "DIVERGE_MCP_URL" || name == "DIVERGE_METER_URL" || name == "DIVERGE_MACAROON_TOKEN") {
+			continue
+		}
+		ov.Name = name
+		if idx, exists := indexByName[name]; exists {
+			out[idx] = ov
+		} else {
+			indexByName[name] = len(out)
+			out = append(out, ov)
+		}
+	}
+	return out
+}
+
+func toUnstructuredEnvList(env []corev1.EnvVar) []interface{} {
+	out := make([]interface{}, 0, len(env))
+	for _, e := range env {
+		item := map[string]interface{}{"name": e.Name}
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+			sec := map[string]interface{}{
+				"name": e.ValueFrom.SecretKeyRef.Name,
+				"key":  e.ValueFrom.SecretKeyRef.Key,
+			}
+			if e.ValueFrom.SecretKeyRef.Optional != nil {
+				sec["optional"] = *e.ValueFrom.SecretKeyRef.Optional
+			}
+			item["valueFrom"] = map[string]interface{}{"secretKeyRef": sec}
+		} else {
+			item["value"] = e.Value
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func toClaimEnvList(env []corev1.EnvVar) []interface{} {
+	out := make([]interface{}, 0, len(env))
+	for _, e := range env {
+		if e.ValueFrom != nil {
+			continue
+		}
+		out = append(out, map[string]interface{}{
+			"name":  e.Name,
+			"value": e.Value,
+		})
+	}
+	return out
+}
+
+func resolvedImage(task *v1alpha1.AgentTask) string {
+	if img := strings.TrimSpace(task.Spec.Sandbox.Image); img != "" {
+		return img
+	}
+	if img := strings.TrimSpace(task.Annotations["divergedev.com/sandbox-image"]); img != "" {
+		return img
+	}
+	return DefaultAgentImage
+}
+
+func resolvedRuntimeClass(task *v1alpha1.AgentTask) string {
+	if rc := strings.TrimSpace(task.Spec.Sandbox.RuntimeClassName); rc != "" {
+		return rc
+	}
+	return strings.TrimSpace(task.Annotations["divergedev.com/runtime-class"])
+}
+
+func resolvedVolumeSize(task *v1alpha1.AgentTask) string {
+	if sz := strings.TrimSpace(task.Spec.Sandbox.VolumeSize); sz != "" {
+		return sz
+	}
+	return "10Gi"
+}
+
+func taskPodLabels(task *v1alpha1.AgentTask) map[string]interface{} {
+	labels := map[string]interface{}{
+		"divergedev.com/agent-task":    pkgauth.TaskLabelValue(task.Name),
+		"app.kubernetes.io/managed-by": "diverge",
+	}
+	if runID := strings.TrimSpace(task.Labels["azra.dev/factory-run-id"]); runID != "" {
+		labels["azra.dev/factory-run-id"] = runID
+	} else if runID := strings.TrimSpace(task.Annotations["azra.dev/factory-run-id"]); runID != "" {
+		labels["azra.dev/factory-run-id"] = runID
+	}
+	return labels
+}
+
+// BuildSandboxClaimSpec constructs a modular SandboxClaim spec according to task configurations.
+func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
+	spec := map[string]interface{}{}
+	env := buildTaskContainerEnv(task)
+	labels := taskPodLabels(task)
+
+	hasPool := strings.TrimSpace(task.Spec.Sandbox.PoolRef) != ""
+	hasTemplate := strings.TrimSpace(task.Spec.Sandbox.TemplateRef) != ""
+
+	if hasPool || hasTemplate {
+		if hasPool {
+			spec["warmPoolRef"] = map[string]interface{}{
+				"name": task.Spec.Sandbox.PoolRef,
+			}
+		}
+		if hasTemplate {
+			spec["sandboxTemplateRef"] = map[string]interface{}{
+				"name": task.Spec.Sandbox.TemplateRef,
+			}
+		}
+		spec["env"] = toClaimEnvList(env)
+		spec["additionalPodMetadata"] = map[string]interface{}{
+			"labels": labels,
+		}
+		lifecycle := map[string]interface{}{
+			"shutdownPolicy": "Delete",
+		}
+		if task.Spec.TTLSecondsAfterFinished != nil {
+			lifecycle["ttlSecondsAfterFinished"] = int64(*task.Spec.TTLSecondsAfterFinished)
+		}
+		spec["lifecycle"] = lifecycle
+		return spec
+	}
+
+	isExternal := task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal
+	useOutWorkDir := task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || task.Spec.Sandbox.EphemeralWorkspace
+
+	resources := DefaultResourceBounds
+	if task.Spec.Sandbox.Resources != nil {
+		resMap := map[string]interface{}{}
+		if len(task.Spec.Sandbox.Resources.Requests) > 0 {
+			reqs := map[string]interface{}{}
+			for k, q := range task.Spec.Sandbox.Resources.Requests {
+				reqs[string(k)] = q.String()
+			}
+			resMap["requests"] = reqs
+		}
+		if len(task.Spec.Sandbox.Resources.Limits) > 0 {
+			lims := map[string]interface{}{}
+			for k, q := range task.Spec.Sandbox.Resources.Limits {
+				lims[string(k)] = q.String()
+			}
+			resMap["limits"] = lims
+		}
+		if len(resMap) > 0 {
+			resources = resMap
+		}
+	}
+
+	mounts := []interface{}{
+		map[string]interface{}{
+			"name":      "workspace",
+			"mountPath": "/workspace",
+		},
+		map[string]interface{}{
+			"name":      "tmp",
+			"mountPath": "/tmp",
+		},
+	}
+	volumes := []interface{}{
+		map[string]interface{}{
+			"name": "workspace",
+			"emptyDir": map[string]interface{}{
+				"sizeLimit": resolvedVolumeSize(task),
+			},
+		},
+		map[string]interface{}{
+			"name": "tmp",
+			"emptyDir": map[string]interface{}{
+				"sizeLimit": "1Gi",
+			},
+		},
+	}
+	if useOutWorkDir {
+		mounts = append(mounts, map[string]interface{}{
+			"name":      "work",
+			"mountPath": "/work",
+		})
+		volumes = append(volumes, map[string]interface{}{
+			"name": "work",
+			"emptyDir": map[string]interface{}{
+				"sizeLimit": "2Gi",
+			},
+		})
+	}
+	if !isExternal {
+		mounts = append(mounts, map[string]interface{}{
+			"name":      "token",
+			"mountPath": "/etc/diverge/token",
+			"readOnly":  true,
+		})
+		volumes = append(volumes, map[string]interface{}{
+			"name": "token",
+			"secret": map[string]interface{}{
+				"secretName":  pkgauth.SecretName(task.Name),
+				"defaultMode": int64(0400),
+				"optional":    true,
+			},
+		})
+	}
+
+	podSpec := map[string]interface{}{
+		"automountServiceAccountToken": false,
+		"securityContext": map[string]interface{}{
+			"runAsNonRoot": true,
+			"runAsUser":    int64(10001),
+			"seccompProfile": map[string]interface{}{
+				"type": "RuntimeDefault",
+			},
+		},
+		"containers": []interface{}{
+			map[string]interface{}{
+				"name":      "agent",
+				"image":     resolvedImage(task),
+				"env":       toUnstructuredEnvList(env),
+				"resources": resources,
+				"securityContext": map[string]interface{}{
+					"allowPrivilegeEscalation": false,
+					"readOnlyRootFilesystem":   true,
+					"capabilities": map[string]interface{}{
+						"drop": []interface{}{"ALL"},
+					},
+				},
+				"volumeMounts": mounts,
+			},
+		},
+		"volumes": volumes,
+	}
+
+	if rc := resolvedRuntimeClass(task); rc != "" {
+		podSpec["runtimeClassName"] = rc
+	}
+	if len(task.Spec.Sandbox.NodeSelector) > 0 {
+		ns := map[string]interface{}{}
+		for k, v := range task.Spec.Sandbox.NodeSelector {
+			ns[k] = v
+		}
+		podSpec["nodeSelector"] = ns
+	}
+	if len(task.Spec.Sandbox.Tolerations) > 0 {
+		tols := make([]interface{}, 0, len(task.Spec.Sandbox.Tolerations))
+		for _, t := range task.Spec.Sandbox.Tolerations {
+			m := map[string]interface{}{}
+			if t.Key != "" {
+				m["key"] = t.Key
+			}
+			if t.Operator != "" {
+				m["operator"] = string(t.Operator)
+			}
+			if t.Value != "" {
+				m["value"] = t.Value
+			}
+			if t.Effect != "" {
+				m["effect"] = string(t.Effect)
+			}
+			if t.TolerationSeconds != nil {
+				m["tolerationSeconds"] = *t.TolerationSeconds
+			}
+			tols = append(tols, m)
+		}
+		podSpec["tolerations"] = tols
 	}
 
 	// Standalone pod template fallback with explicit resource bounds, ephemeral disk limits,
 	// NetworkPolicy isolation labels, and non-root security context.
 	spec["template"] = map[string]interface{}{
 		"metadata": map[string]interface{}{
-			"labels": map[string]interface{}{
-				"divergedev.com/agent-task":    pkgauth.TaskLabelValue(task.Name),
-				"app.kubernetes.io/managed-by": "diverge",
-			},
+			"labels": labels,
 		},
-		"spec": map[string]interface{}{
-			"automountServiceAccountToken": false,
-			"securityContext": map[string]interface{}{
-				"runAsNonRoot": true,
-				"runAsUser":    int64(10001),
-				"seccompProfile": map[string]interface{}{
-					"type": "RuntimeDefault",
-				},
-			},
-			"containers": []interface{}{
-				map[string]interface{}{
-					"name":      "agent",
-					"image":     DefaultAgentImage,
-					"env":       envVars,
-					"resources": DefaultResourceBounds,
-					"securityContext": map[string]interface{}{
-						"allowPrivilegeEscalation": false,
-						"readOnlyRootFilesystem":   true,
-						"capabilities": map[string]interface{}{
-							"drop": []interface{}{"ALL"},
-						},
-					},
-					"volumeMounts": []interface{}{
-						map[string]interface{}{
-							"name":      "workspace",
-							"mountPath": "/workspace",
-						},
-						map[string]interface{}{
-							"name":      "tmp",
-							"mountPath": "/tmp",
-						},
-						map[string]interface{}{
-							"name":      "token",
-							"mountPath": "/etc/diverge/token",
-							"readOnly":  true,
-						},
-					},
-				},
-			},
-			"volumes": []interface{}{
-				map[string]interface{}{
-					"name": "workspace",
-					"emptyDir": map[string]interface{}{
-						"sizeLimit": "10Gi",
-					},
-				},
-				map[string]interface{}{
-					"name": "tmp",
-					"emptyDir": map[string]interface{}{
-						"sizeLimit": "1Gi",
-					},
-				},
-				map[string]interface{}{
-					"name": "token",
-					"secret": map[string]interface{}{
-						"secretName":  pkgauth.SecretName(task.Name),
-						"defaultMode": int64(0400),
-						"optional":    true,
-					},
-				},
-			},
-		},
+		"spec": podSpec,
 	}
 	return spec
 }

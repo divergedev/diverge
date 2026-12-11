@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -213,6 +214,84 @@ func TestValidateAgentTask(t *testing.T) {
 			},
 			wantErrs:  2,
 			wantField: "spec.maxIterations",
+		},
+		{
+			name: "valid pushMode=none with external orchestration and signed URLs",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "builder-run-1",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:         "Run deterministic go mod tidy",
+					OrchestrationMode: AgentTaskOrchestrationModeExternal,
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "https://storage.googleapis.com/bucket/base.tar.gz?X-Goog-Signature=abc",
+						BaseSHA:        "deadbeef",
+						UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff?X-Goog-Signature=def",
+						UploadMetaURL:  "https://storage.googleapis.com/bucket/meta.json?X-Goog-Signature=ghi",
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "pushMode=none rejects scm-secret annotation and missing tarballURL",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "builder-run-bad",
+					Namespace:   "factory-sandboxes",
+					Annotations: map[string]string{"divergedev.com/scm-secret": "gitlab-token"},
+				},
+				Spec: AgentTaskSpec{
+					Objective: "Fix lint",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
+					},
+				},
+			},
+			wantErrs:  2,
+			wantField: "tarballURL",
+		},
+		{
+			name: "pushMode=none rejects DIVERGE_SCM_TOKEN in sandbox env",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "builder-run-env-bad",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective: "Fix lint",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "https://storage.googleapis.com/bucket/base.tar.gz",
+						UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
+					},
+					Sandbox: AgentTaskSandbox{
+						Env: []corev1.EnvVar{{Name: "DIVERGE_SCM_TOKEN", Value: "glpat-secret"}},
+					},
+				},
+			},
+			wantErrs:  1,
+			wantField: "spec.sandbox.env",
+		},
+		{
+			name: "invalid orchestrationMode",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "bad-orch",
+					Namespace: "default",
+				},
+				Spec: AgentTaskSpec{
+					Objective:         "Fix bug",
+					OrchestrationMode: AgentTaskOrchestrationMode("unknown"),
+					Repository:        AgentTaskRepository{URL: "https://github.com/org/repo"},
+				},
+			},
+			wantErrs:  1,
+			wantField: "spec.orchestrationMode",
 		},
 	}
 
