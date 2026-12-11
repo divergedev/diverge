@@ -1,4 +1,7 @@
 {{- if and .Values.webhook.validatingWebhook.enabled (not .Values.rbac.namespaceScoped) }}
+{{- if le (int .Values.webhook.port) 0 }}
+{{- fail "webhook.port must be > 0 when webhook.validatingWebhook.enabled=true" }}
+{{- end }}
 {{- if and (not .Values.certManager.enabled) (not .Values.webhook.validatingWebhook.caBundle) }}
 {{- fail "webhook.validatingWebhook.caBundle is required when webhook.validatingWebhook.enabled=true and certManager.enabled=false" }}
 {{- end }}

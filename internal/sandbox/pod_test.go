@@ -399,3 +399,46 @@ func TestPodSandboxProvider_SuspendAndResume(t *testing.T) {
 	require.NoError(t, c.Get(ctx, podKey, pod))
 	assert.NotEqual(t, corev1.PodFailed, pod.Status.Phase)
 }
+
+func TestPodSandboxProvider_LimitsOnlyAndInvalidVolumeSize(t *testing.T) {
+	ctx := context.Background()
+	scheme := buildPodTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	p := NewPodSandboxProvider(c, nil, scheme)
+
+	taskLimitsOnly := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-limits-only",
+			Namespace: "default",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective: "Run lightweight task",
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+				},
+			},
+		},
+	}
+	_, err := p.Provision(ctx, taskLimitsOnly)
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: SandboxPodName(taskLimitsOnly.Name)}, pod))
+	assert.Empty(t, pod.Spec.Containers[0].Resources.Requests)
+	assert.Equal(t, resource.MustParse("100m"), pod.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU])
+
+	taskBadVol := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-bad-vol", Namespace: "default"},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective: "Bad volume",
+			Sandbox:   v1alpha1.AgentTaskSandbox{VolumeSize: "not-a-quantity"},
+		},
+	}
+	_, err = p.Provision(ctx, taskBadVol)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "volumeSize")
+}

@@ -293,6 +293,69 @@ func TestValidateAgentTask(t *testing.T) {
 			wantErrs:  1,
 			wantField: "spec.orchestrationMode",
 		},
+		{
+			name: "pushMode=none rejects plain http signed URLs",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "builder-http-url",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective: "Fix lint",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "http://storage.googleapis.com/bucket/base.tar.gz",
+						UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
+					},
+				},
+			},
+			wantErrs:  1,
+			wantField: "tarballURL",
+		},
+		{
+			name: "invalid sandbox.volumeSize rejected",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "bad-vol-size",
+					Namespace: "default",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Fix bug",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox:    AgentTaskSandbox{VolumeSize: "not-a-quantity"},
+				},
+			},
+			wantErrs:  1,
+			wantField: "spec.sandbox.volumeSize",
+		},
+		{
+			name: "poolRef rejects template-owned runtime, placement, emptyDir, and valueFrom",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pool-conflicts",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Fix bug",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						PoolRef:            "factory-sandbox-go",
+						RuntimeClassName:   "gvisor",
+						EphemeralWorkspace: true,
+						Env: []corev1.EnvVar{{
+							Name: "SECRET_ENV",
+							ValueFrom: &corev1.EnvVarSource{
+								SecretKeyRef: &corev1.SecretKeySelector{
+									LocalObjectReference: corev1.LocalObjectReference{Name: "s"},
+									Key:                  "k",
+								},
+							},
+						}},
+					},
+				},
+			},
+			wantErrs: 3,
+		},
 	}
 
 	for _, tt := range tests {
@@ -357,6 +420,18 @@ func TestAgentTaskValidatorLifecycle(t *testing.T) {
 
 	if _, err := v.ValidateUpdate(ctx, validTask, validTask); err != nil {
 		t.Errorf("ValidateUpdate to valid task returned error: %v", err)
+	}
+
+	externalTask := validTask.DeepCopy()
+	externalTask.Spec.OrchestrationMode = AgentTaskOrchestrationModeExternal
+	if _, err := v.ValidateUpdate(ctx, validTask, externalTask); err == nil {
+		t.Error("ValidateUpdate changing orchestrationMode expected error, got nil")
+	}
+
+	internalExplicitTask := validTask.DeepCopy()
+	internalExplicitTask.Spec.OrchestrationMode = AgentTaskOrchestrationModeInternal
+	if _, err := v.ValidateUpdate(ctx, validTask, internalExplicitTask); err != nil {
+		t.Errorf("ValidateUpdate from empty to explicit internal returned error: %v", err)
 	}
 
 	if _, err := v.ValidateDelete(ctx, invalidTask); err != nil {

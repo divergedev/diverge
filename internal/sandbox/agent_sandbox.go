@@ -397,6 +397,11 @@ func mergeTaskEnvVars(base, overrides []corev1.EnvVar, pushNone, external bool) 
 		if name == "" {
 			continue
 		}
+		switch name {
+		case "DIVERGE_PUSH_MODE", "DIVERGE_ORCHESTRATION_MODE", "DIVERGE_TARBALL_URL",
+			"DIVERGE_UPLOAD_PATCH_URL", "DIVERGE_UPLOAD_META_URL", "DIVERGE_OUT_DIR":
+			continue
+		}
 		if pushNone && (name == "DIVERGE_SCM_TOKEN" || name == "GITHUB_TOKEN" || name == "GITLAB_TOKEN") {
 			continue
 		}
@@ -418,15 +423,54 @@ func toUnstructuredEnvList(env []corev1.EnvVar) []interface{} {
 	out := make([]interface{}, 0, len(env))
 	for _, e := range env {
 		item := map[string]interface{}{"name": e.Name}
-		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
-			sec := map[string]interface{}{
-				"name": e.ValueFrom.SecretKeyRef.Name,
-				"key":  e.ValueFrom.SecretKeyRef.Key,
+		if e.ValueFrom != nil {
+			vf := map[string]interface{}{}
+			if e.ValueFrom.SecretKeyRef != nil {
+				sec := map[string]interface{}{
+					"name": e.ValueFrom.SecretKeyRef.Name,
+					"key":  e.ValueFrom.SecretKeyRef.Key,
+				}
+				if e.ValueFrom.SecretKeyRef.Optional != nil {
+					sec["optional"] = *e.ValueFrom.SecretKeyRef.Optional
+				}
+				vf["secretKeyRef"] = sec
 			}
-			if e.ValueFrom.SecretKeyRef.Optional != nil {
-				sec["optional"] = *e.ValueFrom.SecretKeyRef.Optional
+			if e.ValueFrom.ConfigMapKeyRef != nil {
+				cm := map[string]interface{}{
+					"name": e.ValueFrom.ConfigMapKeyRef.Name,
+					"key":  e.ValueFrom.ConfigMapKeyRef.Key,
+				}
+				if e.ValueFrom.ConfigMapKeyRef.Optional != nil {
+					cm["optional"] = *e.ValueFrom.ConfigMapKeyRef.Optional
+				}
+				vf["configMapKeyRef"] = cm
 			}
-			item["valueFrom"] = map[string]interface{}{"secretKeyRef": sec}
+			if e.ValueFrom.FieldRef != nil {
+				fr := map[string]interface{}{
+					"fieldPath": e.ValueFrom.FieldRef.FieldPath,
+				}
+				if e.ValueFrom.FieldRef.APIVersion != "" {
+					fr["apiVersion"] = e.ValueFrom.FieldRef.APIVersion
+				}
+				vf["fieldRef"] = fr
+			}
+			if e.ValueFrom.ResourceFieldRef != nil {
+				rf := map[string]interface{}{
+					"resource": e.ValueFrom.ResourceFieldRef.Resource,
+				}
+				if e.ValueFrom.ResourceFieldRef.ContainerName != "" {
+					rf["containerName"] = e.ValueFrom.ResourceFieldRef.ContainerName
+				}
+				if !e.ValueFrom.ResourceFieldRef.Divisor.IsZero() {
+					rf["divisor"] = e.ValueFrom.ResourceFieldRef.Divisor.String()
+				}
+				vf["resourceFieldRef"] = rf
+			}
+			if len(vf) > 0 {
+				item["valueFrom"] = vf
+			} else {
+				item["value"] = e.Value
+			}
 		} else {
 			item["value"] = e.Value
 		}
@@ -487,6 +531,9 @@ func taskPodLabels(task *v1alpha1.AgentTask) map[string]interface{} {
 }
 
 // BuildSandboxClaimSpec constructs a modular SandboxClaim spec according to task configurations.
+// When PoolRef or TemplateRef is set, runtimeClassName, nodeSelector, tolerations, and volumes
+// are inherited from the referenced SandboxTemplate / SandboxWarmPool (only env literals, labels,
+// and lifecycle are set on the SandboxClaim per the agents.x-k8s.io SandboxClaim schema).
 func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 	spec := map[string]interface{}{}
 	env := buildTaskContainerEnv(task)

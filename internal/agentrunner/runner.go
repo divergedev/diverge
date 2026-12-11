@@ -366,11 +366,12 @@ type RunResult struct {
 
 // Runner orchestrates the autonomous agent loop inside a Diverge sandbox pod.
 type Runner struct {
-	Config     *Config
-	Exec       CommandExecutor
-	HTTPClient *http.Client
-	Logger     io.Writer
-	runID      string
+	Config      *Config
+	Exec        CommandExecutor
+	HTTPClient  *http.Client
+	Logger      io.Writer
+	runID       string
+	baselineRef string
 }
 
 // NewRunner constructs a Runner with default OSCommandExecutor and HTTPClient.
@@ -911,6 +912,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		return nil, errors.New("runner config is nil")
 	}
 	r.runID = ""
+	r.baselineRef = ""
 	startTime := time.Now()
 	isExternal := r.Config.OrchestrationMode == "external"
 	pushNone := r.Config.PushMode == "none"
@@ -1012,12 +1014,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_MCP_URL=%s", r.Config.MCPURL))
 			}
 			if pushNone {
-				// Shadow any ambient SCM credentials in subprocess environment.
-				agentEnv = append(agentEnv,
-					"DIVERGE_SCM_TOKEN=",
-					"GITHUB_TOKEN=",
-					"GITLAB_TOKEN=",
-				)
+				// Shadow any ambient SCM credentials or Git config overrides in subprocess environment.
+				agentEnv = append(agentEnv, noPushSanitizedEnv()...)
 			}
 			if isExternal {
 				agentEnv = append(agentEnv, "DIVERGE_MACAROON_TOKEN=")
@@ -1057,7 +1055,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				fmt.Sprintf("DIVERGE_PREVIEW_HEADER_VALUE=%s", r.Config.PreviewHeaderValue),
 			}
 			if pushNone {
-				verifyEnv = append(verifyEnv, "DIVERGE_SCM_TOKEN=", "GITHUB_TOKEN=", "GITLAB_TOKEN=")
+				verifyEnv = append(verifyEnv, noPushSanitizedEnv()...)
 			}
 			if verifyOut, err := exec.Run(ctx, r.Config.WorkspaceDir, verifyEnv, "sh", "-c", r.Config.VerifyCommand); err != nil {
 				lastFailure = strings.TrimSpace(verifyOut)
@@ -1204,7 +1202,34 @@ func (r *Runner) prepareTarballWorkspace(ctx context.Context, exec CommandExecut
 			return fmt.Errorf("git commit baseline: %w", err)
 		}
 	}
+	if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "update-ref", "refs/diverge/baseline", "HEAD"); err != nil {
+		return fmt.Errorf("record baseline ref: %w", err)
+	}
+	r.baselineRef = "refs/diverge/baseline"
 	return nil
+}
+
+func noPushSanitizedEnv() []string {
+	env := []string{
+		"DIVERGE_SCM_TOKEN=",
+		"GITHUB_TOKEN=",
+		"GITLAB_TOKEN=",
+		"GIT_CONFIG_COUNT=0",
+		"GIT_CONFIG_PARAMETERS=",
+		"GIT_ASKPASS=",
+		"GIT_SSH_COMMAND=",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
+			env = append(env, key+"=")
+		}
+	}
+	return env
 }
 
 func unpackTarGzSafely(r io.Reader, destDir string) error {
@@ -1231,7 +1256,7 @@ func unpackTarGzSafely(r io.Reader, destDir string) error {
 		if cleanName == "." || cleanName == "" {
 			continue
 		}
-		if filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, "..") || strings.Contains(cleanName, string(filepath.Separator)+"..") {
+		if !filepath.IsLocal(cleanName) {
 			return fmt.Errorf("tar entry %q escapes destination", hdr.Name)
 		}
 		target := filepath.Join(cleanDest, cleanName)
@@ -1280,18 +1305,22 @@ func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor
 	if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "add", "-N", "."); err != nil {
 		return false, fmt.Errorf("git add -N: %w", err)
 	}
-	patchOut, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", "HEAD")
+	baseRef := r.baselineRef
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+	patchOut, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", baseRef)
 	if err != nil {
 		return false, fmt.Errorf("git diff: %w", err)
 	}
-	changedRaw, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--name-only", "HEAD")
+	changedRaw, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--name-only", "-z", baseRef)
 	if err != nil {
 		return false, fmt.Errorf("git diff --name-only: %w", err)
 	}
 	var changedFiles []string
-	for _, line := range strings.Split(strings.TrimSpace(changedRaw), "\n") {
-		if f := strings.TrimSpace(line); f != "" {
-			changedFiles = append(changedFiles, f)
+	for _, entry := range strings.Split(changedRaw, "\x00") {
+		if entry != "" {
+			changedFiles = append(changedFiles, entry)
 		}
 	}
 

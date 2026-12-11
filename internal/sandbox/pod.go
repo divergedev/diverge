@@ -116,16 +116,14 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			corev1.ResourceMemory: resource.MustParse("2Gi"),
 		},
 	}
-	if task.Spec.Sandbox.Resources != nil {
-		if len(task.Spec.Sandbox.Resources.Requests) > 0 {
-			resources.Requests = task.Spec.Sandbox.Resources.Requests
-		}
-		if len(task.Spec.Sandbox.Resources.Limits) > 0 {
-			resources.Limits = task.Spec.Sandbox.Resources.Limits
-		}
+	if task.Spec.Sandbox.Resources != nil && (len(task.Spec.Sandbox.Resources.Requests) > 0 || len(task.Spec.Sandbox.Resources.Limits) > 0) {
+		resources = *task.Spec.Sandbox.Resources.DeepCopy()
 	}
 
-	workspaceLimit := resource.MustParse(resolvedVolumeSize(task))
+	workspaceLimit, err := resource.ParseQuantity(resolvedVolumeSize(task))
+	if err != nil {
+		return nil, fmt.Errorf("invalid sandbox workspace volumeSize %q: %w", resolvedVolumeSize(task), err)
+	}
 	volumeMounts := []corev1.VolumeMount{
 		{
 			Name:      "workspace",

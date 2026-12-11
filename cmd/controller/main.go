@@ -447,70 +447,70 @@ func main() {
 			setupLog.Error(err, "unable to create webhook", "webhook", "AgentTask")
 			os.Exit(1)
 		}
-	} else {
-		setupLog.Info("Admission webhook server disabled via --webhook-port<=0")
-	}
 
-	// Setup webhook server for GitLab events
-	webhookConfig := webhook.WebhookConfig{SecretToken: webhookSecretToken}
-	skipWithoutConfig := deployer.RequiresServiceConfig(deployProvider)
+		// Setup webhook server for GitLab events
+		webhookConfig := webhook.WebhookConfig{SecretToken: webhookSecretToken}
+		skipWithoutConfig := deployer.RequiresServiceConfig(deployProvider)
 
-	var glConfigFetcher webhook.ConfigFetcher
-	var glCommenter webhook.CommentPoster
-	if notifierProvider == "gitlab" && notifierToken != "" {
-		glBaseURL := notifier.ResolveGitLabBaseURL()
-		glConfigFetcher = &webhook.GitLabConfigFetcher{
-			BaseURL:    glBaseURL,
-			Token:      notifierToken,
-			HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		var glConfigFetcher webhook.ConfigFetcher
+		var glCommenter webhook.CommentPoster
+		if notifierProvider == "gitlab" && notifierToken != "" {
+			glBaseURL := notifier.ResolveGitLabBaseURL()
+			glConfigFetcher = &webhook.GitLabConfigFetcher{
+				BaseURL:    glBaseURL,
+				Token:      notifierToken,
+				HTTPClient: &http.Client{Timeout: 15 * time.Second},
+			}
+			glCommenter = notifier.NewGitLabNotifier(glBaseURL, notifierToken)
 		}
-		glCommenter = notifier.NewGitLabNotifier(glBaseURL, notifierToken)
-	}
-	if len(gitlabAllowedUsers) == 0 {
-		setupLog.Info("WARNING: GitLab MR slash commands are disabled because no allowed user IDs are configured; set --gitlab-allowed-users or DIVERGE_GITLAB_ALLOWED_USERS")
-	}
-	mgr.GetWebhookServer().Register("/gitlab-webhook", &webhook.GitLabWebhookHandler{
-		Client:               mgr.GetClient(),
-		Config:               webhookConfig,
-		ConfigFetcher:        glConfigFetcher,
-		Commenter:            glCommenter,
-		AllowedUsers:         gitlabAllowedUsers,
-		DefaultNS:            defaultNamespace,
-		SkipWithoutConfig:    skipWithoutConfig,
-		DisablePreviewGroups: !enablePreviewGroups,
-	})
-
-	if enablePreviewGroups && notifierProvider == "gitlab" && notifierToken != "" {
-		mgr.GetWebhookServer().Register("/gitlab-previewgroup-webhook", &webhook.GitLabPreviewGroupWebhookHandler{
-			Client:        mgr.GetClient(),
-			Config:        webhookConfig,
-			ConfigFetcher: glConfigFetcher,
+		if len(gitlabAllowedUsers) == 0 {
+			setupLog.Info("WARNING: GitLab MR slash commands are disabled because no allowed user IDs are configured; set --gitlab-allowed-users or DIVERGE_GITLAB_ALLOWED_USERS")
+		}
+		mgr.GetWebhookServer().Register("/gitlab-webhook", &webhook.GitLabWebhookHandler{
+			Client:               mgr.GetClient(),
+			Config:               webhookConfig,
+			ConfigFetcher:        glConfigFetcher,
+			Commenter:            glCommenter,
+			AllowedUsers:         gitlabAllowedUsers,
+			DefaultNS:            defaultNamespace,
+			SkipWithoutConfig:    skipWithoutConfig,
+			DisablePreviewGroups: !enablePreviewGroups,
 		})
-	}
 
-	var ghConfigFetcher webhook.ConfigFetcher
-	var ghCommenter webhook.CommentPoster
-	if notifierProvider == "github" && notifierToken != "" {
-		ghBaseURL := notifier.ResolveGitHubBaseURL()
-		ghConfigFetcher = &webhook.GitHubConfigFetcher{
-			BaseURL:    ghBaseURL,
-			Token:      notifierToken,
-			HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		if enablePreviewGroups && notifierProvider == "gitlab" && notifierToken != "" {
+			mgr.GetWebhookServer().Register("/gitlab-previewgroup-webhook", &webhook.GitLabPreviewGroupWebhookHandler{
+				Client:        mgr.GetClient(),
+				Config:        webhookConfig,
+				ConfigFetcher: glConfigFetcher,
+			})
 		}
-		ghCommenter = notifier.NewGitHubNotifier(ghBaseURL, notifierToken)
+
+		var ghConfigFetcher webhook.ConfigFetcher
+		var ghCommenter webhook.CommentPoster
+		if notifierProvider == "github" && notifierToken != "" {
+			ghBaseURL := notifier.ResolveGitHubBaseURL()
+			ghConfigFetcher = &webhook.GitHubConfigFetcher{
+				BaseURL:    ghBaseURL,
+				Token:      notifierToken,
+				HTTPClient: &http.Client{Timeout: 15 * time.Second},
+			}
+			ghCommenter = notifier.NewGitHubNotifier(ghBaseURL, notifierToken)
+		}
+		if skipWithoutConfig && glConfigFetcher == nil && ghConfigFetcher == nil {
+			setupLog.Info("WARNING: direct serviceconfig deployer requires .diverge.yaml, but no Git provider token is configured; set --notifier-provider (gitlab|github) and DIVERGE_NOTIFIER_TOKEN so webhooks can fetch .diverge.yaml")
+		}
+		mgr.GetWebhookServer().Register("/github-webhook", &webhook.GitHubWebhookHandler{
+			Client:               mgr.GetClient(),
+			Config:               webhookConfig,
+			ConfigFetcher:        ghConfigFetcher,
+			Commenter:            ghCommenter,
+			DefaultNS:            defaultNamespace,
+			SkipWithoutConfig:    skipWithoutConfig,
+			DisablePreviewGroups: !enablePreviewGroups,
+		})
+	} else {
+		setupLog.Info("Webhook server disabled via --webhook-port<=0")
 	}
-	if skipWithoutConfig && glConfigFetcher == nil && ghConfigFetcher == nil {
-		setupLog.Info("WARNING: direct serviceconfig deployer requires .diverge.yaml, but no Git provider token is configured; set --notifier-provider (gitlab|github) and DIVERGE_NOTIFIER_TOKEN so webhooks can fetch .diverge.yaml")
-	}
-	mgr.GetWebhookServer().Register("/github-webhook", &webhook.GitHubWebhookHandler{
-		Client:               mgr.GetClient(),
-		Config:               webhookConfig,
-		ConfigFetcher:        ghConfigFetcher,
-		Commenter:            ghCommenter,
-		DefaultNS:            defaultNamespace,
-		SkipWithoutConfig:    skipWithoutConfig,
-		DisablePreviewGroups: !enablePreviewGroups,
-	})
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")

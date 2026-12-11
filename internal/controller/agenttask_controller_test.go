@@ -385,12 +385,14 @@ func TestAgentTaskReconcilerBudgetTimeoutAndTransientRetry(t *testing.T) {
 		WithStatusSubresource(&v1alpha1.AgentTask{}).
 		Build()
 
+	notifier := &trackingTaskNotifier{}
 	reconciler := &AgentTaskReconciler{
 		Client:          fakeClient,
 		Scheme:          scheme,
 		SandboxRegistry: reg,
 		TokenMinter:     macProvider,
 		TokenStore:      memStore,
+		Notifier:        notifier,
 	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "task-limits"}}
@@ -785,12 +787,14 @@ func TestAgentTaskReconciler_SuspendResumeLinkedPreviewAndListTasksTool(t *testi
 	macProvider := auth.NewMacaroonProvider([]byte("0123456789abcdef0123456789abcdef"))
 	memStore := auth.NewInMemoryTokenStore()
 
+	notifier := &trackingTaskNotifier{}
 	reconciler := &AgentTaskReconciler{
 		Client:          fakeClient,
 		Scheme:          scheme,
 		SandboxRegistry: reg,
 		TokenMinter:     macProvider,
 		TokenStore:      memStore,
+		Notifier:        notifier,
 	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "task-suspend-preview"}}
@@ -900,12 +904,14 @@ func TestAgentTaskReconciler_TerminalSandboxPhaseAndLiveBudgetReMint(t *testing.
 	macProvider := auth.NewMacaroonProvider([]byte("0123456789abcdef0123456789abcdef"))
 	memStore := auth.NewInMemoryTokenStore()
 
+	notifier := &trackingTaskNotifier{}
 	reconciler := &AgentTaskReconciler{
 		Client:          fakeClient,
 		Scheme:          scheme,
 		SandboxRegistry: reg,
 		TokenMinter:     macProvider,
 		TokenStore:      memStore,
+		Notifier:        notifier,
 	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "task-terminal-phase"}}
@@ -997,12 +1003,14 @@ func TestAgentTaskReconciler_ExternalModeAndTTLCleanup(t *testing.T) {
 	macProvider := auth.NewMacaroonProvider([]byte("0123456789abcdef0123456789abcdef"))
 	memStore := auth.NewInMemoryTokenStore()
 
+	notifier := &trackingTaskNotifier{}
 	reconciler := &AgentTaskReconciler{
 		Client:          fakeClient,
 		Scheme:          scheme,
 		SandboxRegistry: reg,
 		TokenMinter:     macProvider,
 		TokenStore:      memStore,
+		Notifier:        notifier,
 	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-external-ttl"}}
@@ -1065,4 +1073,41 @@ func TestAgentTaskReconciler_ExternalModeAndTTLCleanup(t *testing.T) {
 	assert.Greater(t, resWait.RequeueAfter, 500*time.Second)
 	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-external-wait"}, fetched))
 	assert.True(t, fetched.DeletionTimestamp.IsZero())
+	assert.Empty(t, notifier.transitions, "external mode must suppress start/terminal phase notifications")
+
+	// Even when suspended is set on a terminal task, TTL still triggers deletion instead of pausing.
+	ttlExpired := int32(0)
+	taskTermSuspended := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "task-term-suspended",
+			Namespace:  "factory-sandboxes",
+			Finalizers: []string{agentTaskFinalizer},
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:               "Already finished",
+			OrchestrationMode:       v1alpha1.AgentTaskOrchestrationModeExternal,
+			Suspended:               true,
+			TTLSecondsAfterFinished: &ttlExpired,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.googleapis.com/b/t.tar.gz",
+				UploadPatchURL: "https://storage.googleapis.com/b/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{Provider: "mock-ext"},
+		},
+		Status: v1alpha1.AgentTaskStatus{
+			Phase:          v1alpha1.AgentTaskPhaseCompleted,
+			CompletionTime: &metav1.Time{Time: time.Now().Add(-10 * time.Second)},
+		},
+	}
+	require.NoError(t, fakeClient.Create(ctx, taskTermSuspended))
+	_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-term-suspended"}})
+	require.NoError(t, err)
+	err = fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-term-suspended"}, fetched)
+	if err == nil {
+		assert.False(t, fetched.DeletionTimestamp.IsZero())
+		assert.Equal(t, v1alpha1.AgentTaskPhaseCompleted, fetched.Status.Phase)
+	} else {
+		assert.True(t, apierrors.IsNotFound(err))
+	}
 }

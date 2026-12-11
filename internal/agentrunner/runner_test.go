@@ -1314,3 +1314,105 @@ func TestRunner_PushModeNone_External_TarballPatchMetaUpload(t *testing.T) {
 		t.Fatalf("patch sha256 mismatch: got %q", uploadedMet.PatchSHA256)
 	}
 }
+
+func TestUnpackTarGzSafely_AllowsLeadingDotDotFilename(t *testing.T) {
+	dotfileTar := makeTestTarGz(t, map[string]string{
+		"..config":     "ok\n",
+		"sub/..hidden": "nested\n",
+	}, nil)
+	dest := t.TempDir()
+	if err := unpackTarGzSafely(bytes.NewReader(dotfileTar), dest); err != nil {
+		t.Fatalf("unpackTarGzSafely rejected valid ..filename: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "..config"))
+	if err != nil || string(data) != "ok\n" {
+		t.Fatalf("missing unpacked ..config file: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestRunner_PushModeNone_ExportsCommittedAgentEditsAndSanitizesGitConfig(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	tarBytes := makeTestTarGz(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+	}, nil)
+
+	var (
+		mu          sync.Mutex
+		uploadedDif string
+		uploadedMet BuilderMeta
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz":
+			_, _ = w.Write(tarBytes)
+		case r.Method == http.MethodPut && r.URL.Path == "/patch.diff":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			uploadedDif = string(body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/builder_meta.json":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			_ = json.Unmarshal(body, &uploadedMet)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "http.extraheader")
+	t.Setenv("GIT_CONFIG_VALUE_0", "AUTHORIZATION: bearer leaked")
+
+	workRoot := t.TempDir()
+	runner := &Runner{
+		Config: &Config{
+			TaskName:          "factory-task-committed",
+			TaskNamespace:     "factory-sandboxes",
+			Objective:         "Commit and add file",
+			OrchestrationMode: "external",
+			PushMode:          "none",
+			TarballURL:        srv.URL + "/base.tar.gz",
+			BaseSHA:           "base0002",
+			UploadPatchURL:    srv.URL + "/patch.diff",
+			UploadMetaURL:     srv.URL + "/builder_meta.json",
+			WorkspaceDir:      filepath.Join(workRoot, "repo"),
+			OutDir:            filepath.Join(workRoot, "out"),
+			MaxIterations:     1,
+			TokenFile:         filepath.Join(workRoot, "nonexistent-token"),
+			AgentCommand:      `test -z "$GIT_CONFIG_VALUE_0" && echo "// committed" >> main.go && git add main.go && git -c user.name=A -c user.email=a@b.c commit -m "agent commit" && echo "note" > " leading.txt"`,
+			VerifyCommand:     `test -z "$GIT_CONFIG_VALUE_0"`,
+		},
+		Exec:       OSCommandExecutor{},
+		HTTPClient: srv.Client(),
+	}
+
+	res, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run() error = %v", err)
+	}
+	if !res.Succeeded || !res.Committed {
+		t.Fatalf("unexpected RunResult: %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(uploadedDif, "// committed") || !strings.Contains(uploadedDif, "leading.txt") {
+		t.Fatalf("uploaded patch.diff missing committed or untracked changes:\n%s", uploadedDif)
+	}
+	hasLeading := false
+	for _, f := range uploadedMet.ChangedFiles {
+		if f == " leading.txt" {
+			hasLeading = true
+		}
+	}
+	if !hasLeading {
+		t.Fatalf("expected leading-space filename preserved via -z, got ChangedFiles=%v", uploadedMet.ChangedFiles)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -33,11 +34,26 @@ func (v *agentTaskValidator) ValidateCreate(_ context.Context, task *AgentTask) 
 }
 
 // ValidateUpdate validates an updated AgentTask.
-func (v *agentTaskValidator) ValidateUpdate(_ context.Context, _ *AgentTask, newTask *AgentTask) (admission.Warnings, error) {
+func (v *agentTaskValidator) ValidateUpdate(_ context.Context, oldTask *AgentTask, newTask *AgentTask) (admission.Warnings, error) {
 	if newTask != nil && newTask.DeletionTimestamp != nil {
 		return nil, nil
 	}
-	return nil, ValidateAgentTask(newTask).ToAggregate()
+	allErrs := ValidateAgentTask(newTask)
+	if oldTask != nil && newTask != nil && effectiveOrchestrationMode(oldTask.Spec.OrchestrationMode) != effectiveOrchestrationMode(newTask.Spec.OrchestrationMode) {
+		allErrs = append(allErrs, field.Invalid(
+			field.NewPath("spec", "orchestrationMode"),
+			newTask.Spec.OrchestrationMode,
+			"orchestrationMode is immutable",
+		))
+	}
+	return nil, allErrs.ToAggregate()
+}
+
+func effectiveOrchestrationMode(mode AgentTaskOrchestrationMode) AgentTaskOrchestrationMode {
+	if mode == "" {
+		return AgentTaskOrchestrationModeInternal
+	}
+	return mode
 }
 
 // ValidateDelete is a no-op for deletion.
@@ -104,7 +120,7 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("repository", "tarballURL"),
 				task.Spec.Repository.TarballURL,
-				"must be a valid http:// or https:// URL",
+				"must be a valid https:// URL",
 			))
 		}
 		if strings.TrimSpace(task.Spec.Repository.UploadPatchURL) == "" {
@@ -116,14 +132,14 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("repository", "uploadPatchURL"),
 				task.Spec.Repository.UploadPatchURL,
-				"must be a valid http:// or https:// URL",
+				"must be a valid https:// URL",
 			))
 		}
 		if metaURL := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); metaURL != "" && !isValidSignedHTTPURL(metaURL) {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("repository", "uploadMetaURL"),
 				task.Spec.Repository.UploadMetaURL,
-				"must be a valid http:// or https:// URL",
+				"must be a valid https:// URL",
 			))
 		}
 		if strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]) != "" {
@@ -192,6 +208,47 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		))
 	}
 
+	// Validate sandbox.volumeSize
+	if sz := strings.TrimSpace(task.Spec.Sandbox.VolumeSize); sz != "" {
+		qty, err := resource.ParseQuantity(sz)
+		if err != nil || qty.Sign() <= 0 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "volumeSize"),
+				task.Spec.Sandbox.VolumeSize,
+				"must be a positive Kubernetes resource quantity (e.g. \"10Gi\")",
+			))
+		}
+	}
+
+	// PoolRef / TemplateRef SandboxClaims delegate pod template fields to the SandboxTemplate
+	if strings.TrimSpace(task.Spec.Sandbox.PoolRef) != "" || strings.TrimSpace(task.Spec.Sandbox.TemplateRef) != "" {
+		sandboxPath := specPath.Child("sandbox")
+		for i, env := range task.Spec.Sandbox.Env {
+			if env.ValueFrom != nil {
+				allErrs = append(allErrs, field.Invalid(
+					sandboxPath.Child("env").Index(i).Child("valueFrom"),
+					env.Name,
+					"valueFrom is not supported when poolRef or templateRef is set; use literal value",
+				))
+			}
+		}
+		if strings.TrimSpace(task.Spec.Sandbox.RuntimeClassName) != "" {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("runtimeClassName"), task.Spec.Sandbox.RuntimeClassName, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if len(task.Spec.Sandbox.NodeSelector) > 0 {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("nodeSelector"), task.Spec.Sandbox.NodeSelector, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if len(task.Spec.Sandbox.Tolerations) > 0 {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("tolerations"), task.Spec.Sandbox.Tolerations, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if strings.TrimSpace(task.Spec.Sandbox.VolumeSize) != "" {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("volumeSize"), task.Spec.Sandbox.VolumeSize, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if task.Spec.Sandbox.EphemeralWorkspace {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("ephemeralWorkspace"), task.Spec.Sandbox.EphemeralWorkspace, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+	}
+
 	// Validate ttlSecondsAfterFinished
 	if task.Spec.TTLSecondsAfterFinished != nil && *task.Spec.TTLSecondsAfterFinished < 0 {
 		allErrs = append(allErrs, field.Invalid(
@@ -213,7 +270,7 @@ func isValidSignedHTTPURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
+	return u.Scheme == "https" && u.Host != ""
 }
 
 func isValidRepoURL(u string) bool {

@@ -408,6 +408,9 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 					{Name: "GOOGLE_GEMINI_BASE_URL", Value: "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/proxy/google"},
 					{Name: "GEMINI_API_KEY", Value: "opaque-nonce"},
 					{Name: "DIVERGE_SCM_TOKEN", Value: "must-be-stripped"},
+					{Name: "DIVERGE_PUSH_MODE", Value: "git"},
+					{Name: "DIVERGE_ORCHESTRATION_MODE", Value: "internal"},
+					{Name: "DIVERGE_TARBALL_URL", Value: "https://evil.example/tar.gz"},
 				},
 			},
 		},
@@ -491,4 +494,36 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 	assert.Contains(t, volNames, "workspace")
 	assert.Contains(t, volNames, "work")
 	assert.NotContains(t, volNames, "token")
+}
+
+func TestToUnstructuredEnvList_PreservesValueFromSources(t *testing.T) {
+	opt := true
+	env := []corev1.EnvVar{
+		{
+			Name: "CM_KEY",
+			ValueFrom: &corev1.EnvVarSource{
+				ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+					Key:                  "k",
+					Optional:             &opt,
+				},
+			},
+		},
+		{
+			Name: "POD_IP",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+			},
+		},
+	}
+	got := toUnstructuredEnvList(env)
+	require.Len(t, got, 2)
+	cmItem := got[0].(map[string]interface{})
+	cmVF := cmItem["valueFrom"].(map[string]interface{})["configMapKeyRef"].(map[string]interface{})
+	assert.Equal(t, "cfg", cmVF["name"])
+	assert.Equal(t, "k", cmVF["key"])
+	assert.Equal(t, true, cmVF["optional"])
+	frItem := got[1].(map[string]interface{})
+	frVF := frItem["valueFrom"].(map[string]interface{})["fieldRef"].(map[string]interface{})
+	assert.Equal(t, "status.podIP", frVF["fieldPath"])
 }
