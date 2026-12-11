@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -91,52 +90,96 @@ func IsAllowedSCMSecretName(name string) bool {
 func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.AgentTask) (*pkgsandbox.SandboxResult, error) {
 	podName := SandboxPodName(task.Name)
 
-	baseBranch := task.Spec.Repository.BaseBranch
-	if baseBranch == "" {
-		baseBranch = "main"
-	}
-
 	timeoutSec := int64(task.Spec.Sandbox.TimeoutSeconds)
 	if timeoutSec <= 0 {
 		timeoutSec = 3600
 	}
 
-	image := DefaultAgentImage
-	if customImg := task.Annotations["divergedev.com/sandbox-image"]; customImg != "" {
-		image = customImg
-	}
+	image := resolvedImage(task)
 
 	var runtimeClassName *string
-	if rc := task.Annotations["divergedev.com/runtime-class"]; rc != "" {
+	if rc := resolvedRuntimeClass(task); rc != "" {
 		runtimeClassName = ptr(rc)
 	}
 
-	serverBaseURL := resolveServerBaseURL()
-	containerEnv := []corev1.EnvVar{
-		{Name: "DIVERGE_TASK_NAME", Value: task.Name},
-		{Name: "DIVERGE_TASK_NAMESPACE", Value: task.Namespace},
-		{Name: "DIVERGE_OBJECTIVE", Value: task.Spec.Objective},
-		{Name: "DIVERGE_REPO_URL", Value: task.Spec.Repository.URL},
-		{Name: "DIVERGE_BASE_BRANCH", Value: baseBranch},
-		{Name: "DIVERGE_WORKING_BRANCH", Value: task.Spec.Repository.WorkingBranch},
-		{Name: "DIVERGE_DRAFT_PR", Value: strconv.FormatBool(task.Spec.DraftPR)},
-		{Name: "DIVERGE_BUDGET_USD", Value: task.Spec.BudgetUSD},
-		{Name: "DIVERGE_MAX_ITERATIONS", Value: strconv.Itoa(int(task.Spec.MaxIterations))},
-		{Name: "DIVERGE_TOKEN_FILE", Value: "/etc/diverge/token/token"},
-		{Name: "DIVERGE_MCP_URL", Value: serverBaseURL + "/mcp"},
-		{Name: "DIVERGE_METER_URL", Value: serverBaseURL + "/api/v1/agenttask/meter"},
+	containerEnv := buildTaskContainerEnv(task)
+	isExternal := task.Spec.OrchestrationMode == v1alpha1.AgentTaskOrchestrationModeExternal
+	useOutWorkDir := task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || task.Spec.Sandbox.EphemeralWorkspace
+
+	resources := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("2"),
+			corev1.ResourceMemory: resource.MustParse("2Gi"),
+		},
 	}
-	if guidance := strings.TrimSpace(task.Annotations["divergedev.com/guidance"]); guidance != "" {
-		containerEnv = append(containerEnv, corev1.EnvVar{Name: "DIVERGE_GUIDANCE", Value: guidance})
+	if task.Spec.Sandbox.Resources != nil && (len(task.Spec.Sandbox.Resources.Requests) > 0 || len(task.Spec.Sandbox.Resources.Limits) > 0) {
+		resources = *task.Spec.Sandbox.Resources.DeepCopy()
 	}
-	if scmSecret := strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]); IsAllowedSCMSecretName(scmSecret) {
-		containerEnv = append(containerEnv, corev1.EnvVar{
-			Name: "DIVERGE_SCM_TOKEN",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: scmSecret},
-					Key:                  "token",
-					Optional:             ptr(true),
+
+	workspaceLimit, err := resource.ParseQuantity(resolvedVolumeSize(task))
+	if err != nil {
+		return nil, fmt.Errorf("invalid sandbox workspace volumeSize %q: %w", resolvedVolumeSize(task), err)
+	}
+	volumeMounts := []corev1.VolumeMount{
+		{
+			Name:      "workspace",
+			MountPath: "/workspace",
+		},
+		{
+			Name:      "tmp",
+			MountPath: "/tmp",
+		},
+	}
+	volumes := []corev1.Volume{
+		{
+			Name: "workspace",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: &workspaceLimit,
+				},
+			},
+		},
+		{
+			Name: "tmp",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: ptr(resource.MustParse("1Gi")),
+				},
+			},
+		},
+	}
+	if useOutWorkDir {
+		workLimit := resource.MustParse("2Gi")
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      "work",
+			MountPath: "/work",
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "work",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{
+					SizeLimit: &workLimit,
+				},
+			},
+		})
+	}
+	if !isExternal {
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      "token",
+			MountPath: "/etc/diverge/token",
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "token",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName:  pkgauth.SecretName(task.Name),
+					DefaultMode: ptr(int32(0400)),
+					Optional:    ptr(true),
 				},
 			},
 		})
@@ -157,6 +200,8 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			RestartPolicy:                corev1.RestartPolicyNever,
 			ActiveDeadlineSeconds:        ptr(timeoutSec),
 			RuntimeClassName:             runtimeClassName,
+			NodeSelector:                 task.Spec.Sandbox.NodeSelector,
+			Tolerations:                  task.Spec.Sandbox.Tolerations,
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot: ptr(true),
 				RunAsUser:    ptr(int64(10001)),
@@ -166,19 +211,10 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			},
 			Containers: []corev1.Container{
 				{
-					Name:  "agent",
-					Image: image,
-					Env:   containerEnv,
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("500m"),
-							corev1.ResourceMemory: resource.MustParse("512Mi"),
-						},
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("2"),
-							corev1.ResourceMemory: resource.MustParse("2Gi"),
-						},
-					},
+					Name:      "agent",
+					Image:     image,
+					Env:       containerEnv,
+					Resources: resources,
 					SecurityContext: &corev1.SecurityContext{
 						AllowPrivilegeEscalation: ptr(false),
 						ReadOnlyRootFilesystem:   ptr(true),
@@ -186,51 +222,10 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 							Drop: []corev1.Capability{"ALL"},
 						},
 					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "workspace",
-							MountPath: "/workspace",
-						},
-						{
-							Name:      "tmp",
-							MountPath: "/tmp",
-						},
-						{
-							Name:      "token",
-							MountPath: "/etc/diverge/token",
-							ReadOnly:  true,
-						},
-					},
+					VolumeMounts: volumeMounts,
 				},
 			},
-			Volumes: []corev1.Volume{
-				{
-					Name: "workspace",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{
-							SizeLimit: ptr(resource.MustParse("10Gi")),
-						},
-					},
-				},
-				{
-					Name: "tmp",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{
-							SizeLimit: ptr(resource.MustParse("1Gi")),
-						},
-					},
-				},
-				{
-					Name: "token",
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							SecretName:  pkgauth.SecretName(task.Name),
-							DefaultMode: ptr(int32(0400)),
-							Optional:    ptr(true),
-						},
-					},
-				},
-			},
+			Volumes: volumes,
 		},
 	}
 

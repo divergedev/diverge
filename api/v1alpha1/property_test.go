@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"hegel.dev/go/hegel"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -228,19 +229,31 @@ func TestAgentTaskDeepCopyProperty(t *testing.T) {
 		baseBranch := hegel.Draw(ht, hegel.SampledFrom([]string{"main", "develop"}))
 		workingBranch := hegel.Draw(ht, hegel.SampledFrom([]string{"agent/task-1", "agent/task-2"}))
 		condMsg := hegel.Draw(ht, hegel.Text().MinSize(1).MaxSize(40))
+		ttl := int32(600)
+		completedAt := metav1.Now()
 
 		task := &AgentTask{
 			Spec: AgentTaskSpec{
-				Objective: "Verify DeepCopy",
+				Objective:               "Verify DeepCopy",
+				OrchestrationMode:       AgentTaskOrchestrationModeExternal,
+				TTLSecondsAfterFinished: &ttl,
 				Repository: AgentTaskRepository{
 					URL:           repoURL,
+					PushMode:      AgentTaskPushModeNone,
+					TarballURL:    "https://storage.googleapis.com/b/t.tar.gz",
 					BaseBranch:    baseBranch,
 					WorkingBranch: workingBranch,
+				},
+				Sandbox: AgentTaskSandbox{
+					NodeSelector: map[string]string{"azra.dev/pool": "sandbox"},
+					Tolerations:  []corev1.Toleration{{Key: "sandbox.gke.io/runtime", Value: "gvisor", Effect: corev1.TaintEffectNoSchedule}},
+					Env:          []corev1.EnvVar{{Name: "GOOGLE_GEMINI_BASE_URL", Value: "http://proxy"}},
 				},
 				Capabilities: []string{capTier},
 			},
 			Status: AgentTaskStatus{
-				Phase: phase,
+				Phase:          phase,
+				CompletionTime: &completedAt,
 				Conditions: []metav1.Condition{
 					{
 						Type:    "SandboxReady",
@@ -266,12 +279,20 @@ func TestAgentTaskDeepCopyProperty(t *testing.T) {
 		copied.Spec.Repository.URL = "https://example.com/mutated"
 		copied.Spec.Repository.BaseBranch = "mutated-base"
 		copied.Spec.Repository.WorkingBranch = "mutated-work"
+		copied.Spec.Sandbox.NodeSelector["azra.dev/pool"] = "mutated"
+		copied.Spec.Sandbox.Tolerations[0].Key = "mutated-key"
+		copied.Spec.Sandbox.Env[0].Value = "mutated-env"
+		*copied.Spec.TTLSecondsAfterFinished = 1
 		copied.Status.Conditions[0].Message = "mutated-cond"
 
 		require.Equal(ht, capTier, task.Spec.Capabilities[0])
 		require.Equal(ht, repoURL, task.Spec.Repository.URL)
 		require.Equal(ht, baseBranch, task.Spec.Repository.BaseBranch)
 		require.Equal(ht, workingBranch, task.Spec.Repository.WorkingBranch)
+		require.Equal(ht, "sandbox", task.Spec.Sandbox.NodeSelector["azra.dev/pool"])
+		require.Equal(ht, "sandbox.gke.io/runtime", task.Spec.Sandbox.Tolerations[0].Key)
+		require.Equal(ht, "http://proxy", task.Spec.Sandbox.Env[0].Value)
+		require.Equal(ht, int32(600), *task.Spec.TTLSecondsAfterFinished)
 		require.Equal(ht, condMsg, task.Status.Conditions[0].Message)
 	})
 }

@@ -92,6 +92,13 @@ spec:
                   or specification.
                 minLength: 1
                 type: string
+              orchestrationMode:
+                description: OrchestrationMode selects internal Diverge orchestration
+                  vs external orchestration (no Macaroon/MCP/meter).
+                enum:
+                - internal
+                - external
+                type: string
               repository:
                 description: Repository specifies the target VCS repository.
                 properties:
@@ -100,22 +107,216 @@ spec:
                     description: BaseBranch is the baseline branch to fork from and
                       submit PR against (defaults to "main").
                     type: string
+                  baseSHA:
+                    description: BaseSHA is the commit SHA corresponding to the baseline
+                      tarball.
+                    type: string
+                  pushMode:
+                    description: PushMode controls how code is fetched and exported
+                      ("git" default, or "none" for credential-less signed URLs).
+                    enum:
+                    - git
+                    - none
+                    type: string
+                  tarballURL:
+                    description: TarballURL is a signed HTTPS URL to download the
+                      baseline repository tarball when PushMode is "none".
+                    type: string
+                  uploadMetaURL:
+                    description: UploadMetaURL is an optional signed HTTPS PUT URL
+                      to upload builder_meta.json when PushMode is "none".
+                    type: string
+                  uploadPatchURL:
+                    description: UploadPatchURL is a signed HTTPS PUT URL to upload
+                      patch.diff when PushMode is "none".
+                    type: string
                   url:
-                    description: URL is the Git clone URL (e.g. https://github.com/org/repo
-                      or git@github.com:org/repo.git).
-                    minLength: 1
+                    description: |-
+                      URL is the Git clone URL (e.g. https://github.com/org/repo or git@github.com:org/repo.git).
+                      Required when PushMode is empty or "git"; optional when PushMode is "none".
                     type: string
                   workingBranch:
                     description: |-
                       WorkingBranch is the branch where the agent commits its work.
                       Defaults to "agent/<task-name>".
                     type: string
-                required:
-                - url
                 type: object
               sandbox:
                 description: Sandbox configures the isolated sandbox execution runtime.
                 properties:
+                  env:
+                    description: Env provides additional per-task environment variables
+                      passed to the sandbox container.
+                    items:
+                      description: EnvVar represents an environment variable present
+                        in a Container.
+                      properties:
+                        name:
+                          description: |-
+                            Name of the environment variable.
+                            May consist of any printable ASCII characters except '='.
+                          type: string
+                        value:
+                          description: |-
+                            Variable references $(VAR_NAME) are expanded
+                            using the previously defined environment variables in the container and
+                            any service environment variables. If a variable cannot be resolved,
+                            the reference in the input string will be unchanged. Double $$ are reduced
+                            to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e.
+                            "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)".
+                            Escaped references will never be expanded, regardless of whether the variable
+                            exists or not.
+                            Defaults to "".
+                          type: string
+                        valueFrom:
+                          description: Source for the environment variable's value.
+                            Cannot be used if value is not empty.
+                          properties:
+                            configMapKeyRef:
+                              description: Selects a key of a ConfigMap.
+                              properties:
+                                key:
+                                  description: The key to select.
+                                  type: string
+                                name:
+                                  default: ""
+                                  description: |-
+                                    Name of the referent.
+                                    This field is effectively required, but due to backwards compatibility is
+                                    allowed to be empty. Instances of this type with an empty value here are
+                                    almost certainly wrong.
+                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                  type: string
+                                optional:
+                                  description: Specify whether the ConfigMap or its
+                                    key must be defined
+                                  type: boolean
+                              required:
+                              - key
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            fieldRef:
+                              description: |-
+                                Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels['<KEY>']`, `metadata.annotations['<KEY>']`,
+                                spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.
+                              properties:
+                                apiVersion:
+                                  description: Version of the schema the FieldPath
+                                    is written in terms of, defaults to "v1".
+                                  type: string
+                                fieldPath:
+                                  description: Path of the field to select in the
+                                    specified API version.
+                                  type: string
+                              required:
+                              - fieldPath
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            fileKeyRef:
+                              description: |-
+                                FileKeyRef selects a key of the env file.
+                                Requires the EnvFiles feature gate to be enabled.
+                              properties:
+                                key:
+                                  description: |-
+                                    The key within the env file. An invalid key will prevent the pod from starting.
+                                    The keys defined within a source may consist of any printable ASCII characters except '='.
+                                    During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
+                                  type: string
+                                optional:
+                                  default: false
+                                  description: |-
+                                    Specify whether the file or its key must be defined. If the file or key
+                                    does not exist, then the env var is not published.
+                                    If optional is set to true and the specified key does not exist,
+                                    the environment variable will not be set in the Pod's containers.
+
+                                    If optional is set to false and the specified key does not exist,
+                                    an error will be returned during Pod creation.
+                                  type: boolean
+                                path:
+                                  description: |-
+                                    The path within the volume from which to select the file.
+                                    Must be relative and may not contain the '..' path or start with '..'.
+                                  type: string
+                                volumeName:
+                                  description: The name of the volume mount containing
+                                    the env file.
+                                  type: string
+                              required:
+                              - key
+                              - path
+                              - volumeName
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            resourceFieldRef:
+                              description: |-
+                                Selects a resource of the container: only resources limits and requests
+                                (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.
+                              properties:
+                                containerName:
+                                  description: 'Container name: required for volumes,
+                                    optional for env vars'
+                                  type: string
+                                divisor:
+                                  anyOf:
+                                  - type: integer
+                                  - type: string
+                                  description: Specifies the output format of the
+                                    exposed resources, defaults to "1"
+                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                  x-kubernetes-int-or-string: true
+                                resource:
+                                  description: 'Required: resource to select'
+                                  type: string
+                              required:
+                              - resource
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            secretKeyRef:
+                              description: Selects a key of a secret in the pod's
+                                namespace
+                              properties:
+                                key:
+                                  description: The key of the secret to select from.  Must
+                                    be a valid secret key.
+                                  type: string
+                                name:
+                                  default: ""
+                                  description: |-
+                                    Name of the referent.
+                                    This field is effectively required, but due to backwards compatibility is
+                                    allowed to be empty. Instances of this type with an empty value here are
+                                    almost certainly wrong.
+                                    More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                  type: string
+                                optional:
+                                  description: Specify whether the Secret or its key
+                                    must be defined
+                                  type: boolean
+                              required:
+                              - key
+                              type: object
+                              x-kubernetes-map-type: atomic
+                          type: object
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  ephemeralWorkspace:
+                    description: EphemeralWorkspace enforces ephemeral emptyDir storage
+                      with no PVC hibernation or volumeClaimTemplates.
+                    type: boolean
+                  image:
+                    description: Image overrides the container image used by inline
+                      pod/claim templates.
+                    type: string
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: NodeSelector constrains which nodes the sandbox pod
+                      may schedule on.
+                    type: object
                   poolRef:
                     description: PoolRef references a pre-warmed SandboxWarmPool in
                       the cluster.
@@ -124,6 +325,70 @@ spec:
                     default: agent-sandbox
                     description: Provider defines the sandbox provider kind. Defaults
                       to "agent-sandbox".
+                    type: string
+                  resources:
+                    description: Resources overrides container CPU/memory/ephemeral-storage
+                      requests and limits.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                  runtimeClassName:
+                    description: RuntimeClassName specifies the Kubernetes RuntimeClass
+                      for the sandbox pod (e.g. "gvisor").
                     type: string
                   templateRef:
                     description: TemplateRef references a SandboxTemplate definition.
@@ -134,11 +399,62 @@ spec:
                       Defaults to 3600 (1 hour).
                     format: int32
                     type: integer
+                  tolerations:
+                    description: Tolerations allow the sandbox pod to schedule on
+                      tainted nodes (e.g. gVisor pool taints).
+                    items:
+                      description: |-
+                        The pod this Toleration is attached to tolerates any taint that matches
+                        the triple <key,value,effect> using the matching operator <operator>.
+                      properties:
+                        effect:
+                          description: |-
+                            Effect indicates the taint effect to match. Empty means match all taint effects.
+                            When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                          type: string
+                        key:
+                          description: |-
+                            Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                            If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                          type: string
+                        operator:
+                          description: |-
+                            Operator represents a key's relationship to the value.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                            Exists is equivalent to wildcard for value, so that a pod can
+                            tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                          type: string
+                        tolerationSeconds:
+                          description: |-
+                            TolerationSeconds represents the period of time the toleration (which must be
+                            of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                            it is not set, which means tolerate the taint forever (do not evict). Zero and
+                            negative values will be treated as 0 (evict immediately) by the system.
+                          format: int64
+                          type: integer
+                        value:
+                          description: |-
+                            Value is the taint value the toleration matches to.
+                            If the operator is Exists, the value should be empty, otherwise just a regular string.
+                          type: string
+                      type: object
+                    type: array
+                  volumeSize:
+                    description: VolumeSize specifies the ephemeral workspace size
+                      limit (e.g. "10Gi").
+                    type: string
                 type: object
               suspended:
                 description: Suspended pauses the agent execution and scales compute
                   to zero.
                 type: boolean
+              ttlSecondsAfterFinished:
+                description: TTLSecondsAfterFinished configures automatic garbage
+                  collection of completed or failed AgentTask CRs.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - objective
             - repository
@@ -146,6 +462,11 @@ spec:
           status:
             description: AgentTaskStatus defines the observed state of an AgentTask.
             properties:
+              completionTime:
+                description: CompletionTime records when the AgentTask entered Completed
+                  or Failed phase.
+                format: date-time
+                type: string
               conditions:
                 description: Conditions describe state transitions and status observations.
                 items:

@@ -371,3 +371,159 @@ func TestAgentSandboxProvider_FallbackToPodOnNoMatchError(t *testing.T) {
 	err = fakeClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "sb-pod-fallback-task"}, pod)
 	assert.True(t, apierrors.IsNotFound(err))
 }
+
+func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	p := NewAgentSandboxProvider(fakeClient, nil, scheme)
+
+	ttl := int32(900)
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "factory-run-task",
+			Namespace: "factory-sandboxes",
+			Labels:    map[string]string{"azra.dev/factory-run-id": "run-123"},
+			Annotations: map[string]string{
+				"divergedev.com/scm-secret": "should-never-be-injected",
+			},
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:               "Fix lint warning",
+			OrchestrationMode:       v1alpha1.AgentTaskOrchestrationModeExternal,
+			TTLSecondsAfterFinished: &ttl,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.googleapis.com/bucket/base.tar.gz",
+				BaseSHA:        "abc1234",
+				UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
+				UploadMetaURL:  "https://storage.googleapis.com/bucket/meta.json",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				PoolRef:            "factory-sandbox-go",
+				EphemeralWorkspace: true,
+				Env: []corev1.EnvVar{
+					{Name: "GOOGLE_GEMINI_BASE_URL", Value: "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/proxy/google"},
+					{Name: "GEMINI_API_KEY", Value: "opaque-nonce"},
+					{Name: "DIVERGE_SCM_TOKEN", Value: "must-be-stripped"},
+					{Name: "DIVERGE_PUSH_MODE", Value: "git"},
+					{Name: "DIVERGE_ORCHESTRATION_MODE", Value: "internal"},
+					{Name: "DIVERGE_TARBALL_URL", Value: "https://evil.example/tar.gz"},
+				},
+			},
+		},
+	}
+
+	// Ensure DeepCopyJSONValue inside fake.Client.Create succeeds without panicking on slice/int types
+	res, err := p.Provision(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "sb-claim-factory-run-task", res.ClaimName)
+
+	spec := BuildSandboxClaimSpec(task)
+	assert.Equal(t, map[string]interface{}{"name": "factory-sandbox-go"}, spec["warmPoolRef"])
+	assert.Nil(t, spec["volumeClaimTemplates"])
+
+	lifecycle, ok := spec["lifecycle"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "Delete", lifecycle["shutdownPolicy"])
+	assert.Equal(t, int64(900), lifecycle["ttlSecondsAfterFinished"])
+
+	podMeta, ok := spec["additionalPodMetadata"].(map[string]interface{})
+	require.True(t, ok)
+	labels, ok := podMeta["labels"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "run-123", labels["azra.dev/factory-run-id"])
+
+	envSlice, ok := spec["env"].([]interface{})
+	require.True(t, ok)
+	envMap := map[string]string{}
+	for _, raw := range envSlice {
+		m := raw.(map[string]interface{})
+		envMap[m["name"].(string)] = m["value"].(string)
+	}
+	assert.Equal(t, "none", envMap["DIVERGE_PUSH_MODE"])
+	assert.Equal(t, "external", envMap["DIVERGE_ORCHESTRATION_MODE"])
+	assert.Equal(t, "https://storage.googleapis.com/bucket/base.tar.gz", envMap["DIVERGE_TARBALL_URL"])
+	assert.Equal(t, "https://storage.googleapis.com/bucket/patch.diff", envMap["DIVERGE_UPLOAD_PATCH_URL"])
+	assert.Equal(t, "opaque-nonce", envMap["GEMINI_API_KEY"])
+	assert.NotContains(t, envMap, "DIVERGE_SCM_TOKEN")
+	assert.NotContains(t, envMap, "DIVERGE_TOKEN_FILE")
+	assert.NotContains(t, envMap, "DIVERGE_MCP_URL")
+	assert.NotContains(t, envMap, "DIVERGE_METER_URL")
+}
+
+func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "inline-external",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Run inline gvisor task",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.googleapis.com/bucket/base.tar.gz",
+				UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Image:              "registry.gitlab.com/invenero/azra/platform/runners/factory-sandbox-go:v1",
+				RuntimeClassName:   "gvisor",
+				NodeSelector:       map[string]string{"azra.dev/pool": "sandbox"},
+				Tolerations:        []corev1.Toleration{{Key: "sandbox.gke.io/runtime", Value: "gvisor", Effect: corev1.TaintEffectNoSchedule}},
+				EphemeralWorkspace: true,
+			},
+		},
+	}
+
+	spec := BuildSandboxClaimSpec(task)
+	tmpl := spec["template"].(map[string]interface{})
+	podSpec := tmpl["spec"].(map[string]interface{})
+	assert.Equal(t, "gvisor", podSpec["runtimeClassName"])
+	assert.Equal(t, map[string]interface{}{"azra.dev/pool": "sandbox"}, podSpec["nodeSelector"])
+	assert.Len(t, podSpec["tolerations"].([]interface{}), 1)
+
+	vols := podSpec["volumes"].([]interface{})
+	volNames := []string{}
+	for _, raw := range vols {
+		m := raw.(map[string]interface{})
+		volNames = append(volNames, m["name"].(string))
+	}
+	assert.Contains(t, volNames, "workspace")
+	assert.Contains(t, volNames, "work")
+	assert.NotContains(t, volNames, "token")
+}
+
+func TestToUnstructuredEnvList_PreservesValueFromSources(t *testing.T) {
+	opt := true
+	env := []corev1.EnvVar{
+		{
+			Name: "CM_KEY",
+			ValueFrom: &corev1.EnvVarSource{
+				ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+					Key:                  "k",
+					Optional:             &opt,
+				},
+			},
+		},
+		{
+			Name: "POD_IP",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+			},
+		},
+	}
+	got := toUnstructuredEnvList(env)
+	require.Len(t, got, 2)
+	cmItem := got[0].(map[string]interface{})
+	cmVF := cmItem["valueFrom"].(map[string]interface{})["configMapKeyRef"].(map[string]interface{})
+	assert.Equal(t, "cfg", cmVF["name"])
+	assert.Equal(t, "k", cmVF["key"])
+	assert.Equal(t, true, cmVF["optional"])
+	frItem := got[1].(map[string]interface{})
+	frVF := frItem["valueFrom"].(map[string]interface{})["fieldRef"].(map[string]interface{})
+	assert.Equal(t, "status.podIP", frVF["fieldPath"])
+}

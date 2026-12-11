@@ -237,9 +237,11 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
         ports:
+        {{- if gt (int .Values.webhook.port) 0 }}
         - containerPort: {{ .Values.webhook.port }}
           name: webhook-server
           protocol: TCP
+        {{- end }}
         - containerPort: 8080
           name: http
           protocol: TCP

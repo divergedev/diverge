@@ -1,7 +1,30 @@
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// AgentTaskOrchestrationMode defines how an AgentTask is orchestrated.
+// +kubebuilder:validation:Enum=internal;external
+type AgentTaskOrchestrationMode string
+
+const (
+	// AgentTaskOrchestrationModeInternal uses Diverge's built-in controller/server token and metering loop.
+	AgentTaskOrchestrationModeInternal AgentTaskOrchestrationMode = "internal"
+	// AgentTaskOrchestrationModeExternal delegates orchestration externally (e.g. Temporal) with zero Diverge tokens or server callbacks.
+	AgentTaskOrchestrationModeExternal AgentTaskOrchestrationMode = "external"
+)
+
+// AgentTaskPushMode defines how repository changes are exported from an AgentTask sandbox.
+// +kubebuilder:validation:Enum=git;none
+type AgentTaskPushMode string
+
+const (
+	// AgentTaskPushModeGit clones with git and pushes a working branch / draft PR (default).
+	AgentTaskPushModeGit AgentTaskPushMode = "git"
+	// AgentTaskPushModeNone operates purely on signed tarball/patch URLs with zero SCM credentials or git pushes.
+	AgentTaskPushModeNone AgentTaskPushMode = "none"
 )
 
 // AgentTaskPhase represents the lifecycle phase of an AgentTask.
@@ -27,9 +50,29 @@ const (
 // AgentTaskRepository defines the target repository and branch parameters.
 type AgentTaskRepository struct {
 	// URL is the Git clone URL (e.g. https://github.com/org/repo or git@github.com:org/repo.git).
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	URL string `json:"url"`
+	// Required when PushMode is empty or "git"; optional when PushMode is "none".
+	// +optional
+	URL string `json:"url,omitempty"`
+
+	// PushMode controls how code is fetched and exported ("git" default, or "none" for credential-less signed URLs).
+	// +optional
+	PushMode AgentTaskPushMode `json:"pushMode,omitempty"`
+
+	// TarballURL is a signed HTTPS URL to download the baseline repository tarball when PushMode is "none".
+	// +optional
+	TarballURL string `json:"tarballURL,omitempty"`
+
+	// BaseSHA is the commit SHA corresponding to the baseline tarball.
+	// +optional
+	BaseSHA string `json:"baseSHA,omitempty"`
+
+	// UploadPatchURL is a signed HTTPS PUT URL to upload patch.diff when PushMode is "none".
+	// +optional
+	UploadPatchURL string `json:"uploadPatchURL,omitempty"`
+
+	// UploadMetaURL is an optional signed HTTPS PUT URL to upload builder_meta.json when PushMode is "none".
+	// +optional
+	UploadMetaURL string `json:"uploadMetaURL,omitempty"`
 
 	// BaseBranch is the baseline branch to fork from and submit PR against (defaults to "main").
 	// +kubebuilder:default="main"
@@ -56,6 +99,38 @@ type AgentTaskSandbox struct {
 	// TemplateRef references a SandboxTemplate definition.
 	// +optional
 	TemplateRef string `json:"templateRef,omitempty"`
+
+	// Image overrides the container image used by inline pod/claim templates.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// RuntimeClassName specifies the Kubernetes RuntimeClass for the sandbox pod (e.g. "gvisor").
+	// +optional
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+
+	// NodeSelector constrains which nodes the sandbox pod may schedule on.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations allow the sandbox pod to schedule on tainted nodes (e.g. gVisor pool taints).
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Resources overrides container CPU/memory/ephemeral-storage requests and limits.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// VolumeSize specifies the ephemeral workspace size limit (e.g. "10Gi").
+	// +optional
+	VolumeSize string `json:"volumeSize,omitempty"`
+
+	// Env provides additional per-task environment variables passed to the sandbox container.
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
+	// EphemeralWorkspace enforces ephemeral emptyDir storage with no PVC hibernation or volumeClaimTemplates.
+	// +optional
+	EphemeralWorkspace bool `json:"ephemeralWorkspace,omitempty"`
 
 	// TimeoutSeconds is the execution TTL for the sandbox. Defaults to 3600 (1 hour).
 	// +kubebuilder:default=3600
@@ -106,6 +181,15 @@ type AgentTaskSpec struct {
 	// Suspended pauses the agent execution and scales compute to zero.
 	// +optional
 	Suspended bool `json:"suspended,omitempty"`
+
+	// OrchestrationMode selects internal Diverge orchestration vs external orchestration (no Macaroon/MCP/meter).
+	// +optional
+	OrchestrationMode AgentTaskOrchestrationMode `json:"orchestrationMode,omitempty"`
+
+	// TTLSecondsAfterFinished configures automatic garbage collection of completed or failed AgentTask CRs.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 }
 
 // AgentTaskStatus defines the observed state of an AgentTask.
@@ -158,6 +242,10 @@ type AgentTaskStatus struct {
 	// ObservedGeneration is the most recent metadata generation observed by the controller.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// CompletionTime records when the AgentTask entered Completed or Failed phase.
+	// +optional
+	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
 }
 
 // +kubebuilder:object:root=true
