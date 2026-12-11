@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.33.0] - 2026-12-11
+
+### 🚀 Highlights & New Features
+- **Zero-Credential `AgentTask` Hardening & External Orchestration (`api/v1alpha1/`, `internal/sandbox/`, `internal/agentrunner/`, `internal/controller/`) (#369)**: Preserved `env`, `additionalPodMetadata.labels`, `lifecycle.shutdownPolicy=Delete`, and `ttlSecondsAfterFinished` on `PoolRef`/`TemplateRef` `SandboxClaim` specs; added `repository.pushMode: none` (signed HTTPS `tarballURL` download with safe unpacking + `refs/diverge/baseline` `patch.diff` and `builder_meta.json` PUT upload, stripping `DIVERGE_SCM_TOKEN` and `GIT_*` overrides); and added `orchestrationMode: external` (skipping Macaroon/MCP/metering and enforcing `ttlSecondsAfterFinished` CR cleanup via `CompletionTime`).
+- **Scoped Controller & Chart Hardening (`cmd/controller/main.go`, `charts/diverge/`) (#369)**: Added `--enable-environments` and `--webhook-port<=0` clean shutdown (including gating Git-provider webhook handlers), strict `ValidatingWebhookConfiguration` port checks, `pushMode: none` CEL rules in `ValidatingAdmissionPolicy`, `disableServerEgress`/`disablePublicEgress` NetworkPolicy toggles, and bumped `github.com/klauspost/compress` to `v1.20.2` (`CVE-2026-116591`).
+
+---
+
 ## [v0.32.0] - 2026-12-06
 
 ### 🚀 Highlights & New Features
