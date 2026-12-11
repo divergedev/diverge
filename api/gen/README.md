@@ -7,7 +7,7 @@ Splitting the generated contracts into an independent Go submodule keeps externa
 ## Installation
 
 ```bash
-go get github.com/divergedev/diverge/api/gen@v0.32.0
+go get github.com/divergedev/diverge/api/gen@v0.33.0
 ```
 
 ## Example Usage (Binary Protobuf over ConnectRPC)
