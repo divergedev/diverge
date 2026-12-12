@@ -283,9 +283,7 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			switch pod.Status.Phase {
 			case corev1.PodRunning:
 				out.Phase = "Running"
-				if podHasReadyCondition(pod) {
-					out.Ready = true
-				}
+				out.Ready = podHasReadyCondition(pod)
 			case corev1.PodSucceeded:
 				out.Phase = "Succeeded"
 				out.Ready = false
