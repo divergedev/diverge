@@ -238,6 +238,33 @@ func secretName(taskID string) string {
 	return SecretName(taskID)
 }
 
+// TaskSecretsName returns the deterministic DNS-1123 Kubernetes Secret name (<= 63 chars)
+// holding per-task runtime secrets and signed URLs mounted into an AgentTask sandbox.
+func TaskSecretsName(taskID string) string {
+	sanitized := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return '-'
+	}, strings.TrimSpace(taskID))
+	sanitized = strings.Trim(sanitized, "-")
+	if sanitized == "" {
+		sanitized = "task"
+	}
+	candidate := "diverge-task-secrets-" + sanitized
+	if len(candidate) <= 63 {
+		return candidate
+	}
+	h := sha256.Sum256([]byte(taskID))
+	hashStr := hex.EncodeToString(h[:4])
+	prefixLen := 63 - 1 - len(hashStr)
+	prefix := strings.TrimRight(candidate[:prefixLen], "-")
+	return prefix + "-" + hashStr
+}
+
 // revokedIndexKey returns the annotation key used in TokenIndexSecretName to record revocation.
 func revokedIndexKey(taskID string) string {
 	h := sha256.Sum256([]byte(taskID))

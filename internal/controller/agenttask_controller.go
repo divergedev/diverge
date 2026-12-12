@@ -99,6 +99,7 @@ type AgentTaskReconciler struct {
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile manages the AgentTask lifecycle.
 func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -128,6 +129,11 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 					logger.Error(err, "Failed to teardown sandbox")
 					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
 				}
+			}
+
+			if err := r.cleanupTaskSecrets(ctx, task); err != nil {
+				logger.Error(err, "Failed to cleanup task secrets")
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
 			}
 
 			store := r.resolveTokenStore()
@@ -269,6 +275,22 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 		}
 
+		if err := r.reconcileTaskSecrets(ctx, task); err != nil {
+			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			task.Status.Phase = v1alpha1.AgentTaskPhasePending
+			task.Status.Message = fmt.Sprintf("Task secret provisioning failed (retrying): %v", err)
+			_ = r.Status().Patch(ctx, task, patch)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, err
+		}
+
+		if err := r.reconcileTaskNetworkPolicy(ctx, task); err != nil {
+			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			task.Status.Phase = v1alpha1.AgentTaskPhasePending
+			task.Status.Message = fmt.Sprintf("Task NetworkPolicy reconciliation failed (retrying): %v", err)
+			_ = r.Status().Patch(ctx, task, patch)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, err
+		}
+
 		res, err := provider.Provision(ctx, task)
 		if err != nil {
 			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -321,8 +343,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 		baseTask := task.DeepCopy()
 		oldPhase := task.Status.Phase
-		task.Status.SandboxPodName = sbStatus.PodName
-		task.Status.SandboxIP = sbStatus.PodIP
+		applySandboxStatus(task, sbStatus)
 		task.Status.Message = sbStatus.Message
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
@@ -420,12 +441,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		baseTask := task.DeepCopy()
 		if err == nil && sbStatus != nil {
-			if sbStatus.PodName != "" {
-				task.Status.SandboxPodName = sbStatus.PodName
-			}
-			if sbStatus.PodIP != "" {
-				task.Status.SandboxIP = sbStatus.PodIP
-			}
+			applySandboxStatus(task, sbStatus)
 		}
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
@@ -531,18 +547,41 @@ func (r *AgentTaskReconciler) reconcileTerminalTTL(ctx context.Context, task *v1
 	return ctrl.Result{}, nil
 }
 
-func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, task *v1alpha1.AgentTask, sbStatus *pkgsandbox.SandboxStatus) (bool, ctrl.Result, error) {
-	if sbStatus == nil || (sbStatus.Phase != "Succeeded" && sbStatus.Phase != "Failed") {
-		return false, ctrl.Result{}, nil
+func applySandboxStatus(task *v1alpha1.AgentTask, sbStatus *pkgsandbox.SandboxStatus) {
+	if task == nil || sbStatus == nil {
+		return
 	}
-	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	oldPhase := task.Status.Phase
 	if sbStatus.PodName != "" {
 		task.Status.SandboxPodName = sbStatus.PodName
 	}
 	if sbStatus.PodIP != "" {
 		task.Status.SandboxIP = sbStatus.PodIP
 	}
+	if sbStatus.StartedAt != nil && task.Status.StartedAt == nil {
+		task.Status.StartedAt = sbStatus.StartedAt.DeepCopy()
+	}
+	if sbStatus.ExitCode != nil {
+		ec := *sbStatus.ExitCode
+		task.Status.ExitCode = &ec
+	}
+	if sbStatus.TerminationReason != "" {
+		task.Status.TerminationReason = sbStatus.TerminationReason
+	}
+	if sbStatus.PatchSHA256 != "" || sbStatus.MetaSHA256 != "" {
+		task.Status.Artifacts = &v1alpha1.AgentTaskArtifacts{
+			PatchSHA256: sbStatus.PatchSHA256,
+			MetaSHA256:  sbStatus.MetaSHA256,
+		}
+	}
+}
+
+func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, task *v1alpha1.AgentTask, sbStatus *pkgsandbox.SandboxStatus) (bool, ctrl.Result, error) {
+	if sbStatus == nil || (sbStatus.Phase != "Succeeded" && sbStatus.Phase != "Failed") {
+		return false, ctrl.Result{}, nil
+	}
+	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	oldPhase := task.Status.Phase
+	applySandboxStatus(task, sbStatus)
 	var revokeReason string
 	now := metav1.Now()
 	if task.Status.CompletionTime == nil {
@@ -565,6 +604,7 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 		return true, ctrl.Result{}, err
 	}
 	r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+	_ = r.cleanupTaskSecrets(ctx, task)
 	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 		_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
 		if err := r.revokeToken(ctx, task, revokeReason); err != nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -167,6 +168,23 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			},
 		})
 	}
+	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      "task-secrets",
+			MountPath: taskSecretsMountPath,
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "task-secrets",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName:  pkgauth.TaskSecretsName(task.Name),
+					DefaultMode: ptr(int32(0400)),
+					Optional:    ptr(true),
+				},
+			},
+		})
+	}
 	if !isExternal {
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
 			Name:      "token",
@@ -306,14 +324,56 @@ func (p *PodSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentTas
 		}
 	}
 
-	return &pkgsandbox.SandboxStatus{
+	out := &pkgsandbox.SandboxStatus{
 		ClaimName: podName,
 		PodName:   pod.Name,
 		PodIP:     pod.Status.PodIP,
 		Phase:     phase,
 		Ready:     isReady,
 		Message:   fmt.Sprintf("Sandbox pod phase: %s", phase),
-	}, nil
+	}
+	populatePodContainerStatus(pod, out)
+	return out, nil
+}
+
+const taskSecretsMountPath = "/run/diverge/secrets"
+
+type terminationSummary struct {
+	PatchSHA256 string `json:"patchSha256"`
+	MetaSHA256  string `json:"metaSha256"`
+}
+
+func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) {
+	if pod == nil || out == nil {
+		return
+	}
+	if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+		startCopy := pod.Status.StartTime.DeepCopy()
+		out.StartedAt = startCopy
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != "agent" || cs.State.Terminated == nil {
+			continue
+		}
+		term := cs.State.Terminated
+		exitCode := term.ExitCode
+		out.ExitCode = &exitCode
+		if strings.TrimSpace(term.Reason) != "" {
+			out.TerminationReason = strings.TrimSpace(term.Reason)
+		}
+		msg := strings.TrimSpace(term.Message)
+		if strings.HasPrefix(msg, "{") {
+			var sum terminationSummary
+			if json.Unmarshal([]byte(msg), &sum) == nil {
+				out.PatchSHA256 = strings.TrimSpace(sum.PatchSHA256)
+				out.MetaSHA256 = strings.TrimSpace(sum.MetaSHA256)
+			}
+		}
+		break
+	}
+	if strings.EqualFold(strings.TrimSpace(pod.Status.Reason), "DeadlineExceeded") {
+		out.TerminationReason = "DeadlineExceeded"
+	}
 }
 
 // Teardown deletes the sandbox Pod.

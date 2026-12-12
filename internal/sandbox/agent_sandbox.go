@@ -9,10 +9,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -228,14 +230,41 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 		}
 	}
 
-	return &pkgsandbox.SandboxStatus{
+	out := &pkgsandbox.SandboxStatus{
 		ClaimName: claimName,
 		PodName:   podName,
 		PodIP:     podIP,
 		Phase:     phase,
 		Ready:     isReady,
 		Message:   fmt.Sprintf("Sandbox phase: %s", phase),
-	}, nil
+	}
+	if reason, _ := statusMap["terminationReason"].(string); strings.TrimSpace(reason) != "" {
+		out.TerminationReason = strings.TrimSpace(reason)
+	}
+	switch v := statusMap["exitCode"].(type) {
+	case int64:
+		ec := int32(v)
+		out.ExitCode = &ec
+	case int32:
+		ec := v
+		out.ExitCode = &ec
+	case float64:
+		ec := int32(v)
+		out.ExitCode = &ec
+	}
+	if rawStarted, _ := statusMap["startedAt"].(string); strings.TrimSpace(rawStarted) != "" {
+		if parsed, err := time.Parse(time.RFC3339, rawStarted); err == nil {
+			t := metav1.NewTime(parsed)
+			out.StartedAt = &t
+		}
+	}
+	if podName != "" && p.client != nil {
+		pod := &corev1.Pod{}
+		if getErr := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: podName}, pod); getErr == nil {
+			populatePodContainerStatus(pod, out)
+		}
+	}
+	return out, nil
 }
 
 // StreamLogs streams the logs of the sandbox pod.
@@ -349,22 +378,28 @@ func buildTaskContainerEnv(task *v1alpha1.AgentTask) []corev1.EnvVar {
 		env = append(env, corev1.EnvVar{Name: "DIVERGE_GUIDANCE", Value: guidance})
 	}
 
+	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+		env = append(env, corev1.EnvVar{Name: "DIVERGE_SECRETS_DIR", Value: taskSecretsMountPath})
+	}
+
 	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone {
 		env = append(env,
 			corev1.EnvVar{Name: "DIVERGE_PUSH_MODE", Value: string(v1alpha1.AgentTaskPushModeNone)},
 			corev1.EnvVar{Name: "DIVERGE_OUT_DIR", Value: "/work/out"},
 		)
-		if u := strings.TrimSpace(task.Spec.Repository.TarballURL); u != "" {
-			env = append(env, corev1.EnvVar{Name: "DIVERGE_TARBALL_URL", Value: u})
-		}
 		if sha := strings.TrimSpace(task.Spec.Repository.BaseSHA); sha != "" {
 			env = append(env, corev1.EnvVar{Name: "DIVERGE_BASE_SHA", Value: sha})
 		}
-		if u := strings.TrimSpace(task.Spec.Repository.UploadPatchURL); u != "" {
-			env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_PATCH_URL", Value: u})
-		}
-		if u := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); u != "" {
-			env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_META_URL", Value: u})
+		if len(task.Spec.Sandbox.SecretEnv) == 0 {
+			if u := strings.TrimSpace(task.Spec.Repository.TarballURL); u != "" {
+				env = append(env, corev1.EnvVar{Name: "DIVERGE_TARBALL_URL", Value: u})
+			}
+			if u := strings.TrimSpace(task.Spec.Repository.UploadPatchURL); u != "" {
+				env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_PATCH_URL", Value: u})
+			}
+			if u := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); u != "" {
+				env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_META_URL", Value: u})
+			}
 		}
 	} else if scmSecret := strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]); IsAllowedSCMSecretName(scmSecret) {
 		env = append(env, corev1.EnvVar{
@@ -399,7 +434,7 @@ func mergeTaskEnvVars(base, overrides []corev1.EnvVar, pushNone, external bool) 
 		}
 		switch name {
 		case "DIVERGE_PUSH_MODE", "DIVERGE_ORCHESTRATION_MODE", "DIVERGE_TARBALL_URL",
-			"DIVERGE_UPLOAD_PATCH_URL", "DIVERGE_UPLOAD_META_URL", "DIVERGE_OUT_DIR":
+			"DIVERGE_UPLOAD_PATCH_URL", "DIVERGE_UPLOAD_META_URL", "DIVERGE_OUT_DIR", "DIVERGE_SECRETS_DIR":
 			continue
 		}
 		if pushNone && (name == "DIVERGE_SCM_TOKEN" || name == "GITHUB_TOKEN" || name == "GITLAB_TOKEN") {
@@ -638,6 +673,21 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 			"name": "token",
 			"secret": map[string]interface{}{
 				"secretName":  pkgauth.SecretName(task.Name),
+				"defaultMode": int64(0400),
+				"optional":    true,
+			},
+		})
+	}
+	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+		mounts = append(mounts, map[string]interface{}{
+			"name":      "task-secrets",
+			"mountPath": taskSecretsMountPath,
+			"readOnly":  true,
+		})
+		volumes = append(volumes, map[string]interface{}{
+			"name": "task-secrets",
+			"secret": map[string]interface{}{
+				"secretName":  pkgauth.TaskSecretsName(task.Name),
 				"defaultMode": int64(0400),
 				"optional":    true,
 			},

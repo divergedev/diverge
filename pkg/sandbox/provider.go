@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/pkg/registry"
 )
@@ -27,12 +29,17 @@ type SandboxResult struct {
 
 // SandboxStatus holds the live observed status of an AgentTask's sandbox.
 type SandboxStatus struct {
-	ClaimName string
-	PodName   string
-	PodIP     string
-	Phase     string
-	Ready     bool
-	Message   string
+	ClaimName         string
+	PodName           string
+	PodIP             string
+	Phase             string
+	Ready             bool
+	Message           string
+	StartedAt         *metav1.Time
+	ExitCode          *int32
+	TerminationReason string
+	PatchSHA256       string
+	MetaSHA256        string
 }
 
 // SandboxProvider defines the contract for provisioning, observing, and tearing down

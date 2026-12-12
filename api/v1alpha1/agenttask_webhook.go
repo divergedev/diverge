@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -244,8 +245,35 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		if strings.TrimSpace(task.Spec.Sandbox.VolumeSize) != "" {
 			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("volumeSize"), task.Spec.Sandbox.VolumeSize, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
 		}
-		if task.Spec.Sandbox.EphemeralWorkspace {
-			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("ephemeralWorkspace"), task.Spec.Sandbox.EphemeralWorkspace, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+	}
+
+	switch task.Spec.Sandbox.NetworkProfile {
+	case "", AgentTaskNetworkProfileDefault, AgentTaskNetworkProfileAirgappedCodemod, AgentTaskNetworkProfileEgressProxyOnly, AgentTaskNetworkProfilePreviewVerify:
+	default:
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("sandbox", "networkProfile"),
+			task.Spec.Sandbox.NetworkProfile,
+			`must be one of "default", "airgapped-codemod", "egress-proxy-only", or "preview-verify"`,
+		))
+	}
+
+	for i, cidr := range task.Spec.Sandbox.AllowedEgressCIDRs {
+		if _, _, err := net.ParseCIDR(strings.TrimSpace(cidr)); err != nil {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "allowedEgressCIDRs").Index(i),
+				cidr,
+				"must be a valid CIDR block (e.g. 10.0.0.0/8)",
+			))
+		}
+	}
+
+	for k := range task.Spec.Sandbox.SecretEnv {
+		if !isValidSecretEnvKey(k) {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "secretEnv").Key(k),
+				k,
+				"must be a valid non-empty single-segment key without '/' or '..'",
+			))
 		}
 	}
 
@@ -259,6 +287,17 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 	}
 
 	return allErrs
+}
+
+func isValidSecretEnvKey(key string) bool {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || trimmed != key {
+		return false
+	}
+	if strings.Contains(trimmed, "/") || strings.Contains(trimmed, "\\") || strings.Contains(trimmed, "..") {
+		return false
+	}
+	return true
 }
 
 func isValidSignedHTTPURL(raw string) bool {

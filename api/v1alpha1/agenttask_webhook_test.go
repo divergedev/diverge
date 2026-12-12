@@ -354,6 +354,62 @@ func TestValidateAgentTask(t *testing.T) {
 					},
 				},
 			},
+			wantErrs: 2,
+		},
+		{
+			name: "poolRef allows ephemeralWorkspace safety assertion",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pool-ephemeral-ok",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Run codemod in warm pool",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						PoolRef:            "factory-sandbox-go",
+						EphemeralWorkspace: true,
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "valid networkProfile, allowedEgressCIDRs, and secretEnv",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "netpol-secret-ok",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Run sandbox with hardened profile",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						NetworkProfile:     AgentTaskNetworkProfileEgressProxyOnly,
+						AllowedEgressCIDRs: []string{"199.36.153.4/30"},
+						SecretEnv:          map[string]string{"CONVERGE_EGRESS_TOKEN": "tok-1"},
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "invalid networkProfile, CIDR, and secretEnv key rejected",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "netpol-secret-bad",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Run sandbox with invalid fields",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						NetworkProfile:     AgentTaskNetworkProfile("open-internet"),
+						AllowedEgressCIDRs: []string{"not-a-cidr"},
+						SecretEnv:          map[string]string{"../escape": "bad"},
+					},
+				},
+			},
 			wantErrs: 3,
 		},
 	}
