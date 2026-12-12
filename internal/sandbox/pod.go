@@ -185,6 +185,30 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			},
 		})
 	}
+	for _, cv := range task.Spec.Sandbox.CacheVolumes {
+		ro := true
+		if cv.ReadOnly != nil {
+			ro = *cv.ReadOnly
+		}
+		vm := corev1.VolumeMount{
+			Name:      cv.Name,
+			MountPath: cv.MountPath,
+			ReadOnly:  ro,
+		}
+		if strings.TrimSpace(cv.SubPath) != "" {
+			vm.SubPath = strings.TrimSpace(cv.SubPath)
+		}
+		volumeMounts = append(volumeMounts, vm)
+		volumes = append(volumes, corev1.Volume{
+			Name: cv.Name,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: cv.ClaimName,
+					ReadOnly:  ro,
+				},
+			},
+		})
+	}
 	if !isExternal {
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
 			Name:      "token",

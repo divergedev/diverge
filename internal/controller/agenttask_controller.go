@@ -605,8 +605,10 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 	}
 	r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 	_ = r.cleanupTaskSecrets(ctx, task)
-	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
 		_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
+	}
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 		if err := r.revokeToken(ctx, task, revokeReason); err != nil {
 			return true, ctrl.Result{}, err
 		}

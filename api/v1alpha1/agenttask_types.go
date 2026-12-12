@@ -100,6 +100,57 @@ type AgentTaskRepository struct {
 	WorkingBranch string `json:"workingBranch,omitempty"`
 }
 
+// AgentTaskCacheVolume mounts a pre-populated PersistentVolumeClaim (for example,
+// cached module or package stores) into an AgentTask sandbox container.
+type AgentTaskCacheVolume struct {
+	// Name is a unique DNS-1123 label for this volume mount.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// ClaimName references the PersistentVolumeClaim in the same namespace.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ClaimName string `json:"claimName"`
+
+	// MountPath is the absolute container directory path where the cache is mounted.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=2
+	MountPath string `json:"mountPath"`
+
+	// SubPath optionally mounts a subdirectory within the PersistentVolumeClaim.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+
+	// ReadOnly mounts the cache volume read-only by default (true when nil).
+	// +optional
+	ReadOnly *bool `json:"readOnly,omitempty"`
+}
+
+// AgentTaskPreviewSpec explicitly configures an ephemeral preview Environment owned by
+// the AgentTask (including in external orchestration or pushMode: "none" runs).
+type AgentTaskPreviewSpec struct {
+	// Enabled activates creation of a linked Preview Environment owned by this AgentTask.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Service sets the preview ServicePreviewConfig.ServiceName.
+	// +optional
+	Service string `json:"service,omitempty"`
+
+	// Image sets the candidate container image deployed into the linked preview Environment.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// Port configures the target HTTP port exposed by the preview ServicePreviewConfig.
+	// +optional
+	Port int32 `json:"port,omitempty"`
+
+	// Branch overrides the preview source branch.
+	// +optional
+	Branch string `json:"branch,omitempty"`
+}
+
 // AgentTaskSandbox configures the isolated sandbox execution environment.
 type AgentTaskSandbox struct {
 	// Provider defines the sandbox provider kind. Defaults to "agent-sandbox".
@@ -172,6 +223,10 @@ type AgentTaskSandbox struct {
 	// AllowedEgressCIDRs lists HTTPS (TCP 443) CIDR blocks reachable by the sandbox (e.g. object storage endpoints).
 	// +optional
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
+
+	// CacheVolumes mounts optional pre-warmed PersistentVolumeClaims into inline sandboxes.
+	// +optional
+	CacheVolumes []AgentTaskCacheVolume `json:"cacheVolumes,omitempty"`
 }
 
 // AgentTaskSpec defines the desired execution state of an AgentTask.
@@ -188,6 +243,10 @@ type AgentTaskSpec struct {
 	// Sandbox configures the isolated sandbox execution runtime.
 	// +optional
 	Sandbox AgentTaskSandbox `json:"sandbox,omitempty"`
+
+	// Preview explicitly configures an ephemeral preview Environment for holdout verification.
+	// +optional
+	Preview *AgentTaskPreviewSpec `json:"preview,omitempty"`
 
 	// BudgetUSD specifies the maximum token and compute spend limit (e.g. "5.00").
 	// +optional
@@ -272,6 +331,14 @@ type AgentTaskStatus struct {
 	// Artifacts holds structured digests reported by the sandbox termination log.
 	// +optional
 	Artifacts *AgentTaskArtifacts `json:"artifacts,omitempty"`
+
+	// PreviewEnvironmentName records the name of the linked Environment provisioned for this AgentTask.
+	// +optional
+	PreviewEnvironmentName string `json:"previewEnvironmentName,omitempty"`
+
+	// PreviewURL records the live URL of the linked preview Environment once assigned.
+	// +optional
+	PreviewURL string `json:"previewURL,omitempty"`
 
 	// Iteration tracks the current autonomous loop cycle.
 	// +optional
