@@ -210,7 +210,26 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 
 	podName, _ := statusMap["podName"].(string)
 	podIP, _ := statusMap["podIP"].(string)
-	phase, _ := statusMap["phase"].(string)
+	if sandboxMap, ok := statusMap["sandbox"].(map[string]interface{}); ok && sandboxMap != nil {
+		if strings.TrimSpace(podName) == "" {
+			if n, _ := sandboxMap["name"].(string); strings.TrimSpace(n) != "" {
+				podName = strings.TrimSpace(n)
+			}
+		}
+		if strings.TrimSpace(podIP) == "" {
+			if ips, ok := sandboxMap["podIPs"].([]interface{}); ok {
+				for _, rawIP := range ips {
+					if ip, _ := rawIP.(string); strings.TrimSpace(ip) != "" {
+						podIP = strings.TrimSpace(ip)
+						break
+					}
+				}
+			}
+		}
+	}
+	rawPhase, _ := statusMap["phase"].(string)
+	rawPhase = strings.TrimSpace(rawPhase)
+	phase := rawPhase
 	if phase == "" {
 		phase = "Pending"
 	}
@@ -255,13 +274,97 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			out.StartedAt = &t
 		}
 	}
-	if podName != "" && p.client != nil {
-		pod := &corev1.Pod{}
-		if getErr := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: podName}, pod); getErr == nil {
-			populatePodContainerStatus(pod, out)
+	if pod := p.resolveBackingPod(ctx, task, podName); pod != nil {
+		out.PodName = pod.Name
+		if out.PodIP == "" && pod.Status.PodIP != "" {
+			out.PodIP = pod.Status.PodIP
 		}
+		if rawPhase == "" {
+			switch pod.Status.Phase {
+			case corev1.PodRunning:
+				out.Phase = "Running"
+				if podHasReadyCondition(pod) {
+					out.Ready = true
+				}
+			case corev1.PodSucceeded:
+				out.Phase = "Succeeded"
+				out.Ready = false
+			case corev1.PodFailed:
+				out.Phase = "Failed"
+				out.Ready = false
+			default:
+				out.Phase = "Pending"
+				out.Ready = false
+			}
+			out.Message = fmt.Sprintf("Sandbox pod phase: %s", out.Phase)
+		}
+		populatePodContainerStatus(pod, out)
 	}
 	return out, nil
+}
+
+func podHasReadyCondition(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func selectAgentContainerName(pod *corev1.Pod) string {
+	if pod != nil {
+		for _, preferred := range []string{"agent", "sandbox"} {
+			for _, c := range pod.Spec.Containers {
+				if c.Name == preferred {
+					return preferred
+				}
+			}
+		}
+		if len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Name != "" {
+			return pod.Spec.Containers[0].Name
+		}
+	}
+	return "agent"
+}
+
+func (p *AgentSandboxProvider) resolveBackingPod(ctx context.Context, task *v1alpha1.AgentTask, podName string) *corev1.Pod {
+	if p == nil || p.client == nil || task == nil {
+		return nil
+	}
+	if name := strings.TrimSpace(podName); name != "" {
+		pod := &corev1.Pod{}
+		if err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: name}, pod); err == nil {
+			return pod
+		}
+	}
+	podList := &corev1.PodList{}
+	if err := p.client.List(ctx, podList, client.InNamespace(task.Namespace), client.MatchingLabels{
+		"divergedev.com/agent-task": pkgauth.TaskLabelValue(task.Name),
+	}); err != nil || len(podList.Items) == 0 {
+		return nil
+	}
+	best := &podList.Items[0]
+	for i := range podList.Items[1:] {
+		cand := &podList.Items[i+1]
+		bestDeleting := !best.DeletionTimestamp.IsZero()
+		candDeleting := !cand.DeletionTimestamp.IsZero()
+		if bestDeleting != candDeleting {
+			if !candDeleting {
+				best = cand
+			}
+			continue
+		}
+		if cand.CreationTimestamp.After(best.CreationTimestamp.Time) {
+			best = cand
+		} else if cand.CreationTimestamp.Equal(&best.CreationTimestamp) && cand.Name > best.Name {
+			best = cand
+		}
+	}
+	return best
 }
 
 // StreamLogs streams the logs of the sandbox pod.
@@ -278,8 +381,15 @@ func (p *AgentSandboxProvider) StreamLogs(ctx context.Context, task *v1alpha1.Ag
 		return io.NopCloser(strings.NewReader("clientset not available for log streaming\n")), nil
 	}
 
+	containerName := "agent"
+	if p.client != nil {
+		if pod := p.resolveBackingPod(ctx, task, status.PodName); pod != nil {
+			containerName = selectAgentContainerName(pod)
+		}
+	}
+
 	podLogOpts := &corev1.PodLogOptions{
-		Container:  "agent",
+		Container:  containerName,
 		Follow:     opts.Follow,
 		Timestamps: opts.Timestamps,
 	}
