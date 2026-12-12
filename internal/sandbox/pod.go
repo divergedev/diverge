@@ -385,6 +385,20 @@ func isFatalContainerWaitingReason(reason string) bool {
 	}
 }
 
+func selectAgentContainerStatus(statuses []corev1.ContainerStatus) (corev1.ContainerStatus, bool) {
+	for _, preferred := range []string{"agent", "sandbox"} {
+		for _, cs := range statuses {
+			if cs.Name == preferred {
+				return cs, true
+			}
+		}
+	}
+	if len(statuses) > 0 {
+		return statuses[0], true
+	}
+	return corev1.ContainerStatus{}, false
+}
+
 func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) {
 	if pod == nil || out == nil {
 		return
@@ -394,10 +408,7 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 		out.StartedAt = startCopy
 	}
 	var agentTerminated bool
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name != "agent" || cs.State.Terminated == nil {
-			continue
-		}
+	if cs, ok := selectAgentContainerStatus(pod.Status.ContainerStatuses); ok && cs.State.Terminated != nil {
 		agentTerminated = true
 		term := cs.State.Terminated
 		exitCode := term.ExitCode
@@ -413,7 +424,6 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 				out.MetaSHA256 = strings.TrimSpace(sum.MetaSHA256)
 			}
 		}
-		break
 	}
 	if !agentTerminated && out.Phase != "Succeeded" {
 		for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {

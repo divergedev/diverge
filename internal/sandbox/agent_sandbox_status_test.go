@@ -10,12 +10,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
+	pkgauth "github.com/divergedev/diverge/pkg/auth"
 	pkgsandbox "github.com/divergedev/diverge/pkg/sandbox"
 )
 
@@ -144,4 +146,142 @@ func TestCancelableReadCloser_Close(t *testing.T) {
 	require.NoError(t, crc.Close())
 	assert.True(t, canceled, "cancel function must be called on Close()")
 	assert.True(t, inner.closed, "underlying ReadCloser must be closed on Close()")
+}
+
+func TestAgentSandboxProvider_V1Beta1StatusAndSandboxContainer(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-v1beta1-1",
+			Namespace: "factory-sandboxes",
+		},
+	}
+
+	makeClaim := func(sandboxName string, podIPs []interface{}) *unstructured.Unstructured {
+		claim := &unstructured.Unstructured{}
+		claim.SetGroupVersionKind(sandboxClaimGVK)
+		claim.SetName("sb-claim-task-v1beta1-1")
+		claim.SetNamespace("factory-sandboxes")
+		claim.Object["status"] = map[string]interface{}{
+			"sandbox": map[string]interface{}{
+				"name":        sandboxName,
+				"podIPs":      podIPs,
+				"serviceFQDN": "sb-claim-task-v1beta1-1.factory-sandboxes.svc.cluster.local",
+			},
+			"conditions": []interface{}{
+				map[string]interface{}{
+					"type":   "Ready",
+					"status": "True",
+				},
+			},
+		}
+		return claim
+	}
+
+	// 1. v1beta1 SandboxClaim with Running pod named via status.sandbox.name
+	runningPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-v1beta1-pod",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "sandbox"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.20.30.40",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	cRunning := fake.NewClientBuilder().WithScheme(scheme).WithObjects(makeClaim("sb-v1beta1-pod", []interface{}{"10.20.30.40"}), runningPod).Build()
+	pRunning := NewAgentSandboxProvider(cRunning, nil, scheme)
+
+	st, err := pRunning.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "sb-v1beta1-pod", st.PodName)
+	assert.Equal(t, "10.20.30.40", st.PodIP)
+	assert.Equal(t, "Running", st.Phase)
+	assert.True(t, st.Ready)
+	assert.Equal(t, "Sandbox pod phase: Running", st.Message)
+	assert.Equal(t, "sandbox", selectAgentContainerName(runningPod))
+
+	// 2. Succeeded pod with "sandbox" container and termination summary JSON
+	succeededPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-v1beta1-pod",
+			Namespace: "factory-sandboxes",
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodSucceeded,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "sandbox",
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 0,
+							Reason:   "Completed",
+							Message:  `{"patchSha256":"p-sha","metaSha256":"m-sha"}`,
+						},
+					},
+				},
+			},
+		},
+	}
+	cSucceeded := fake.NewClientBuilder().WithScheme(scheme).WithObjects(makeClaim("sb-v1beta1-pod", nil), succeededPod).Build()
+	pSucceeded := NewAgentSandboxProvider(cSucceeded, nil, scheme)
+
+	st, err = pSucceeded.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "Succeeded", st.Phase)
+	assert.False(t, st.Ready)
+	require.NotNil(t, st.ExitCode)
+	assert.Equal(t, int32(0), *st.ExitCode)
+	assert.Equal(t, "Completed", st.TerminationReason)
+	assert.Equal(t, "p-sha", st.PatchSHA256)
+	assert.Equal(t, "m-sha", st.MetaSHA256)
+
+	// 3. Label-selector fallback when status.sandbox.name does not match the warmpool Pod name,
+	// and PodFailed with non-zero "sandbox" container exit.
+	failedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "warmpool-pod-99",
+			Namespace: "factory-sandboxes",
+			Labels: map[string]string{
+				"divergedev.com/agent-task": pkgauth.TaskLabelValue(task.Name),
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			PodIP: "10.20.30.55",
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "sandbox",
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 1,
+							Reason:   "Error",
+						},
+					},
+				},
+			},
+		},
+	}
+	cFailed := fake.NewClientBuilder().WithScheme(scheme).WithObjects(makeClaim("sb-sandbox-wrapper", nil), failedPod).Build()
+	pFailed := NewAgentSandboxProvider(cFailed, nil, scheme)
+
+	st, err = pFailed.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "warmpool-pod-99", st.PodName)
+	assert.Equal(t, "10.20.30.55", st.PodIP)
+	assert.Equal(t, "Failed", st.Phase)
+	assert.False(t, st.Ready)
+	require.NotNil(t, st.ExitCode)
+	assert.Equal(t, int32(1), *st.ExitCode)
+	assert.Equal(t, "Error", st.TerminationReason)
 }
