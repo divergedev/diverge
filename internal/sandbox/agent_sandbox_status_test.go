@@ -211,6 +211,32 @@ func TestAgentSandboxProvider_V1Beta1StatusAndSandboxContainer(t *testing.T) {
 	assert.Equal(t, "Sandbox pod phase: Running", st.Message)
 	assert.Equal(t, "sandbox", selectAgentContainerName(runningPod))
 
+	// 1b. Phase-less v1beta1 SandboxClaim with Ready=True but Running Pod with PodReady=False -> Ready=false
+	unreadyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-v1beta1-pod-unready",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "sandbox"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.20.30.41",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+			},
+		},
+	}
+	cUnready := fake.NewClientBuilder().WithScheme(scheme).WithObjects(makeClaim("sb-v1beta1-pod-unready", []interface{}{"10.20.30.41"}), unreadyPod).Build()
+	pUnready := NewAgentSandboxProvider(cUnready, nil, scheme)
+
+	st, err = pUnready.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "sb-v1beta1-pod-unready", st.PodName)
+	assert.Equal(t, "Running", st.Phase)
+	assert.False(t, st.Ready)
+
 	// 2. Succeeded pod with "sandbox" container and termination summary JSON
 	succeededPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

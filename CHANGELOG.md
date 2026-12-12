@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.34.1] - 2026-12-12
+
+### 🐛 Bug Fixes
+- **`agent-sandbox v1beta1` Status & Container Inspection (`internal/sandbox/`) (#375)**: Added `status.sandbox.{name,podIPs}` fallback and label-selector backing Pod resolution for warmpool-adopted pods, derived `Phase`/`Ready` directly from the backing Pod when `SandboxClaim.status.phase` is absent (clearing inherited readiness when `PodReady=False`), resolved `"sandbox"` containers alongside `"agent"` in `populatePodContainerStatus` and `StreamLogs`, and added regression tests.
+
+---
+
 ## [v0.34.0] - 2026-12-12
 
 ### 🚀 Highlights & New Features
