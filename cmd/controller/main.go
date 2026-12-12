@@ -416,6 +416,7 @@ func main() {
 		if err = (&controller.AgentTaskReconciler{
 			Client:          mgr.GetClient(),
 			Scheme:          mgr.GetScheme(),
+			Recorder:        events.NewRecorder(mgr.GetEventRecorder("diverge-agenttask")),
 			SandboxRegistry: pkgsandbox.Providers,
 			TokenMinter:     pkgauth.NewMacaroonProvider(macaroonKey),
 			Notifier:        taskNotifier,

@@ -46,6 +46,12 @@ func buildTaskSecretData(task *v1alpha1.AgentTask) (map[string][]byte, error) {
 }
 
 func (r *AgentTaskReconciler) reconcileTaskSecrets(ctx context.Context, task *v1alpha1.AgentTask) error {
+	if task == nil {
+		return nil
+	}
+	if strings.TrimSpace(task.Spec.Sandbox.SecretRef) != "" {
+		return r.cleanupTaskSecrets(ctx, task)
+	}
 	data, err := buildTaskSecretData(task)
 	if err != nil {
 		return err
@@ -101,15 +107,40 @@ func (r *AgentTaskReconciler) reconcileTaskSecrets(ctx context.Context, task *v1
 	return nil
 }
 
+func isOwnedByAgentTaskSecret(sec *corev1.Secret, task *v1alpha1.AgentTask) bool {
+	if sec == nil || task == nil {
+		return false
+	}
+	if task.UID != "" && metav1.IsControlledBy(sec, task) {
+		return true
+	}
+	for _, ref := range sec.OwnerReferences {
+		if ref.Kind == "AgentTask" && ref.Name == task.Name && ref.Controller != nil && *ref.Controller {
+			if task.UID == "" || ref.UID == "" || ref.UID == task.UID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *AgentTaskReconciler) cleanupTaskSecrets(ctx context.Context, task *v1alpha1.AgentTask) error {
 	if task == nil {
 		return nil
 	}
-	sec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      pkgauth.TaskSecretsName(task.Name),
-			Namespace: task.Namespace,
-		},
+	managedName := pkgauth.TaskSecretsName(task.Name)
+	if ref := strings.TrimSpace(task.Spec.Sandbox.SecretRef); ref != "" && ref == managedName {
+		return nil
+	}
+	sec := &corev1.Secret{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: managedName}, sec); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get task secret %s: %w", managedName, err)
+	}
+	if !isOwnedByAgentTaskSecret(sec, task) {
+		return nil
 	}
 	if err := r.Delete(ctx, sec); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete task secret %s: %w", sec.Name, err)

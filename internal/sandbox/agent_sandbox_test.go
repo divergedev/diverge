@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
+	pkgauth "github.com/divergedev/diverge/pkg/auth"
 	"github.com/divergedev/diverge/pkg/registry"
 	pkgsandbox "github.com/divergedev/diverge/pkg/sandbox"
 )
@@ -385,7 +386,6 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "factory-run-task",
 			Namespace: "factory-sandboxes",
-			Labels:    map[string]string{"azra.dev/factory-run-id": "run-123"},
 			Annotations: map[string]string{
 				"divergedev.com/scm-secret": "should-never-be-injected",
 			},
@@ -404,6 +404,7 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 			Sandbox: v1alpha1.AgentTaskSandbox{
 				PoolRef:            "factory-sandbox-go",
 				EphemeralWorkspace: true,
+				PodLabels:          map[string]string{"example.com/run-id": "run-123"},
 				Env: []corev1.EnvVar{
 					{Name: "GOOGLE_GEMINI_BASE_URL", Value: "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/proxy/google"},
 					{Name: "GEMINI_API_KEY", Value: "opaque-nonce"},
@@ -421,6 +422,12 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, "sb-claim-factory-run-task", res.ClaimName)
 
+	claim := &unstructured.Unstructured{}
+	claim.SetGroupVersionKind(sandboxClaimGVK)
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: res.ClaimName}, claim))
+	assert.Equal(t, "run-123", claim.GetLabels()["example.com/run-id"])
+	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), claim.GetLabels()["divergedev.com/agent-task"])
+
 	spec := BuildSandboxClaimSpec(task)
 	assert.Equal(t, map[string]interface{}{"name": "factory-sandbox-go"}, spec["warmPoolRef"])
 	assert.Nil(t, spec["volumeClaimTemplates"])
@@ -434,7 +441,7 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 	require.True(t, ok)
 	labels, ok := podMeta["labels"].(map[string]interface{})
 	require.True(t, ok)
-	assert.Equal(t, "run-123", labels["azra.dev/factory-run-id"])
+	assert.Equal(t, "run-123", labels["example.com/run-id"])
 
 	envSlice, ok := spec["env"].([]interface{})
 	require.True(t, ok)
@@ -469,9 +476,12 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 				UploadPatchURL: "https://storage.googleapis.com/bucket/patch.diff",
 			},
 			Sandbox: v1alpha1.AgentTaskSandbox{
-				Image:              "registry.gitlab.com/invenero/azra/platform/runners/factory-sandbox-go:v1",
+				Image:              "ghcr.io/divergedev/converge-builder:v0.5.0",
 				RuntimeClassName:   "gvisor",
-				NodeSelector:       map[string]string{"azra.dev/pool": "sandbox"},
+				NodeSelector:       map[string]string{"example.com/pool": "sandbox"},
+				SecretRef:          "run-secret-123",
+				ImagePullSecrets:   []corev1.LocalObjectReference{{Name: "registry-pull"}},
+				PodLabels:          map[string]string{"example.com/run-id": "run-456", "divergedev.com/agent-task": "attempt-override"},
 				Tolerations:        []corev1.Toleration{{Key: "sandbox.gke.io/runtime", Value: "gvisor", Effect: corev1.TaintEffectNoSchedule}},
 				EphemeralWorkspace: true,
 			},
@@ -480,20 +490,45 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 
 	spec := BuildSandboxClaimSpec(task)
 	tmpl := spec["template"].(map[string]interface{})
+	tmplMeta := tmpl["metadata"].(map[string]interface{})
+	tmplLabels := tmplMeta["labels"].(map[string]interface{})
+	assert.Equal(t, "run-456", tmplLabels["example.com/run-id"])
+	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), tmplLabels["divergedev.com/agent-task"])
 	podSpec := tmpl["spec"].(map[string]interface{})
+	secCtx := podSpec["securityContext"].(map[string]interface{})
+	assert.Equal(t, int64(10001), secCtx["runAsUser"])
+	assert.Equal(t, int64(10001), secCtx["runAsGroup"])
+	assert.Equal(t, int64(10001), secCtx["fsGroup"])
 	assert.Equal(t, "gvisor", podSpec["runtimeClassName"])
-	assert.Equal(t, map[string]interface{}{"azra.dev/pool": "sandbox"}, podSpec["nodeSelector"])
+	assert.Equal(t, map[string]interface{}{"example.com/pool": "sandbox"}, podSpec["nodeSelector"])
+	assert.Equal(t, []interface{}{map[string]interface{}{"name": "registry-pull"}}, podSpec["imagePullSecrets"])
 	assert.Len(t, podSpec["tolerations"].([]interface{}), 1)
 
 	vols := podSpec["volumes"].([]interface{})
 	volNames := []string{}
+	var taskSecretsVol map[string]interface{}
 	for _, raw := range vols {
 		m := raw.(map[string]interface{})
 		volNames = append(volNames, m["name"].(string))
+		if m["name"] == "task-secrets" {
+			taskSecretsVol = m["secret"].(map[string]interface{})
+		}
 	}
 	assert.Contains(t, volNames, "workspace")
 	assert.Contains(t, volNames, "work")
 	assert.NotContains(t, volNames, "token")
+	require.NotNil(t, taskSecretsVol)
+	assert.Equal(t, "run-secret-123", taskSecretsVol["secretName"])
+	assert.Equal(t, int64(0440), taskSecretsVol["defaultMode"])
+	assert.Equal(t, false, taskSecretsVol["optional"])
+
+	containers := podSpec["containers"].([]interface{})
+	cEnv := containers[0].(map[string]interface{})["env"].([]interface{})
+	for _, raw := range cEnv {
+		entry := raw.(map[string]interface{})
+		assert.NotEqual(t, "DIVERGE_TARBALL_URL", entry["name"])
+		assert.NotEqual(t, "DIVERGE_UPLOAD_PATCH_URL", entry["name"])
+	}
 }
 
 func TestToUnstructuredEnvList_PreservesValueFromSources(t *testing.T) {

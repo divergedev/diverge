@@ -136,10 +136,11 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		return nil, fmt.Errorf("invalid DIVERGE_PUSH_MODE %q: want git or none", pushMode)
 	}
 
-	tarballURL := strings.TrimSpace(getenv("DIVERGE_TARBALL_URL"))
+	secretsDir := strings.TrimSpace(getenv("DIVERGE_SECRETS_DIR"))
+	tarballURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_TARBALL_URL", "tarball_url")
 	baseSHA := strings.TrimSpace(getenv("DIVERGE_BASE_SHA"))
-	uploadPatchURL := strings.TrimSpace(getenv("DIVERGE_UPLOAD_PATCH_URL"))
-	uploadMetaURL := strings.TrimSpace(getenv("DIVERGE_UPLOAD_META_URL"))
+	uploadPatchURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_PATCH_URL", "upload_patch_url")
+	uploadMetaURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_META_URL", "upload_meta_url")
 	outDir := strings.TrimSpace(getenv("DIVERGE_OUT_DIR"))
 	if outDir == "" {
 		outDir = DefaultOutDir
@@ -1405,4 +1406,18 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func resolveEnvOrSecretFile(getenv func(string) string, secretsDir, envKey, fileName string) string {
+	if v := strings.TrimSpace(getenv(envKey)); v != "" {
+		return v
+	}
+	if secretsDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(secretsDir, fileName))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }

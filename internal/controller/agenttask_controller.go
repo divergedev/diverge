@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,28 +20,65 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/events"
 	"github.com/divergedev/diverge/pkg/auth"
 	"github.com/divergedev/diverge/pkg/registry"
 	pkgsandbox "github.com/divergedev/diverge/pkg/sandbox"
 )
 
 const (
-	agentTaskFinalizer    = "divergedev.com/agenttask-finalizer"
-	annotationActiveSince = "divergedev.com/active-since"
+	agentTaskFinalizer          = "divergedev.com/agenttask-finalizer"
+	annotationActiveSince       = "divergedev.com/active-since"
+	annotationProvisioningSince = "divergedev.com/provisioning-since"
 )
 
+func parseTaskTimestampAnnotation(task *v1alpha1.AgentTask, key string) (time.Time, bool) {
+	if task == nil || task.Annotations == nil {
+		return time.Time{}, false
+	}
+	if raw := strings.TrimSpace(task.Annotations[key]); raw != "" {
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func activeStartTime(task *v1alpha1.AgentTask) time.Time {
+	if t, ok := parseTaskTimestampAnnotation(task, annotationActiveSince); ok {
+		return t
+	}
 	if task == nil {
 		return time.Time{}
 	}
-	if task.Annotations != nil {
-		if raw := task.Annotations[annotationActiveSince]; raw != "" {
-			if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-				return parsed
-			}
-		}
+	return task.CreationTimestamp.Time
+}
+
+func provisioningStartTime(task *v1alpha1.AgentTask) time.Time {
+	if t, ok := parseTaskTimestampAnnotation(task, annotationProvisioningSince); ok {
+		return t
+	}
+	if task == nil {
+		return time.Time{}
 	}
 	return task.CreationTimestamp.Time
+}
+
+func (r *AgentTaskReconciler) setTaskTimestampAnnotation(ctx context.Context, task *v1alpha1.AgentTask, key, val string) error {
+	if task == nil || (task.Annotations != nil && task.Annotations[key] == val) {
+		return nil
+	}
+	metaPatch := client.MergeFrom(task.DeepCopy())
+	if task.Annotations == nil {
+		task.Annotations = make(map[string]string)
+	}
+	task.Annotations[key] = val
+	savedStatus := task.Status.DeepCopy()
+	if err := r.Patch(ctx, task, metaPatch); err != nil {
+		return err
+	}
+	restoreReconcilerStatus(task, savedStatus)
+	return nil
 }
 
 // TaskNotifier notifies external observers when an AgentTask changes phases.
@@ -82,6 +121,7 @@ type AgentTaskReconciler struct {
 	client.Client
 	Clientset       kubernetes.Interface
 	Scheme          *runtime.Scheme
+	Recorder        *events.Recorder
 	SandboxRegistry *registry.Registry[pkgsandbox.SandboxProvider]
 	TokenMinter     auth.Minter
 	TokenStore      auth.TokenStore
@@ -99,6 +139,7 @@ type AgentTaskReconciler struct {
 // +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile manages the AgentTask lifecycle.
@@ -315,6 +356,16 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		if res.Ready {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, nowStr); err != nil {
+				logger.Error(err, "Failed to record active-since timestamp")
+			}
+		} else {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationProvisioningSince, nowStr); err != nil {
+				logger.Error(err, "Failed to record provisioning-since timestamp")
+			}
+		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 
 		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
@@ -327,10 +378,52 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.Status().Patch(ctx, task, patch); err != nil {
 			return ctrl.Result{}, err
 		}
+		if task.Status.Phase == v1alpha1.AgentTaskPhaseActive {
+			r.recordEvent(task, corev1.EventTypeNormal, "SandboxActive", "Sandbox provisioned and active")
+		} else {
+			r.recordEvent(task, corev1.EventTypeNormal, "SandboxProvisioning", fmt.Sprintf("Provisioned sandbox %s", res.ClaimName))
+		}
 		r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
 
 	case v1alpha1.AgentTaskPhaseProvisioning:
+		startTime := provisioningStartTime(task)
+		if task.Spec.Sandbox.ProvisioningTimeoutSeconds > 0 && !startTime.IsZero() &&
+			time.Since(startTime) > time.Duration(task.Spec.Sandbox.ProvisioningTimeoutSeconds)*time.Second {
+			if err := provider.Teardown(ctx, task); err != nil {
+				logger.Error(err, "Failed to teardown sandbox after provisioning timeout")
+				_ = r.revokeToken(ctx, task, "sandbox provisioning timeout exceeded")
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+			}
+			_ = r.cleanupTaskSecrets(ctx, task)
+			if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+				if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+					logger.Error(err, "Failed to hibernate linked preview environment after provisioning timeout")
+					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+				}
+			}
+			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			oldPhase := task.Status.Phase
+			now := metav1.Now()
+			task.Status.Phase = v1alpha1.AgentTaskPhaseFailed
+			task.Status.TerminationReason = "ProvisioningTimeout"
+			task.Status.Message = fmt.Sprintf("Sandbox provisioning timed out after %ds", task.Spec.Sandbox.ProvisioningTimeoutSeconds)
+			if task.Status.CompletionTime == nil {
+				task.Status.CompletionTime = &now
+			}
+			if err := r.Status().Patch(ctx, task, patch); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.recordEvent(task, corev1.EventTypeWarning, "ProvisioningTimeout", task.Status.Message)
+			r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+			if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+				if err := r.revokeToken(ctx, task, "sandbox provisioning timeout exceeded"); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return r.reconcileTerminalTTL(ctx, task)
+		}
+
 		sbStatus, err := provider.Status(ctx, task)
 		if err != nil {
 			logger.Error(err, "Error polling sandbox status")
@@ -348,6 +441,11 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
+		if sbStatus.Ready && oldPhase != v1alpha1.AgentTaskPhaseActive {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, time.Now().UTC().Format(time.RFC3339)); err != nil {
+				logger.Error(err, "Failed to record active-since timestamp")
+			}
+		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
 		if sbStatus.Ready {
@@ -357,6 +455,9 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 		if err := r.Status().Patch(ctx, task, patch); err != nil {
 			return ctrl.Result{}, err
+		}
+		if task.Status.Phase == v1alpha1.AgentTaskPhaseActive && oldPhase != v1alpha1.AgentTaskPhaseActive {
+			r.recordEvent(task, corev1.EventTypeNormal, "SandboxActive", "Sandbox active and ready")
 		}
 		r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 		if !sbStatus.Ready {
@@ -385,6 +486,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				if err := r.Status().Patch(ctx, task, patch); err != nil {
 					return ctrl.Result{}, err
 				}
+				r.recordEvent(task, corev1.EventTypeWarning, "ExecutionTimeout", task.Status.Message)
 				r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 				if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 					_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
@@ -599,15 +701,33 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 			task.Status.Message = "Sandbox execution failed"
 		}
 		revokeReason = "task failed"
+		if isStartupFailureReason(sbStatus.TerminationReason) {
+			if prov, provErr := r.resolveSandboxProvider(task); provErr == nil && prov != nil {
+				if teardownErr := prov.Teardown(ctx, task); teardownErr != nil {
+					return true, ctrl.Result{RequeueAfter: 5 * time.Second}, teardownErr
+				}
+			}
+		}
+	}
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+		if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+			return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
 	}
 	if err := r.Status().Patch(ctx, task, patch); err != nil {
 		return true, ctrl.Result{}, err
 	}
+	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted {
+		r.recordEvent(task, corev1.EventTypeNormal, "TaskCompleted", task.Status.Message)
+	} else {
+		reason := sbStatus.TerminationReason
+		if reason == "" {
+			reason = "TaskFailed"
+		}
+		r.recordEvent(task, corev1.EventTypeWarning, reason, task.Status.Message)
+	}
 	r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 	_ = r.cleanupTaskSecrets(ctx, task)
-	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
-		_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
-	}
 	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 		if err := r.revokeToken(ctx, task, revokeReason); err != nil {
 			return true, ctrl.Result{}, err
@@ -827,6 +947,22 @@ func (r *AgentTaskReconciler) resolveSandboxProvider(task *v1alpha1.AgentTask) (
 	})
 }
 
+func isStartupFailureReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *AgentTaskReconciler) recordEvent(task *v1alpha1.AgentTask, eventType, reason, msg string) {
+	if r == nil || r.Recorder == nil || r.Recorder.EventRecorder == nil || task == nil {
+		return
+	}
+	r.Recorder.Event(task, eventType, reason, msg)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Clientset == nil && mgr.GetConfig() != nil {
@@ -836,5 +972,7 @@ func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.AgentTask{}).
+		Owns(&corev1.Pod{}).
+		Owns(&v1alpha1.Environment{}).
 		Complete(r)
 }

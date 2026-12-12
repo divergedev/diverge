@@ -114,11 +114,14 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 				"must start with https://, http://, ssh://, or git@",
 			))
 		}
+		hasSecretRef := strings.TrimSpace(task.Spec.Sandbox.SecretRef) != ""
 		if strings.TrimSpace(task.Spec.Repository.TarballURL) == "" {
-			allErrs = append(allErrs, field.Required(
-				specPath.Child("repository", "tarballURL"),
-				`tarballURL is required when pushMode is "none"`,
-			))
+			if !hasSecretRef {
+				allErrs = append(allErrs, field.Required(
+					specPath.Child("repository", "tarballURL"),
+					`tarballURL is required when pushMode is "none" and sandbox.secretRef is unset`,
+				))
+			}
 		} else if !isValidSignedHTTPURL(task.Spec.Repository.TarballURL) {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("repository", "tarballURL"),
@@ -127,10 +130,12 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 			))
 		}
 		if strings.TrimSpace(task.Spec.Repository.UploadPatchURL) == "" {
-			allErrs = append(allErrs, field.Required(
-				specPath.Child("repository", "uploadPatchURL"),
-				`uploadPatchURL is required when pushMode is "none"`,
-			))
+			if !hasSecretRef {
+				allErrs = append(allErrs, field.Required(
+					specPath.Child("repository", "uploadPatchURL"),
+					`uploadPatchURL is required when pushMode is "none" and sandbox.secretRef is unset`,
+				))
+			}
 		} else if !isValidSignedHTTPURL(task.Spec.Repository.UploadPatchURL) {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("repository", "uploadPatchURL"),
@@ -202,11 +207,18 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		))
 	}
 
-	// Validate sandbox.timeoutSeconds
+	// Validate sandbox.timeoutSeconds and provisioningTimeoutSeconds
 	if task.Spec.Sandbox.TimeoutSeconds < 0 {
 		allErrs = append(allErrs, field.Invalid(
 			specPath.Child("sandbox", "timeoutSeconds"),
 			task.Spec.Sandbox.TimeoutSeconds,
+			"must be non-negative",
+		))
+	}
+	if task.Spec.Sandbox.ProvisioningTimeoutSeconds < 0 {
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("sandbox", "provisioningTimeoutSeconds"),
+			task.Spec.Sandbox.ProvisioningTimeoutSeconds,
 			"must be non-negative",
 		))
 	}
@@ -249,6 +261,47 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		}
 		if len(task.Spec.Sandbox.CacheVolumes) > 0 {
 			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("cacheVolumes"), len(task.Spec.Sandbox.CacheVolumes), "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if strings.TrimSpace(task.Spec.Sandbox.SecretRef) != "" {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("secretRef"), task.Spec.Sandbox.SecretRef, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+		if len(task.Spec.Sandbox.ImagePullSecrets) > 0 {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("imagePullSecrets"), len(task.Spec.Sandbox.ImagePullSecrets), "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+	}
+
+	if secretRef := strings.TrimSpace(task.Spec.Sandbox.SecretRef); secretRef != "" {
+		if errs := validation.IsDNS1123Subdomain(secretRef); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "secretRef"),
+				task.Spec.Sandbox.SecretRef,
+				strings.Join(errs, "; "),
+			))
+		}
+		if len(task.Spec.Sandbox.SecretEnv) > 0 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "secretRef"),
+				task.Spec.Sandbox.SecretRef,
+				"secretRef and secretEnv are mutually exclusive",
+			))
+		}
+	}
+
+	for i, ips := range task.Spec.Sandbox.ImagePullSecrets {
+		name := strings.TrimSpace(ips.Name)
+		if name == "" {
+			allErrs = append(allErrs, field.Required(
+				specPath.Child("sandbox", "imagePullSecrets").Index(i).Child("name"),
+				"imagePullSecret name is required",
+			))
+			continue
+		}
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "imagePullSecrets").Index(i).Child("name"),
+				ips.Name,
+				strings.Join(errs, "; "),
+			))
 		}
 	}
 
@@ -313,6 +366,43 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		}
 	}
 
+	for i, port := range task.Spec.Sandbox.EgressProxyPorts {
+		if port < 1 || port > 65535 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "egressProxyPorts").Index(i),
+				port,
+				"must be between 1 and 65535",
+			))
+		}
+	}
+
+	if previewNS := strings.TrimSpace(task.Spec.Sandbox.PreviewNamespace); previewNS != "" {
+		if errs := validation.IsDNS1123Label(previewNS); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("sandbox", "previewNamespace"),
+				task.Spec.Sandbox.PreviewNamespace,
+				strings.Join(errs, "; "),
+			))
+		}
+	}
+
+	for k, v := range task.Spec.Sandbox.PodLabels {
+		labelPath := specPath.Child("sandbox", "podLabels").Key(k)
+		if isReservedPodLabel(k) {
+			allErrs = append(allErrs, field.Forbidden(
+				labelPath,
+				fmt.Sprintf("label key %q is reserved by Diverge", k),
+			))
+			continue
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(labelPath, k, strings.Join(errs, "; ")))
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(labelPath, v, strings.Join(errs, "; ")))
+		}
+	}
+
 	// Validate ttlSecondsAfterFinished
 	if task.Spec.TTLSecondsAfterFinished != nil && *task.Spec.TTLSecondsAfterFinished < 0 {
 		allErrs = append(allErrs, field.Invalid(
@@ -323,6 +413,15 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 	}
 
 	return allErrs
+}
+
+func isReservedPodLabel(key string) bool {
+	switch strings.TrimSpace(key) {
+	case "divergedev.com/agent-task", "divergedev.com/sandbox-provider", "app.kubernetes.io/managed-by":
+		return true
+	default:
+		return false
+	}
 }
 
 func isReservedVolumeName(name string) bool {

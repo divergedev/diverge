@@ -165,7 +165,7 @@ func TestPodSandboxProvider_ProvisionAndSpec(t *testing.T) {
 	require.NotNil(t, pod.Spec.Volumes[2].Secret)
 	assert.Equal(t, pkgauth.SecretName("fix-checkout"), pod.Spec.Volumes[2].Secret.SecretName)
 	require.NotNil(t, pod.Spec.Volumes[2].Secret.DefaultMode)
-	assert.Equal(t, int32(0400), *pod.Spec.Volumes[2].Secret.DefaultMode)
+	assert.Equal(t, int32(0440), *pod.Spec.Volumes[2].Secret.DefaultMode)
 	require.NotNil(t, pod.Spec.Volumes[2].Secret.Optional)
 	assert.True(t, *pod.Spec.Volumes[2].Secret.Optional)
 
@@ -531,4 +531,109 @@ func TestPodSandboxProvider_Status_TerminationDetailsAndSecretMount(t *testing.T
 	assert.Equal(t, "OOMKilled", st.TerminationReason)
 	assert.Equal(t, "abc123", st.PatchSHA256)
 	assert.Equal(t, "def456", st.MetaSHA256)
+}
+
+func TestPodSandboxProvider_SecretRefPullSecretsPodLabelsAndFastFail(t *testing.T) {
+	ctx := context.Background()
+	scheme := buildPodTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	p := NewPodSandboxProvider(c, nil, scheme)
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-secretref-fastfail",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Run isolated task with SecretRef",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode: v1alpha1.AgentTaskPushModeNone,
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				SecretRef:        "caller-run-secret",
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "private-registry"}},
+				PodLabels: map[string]string{
+					"example.com/run-id":        "run-789",
+					"divergedev.com/agent-task": "forged",
+				},
+			},
+		},
+	}
+
+	_, err := p.Provision(ctx, task)
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: SandboxPodName(task.Name)}, pod))
+	assert.Equal(t, "run-789", pod.Labels["example.com/run-id"])
+	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), pod.Labels["divergedev.com/agent-task"])
+	require.Equal(t, []corev1.LocalObjectReference{{Name: "private-registry"}}, pod.Spec.ImagePullSecrets)
+
+	require.NotNil(t, pod.Spec.SecurityContext)
+	require.NotNil(t, pod.Spec.SecurityContext.RunAsGroup)
+	require.NotNil(t, pod.Spec.SecurityContext.FSGroup)
+	assert.Equal(t, int64(10001), *pod.Spec.SecurityContext.RunAsGroup)
+	assert.Equal(t, int64(10001), *pod.Spec.SecurityContext.FSGroup)
+
+	var secretVol *corev1.SecretVolumeSource
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "task-secrets" && v.Secret != nil {
+			secretVol = v.Secret
+		}
+	}
+	require.NotNil(t, secretVol)
+	assert.Equal(t, "caller-run-secret", secretVol.SecretName)
+	require.NotNil(t, secretVol.DefaultMode)
+	assert.Equal(t, int32(0440), *secretVol.DefaultMode)
+	require.NotNil(t, secretVol.Optional)
+	assert.False(t, *secretVol.Optional)
+
+	// Transient ContainerCreating stays Pending.
+	pod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		ContainerStatuses: []corev1.ContainerStatus{
+			{
+				Name: "agent",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"},
+				},
+			},
+		},
+	}
+	require.NoError(t, c.Status().Update(ctx, pod))
+	st, err := p.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "Pending", st.Phase)
+
+	// ImagePullBackOff fast-fails Status to Failed.
+	pod.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{
+		Reason:  "ImagePullBackOff",
+		Message: "Back-off pulling image",
+	}
+	require.NoError(t, c.Status().Update(ctx, pod))
+	st, err = p.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "Failed", st.Phase)
+	assert.Equal(t, "ImagePullBackOff", st.TerminationReason)
+	assert.Contains(t, st.Message, "ImagePullBackOff")
+
+	// CreateContainerConfigError on init container also fast-fails.
+	pod.Status.ContainerStatuses = nil
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name: "init-fetch",
+			State: corev1.ContainerState{
+				Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "CreateContainerConfigError",
+					Message: `secret "caller-run-secret" not found`,
+				},
+			},
+		},
+	}
+	require.NoError(t, c.Status().Update(ctx, pod))
+	st, err = p.Status(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, "Failed", st.Phase)
+	assert.Equal(t, "CreateContainerConfigError", st.TerminationReason)
 }

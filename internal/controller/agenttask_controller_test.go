@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -14,9 +15,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/events"
 	_ "github.com/divergedev/diverge/internal/sandbox"
 	"github.com/divergedev/diverge/pkg/auth"
 	"github.com/divergedev/diverge/pkg/registry"
@@ -454,6 +458,10 @@ func TestAgentTaskReconcilerBudgetTimeoutAndTransientRetry(t *testing.T) {
 	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, updated))
 	updated.Spec.Sandbox.TimeoutSeconds = 1
 	updated.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Second))
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	updated.Annotations[annotationActiveSince] = time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339)
 	require.NoError(t, fakeClient.Update(ctx, updated))
 
 	_, err = reconciler.Reconcile(ctx, req)
@@ -697,34 +705,50 @@ func TestAgentTaskReconcilerDeletionBlocksFinalizerOnDeleteTokenError(t *testing
 }
 
 type trackingSuspenderProvider struct {
-	provisionCalls int
-	suspendCalls   int
-	resumeCalls    int
-	phase          string
-	ready          bool
+	provisionCalls    int
+	suspendCalls      int
+	resumeCalls       int
+	teardownCalls     int
+	teardownErr       error
+	provisionPending  bool
+	phase             string
+	ready             bool
+	terminationReason string
+	message           string
 }
 
 func (p *trackingSuspenderProvider) Provision(_ context.Context, task *v1alpha1.AgentTask) (*pkgsandbox.SandboxResult, error) {
 	p.provisionCalls++
-	p.phase = "Running"
-	p.ready = true
+	if p.provisionPending {
+		p.phase = "Pending"
+		p.ready = false
+	} else {
+		p.phase = "Running"
+		p.ready = true
+	}
 	return &pkgsandbox.SandboxResult{
 		ClaimName: "claim-" + task.Name,
 		PodName:   "pod-" + task.Name,
-		Ready:     true,
+		Ready:     p.ready,
 	}, nil
 }
 
 func (p *trackingSuspenderProvider) Teardown(_ context.Context, _ *v1alpha1.AgentTask) error {
+	p.teardownCalls++
+	if p.teardownErr != nil {
+		return p.teardownErr
+	}
 	return nil
 }
 
 func (p *trackingSuspenderProvider) Status(_ context.Context, task *v1alpha1.AgentTask) (*pkgsandbox.SandboxStatus, error) {
 	return &pkgsandbox.SandboxStatus{
-		ClaimName: "claim-" + task.Name,
-		PodName:   "pod-" + task.Name,
-		Phase:     p.phase,
-		Ready:     p.ready,
+		ClaimName:         "claim-" + task.Name,
+		PodName:           "pod-" + task.Name,
+		Phase:             p.phase,
+		Ready:             p.ready,
+		TerminationReason: p.terminationReason,
+		Message:           p.message,
 	}, nil
 }
 
@@ -1110,4 +1134,308 @@ func TestAgentTaskReconciler_ExternalModeAndTTLCleanup(t *testing.T) {
 	} else {
 		assert.True(t, apierrors.IsNotFound(err))
 	}
+}
+
+type stubK8sEventRecorder struct {
+	reasons []string
+}
+
+func (s *stubK8sEventRecorder) Eventf(_ runtime.Object, _ runtime.Object, _, reason, _, _ string, _ ...interface{}) {
+	s.reasons = append(s.reasons, reason)
+}
+
+func TestAgentTaskReconciler_ProvisioningTimeoutFastFailAndEvents(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	t.Run("provisioningTimeoutSeconds fast-fails stuck Provisioning task and emits event", func(t *testing.T) {
+		prov := &trackingSuspenderProvider{phase: "Pending", ready: false}
+		reg := registry.New[pkgsandbox.SandboxProvider]("test-prov-timeout")
+		reg.Register("mock-prov", registry.Provider[pkgsandbox.SandboxProvider]{
+			Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+			Description: "mock provisioning timeout",
+		})
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "task-prov-timeout",
+				Namespace:         "factory-sandboxes",
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
+				Finalizers:        []string{agentTaskFinalizer},
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Timeout provisioning",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Repository: v1alpha1.AgentTaskRepository{
+					PushMode:       v1alpha1.AgentTaskPushModeNone,
+					TarballURL:     "https://storage.example/t.tar.gz",
+					UploadPatchURL: "https://storage.example/p.diff",
+				},
+				Sandbox: v1alpha1.AgentTaskSandbox{
+					Provider:                   "mock-prov",
+					ProvisioningTimeoutSeconds: 30,
+				},
+			},
+			Status: v1alpha1.AgentTaskStatus{
+				Phase: v1alpha1.AgentTaskPhaseProvisioning,
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+		stubRec := &stubK8sEventRecorder{}
+		reconciler := &AgentTaskReconciler{
+			Client:          fakeClient,
+			Scheme:          scheme,
+			Recorder:        events.NewRecorder(stubRec),
+			SandboxRegistry: reg,
+		}
+
+		_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-timeout"}})
+		require.NoError(t, err)
+
+		var got v1alpha1.AgentTask
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-timeout"}, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseFailed, got.Status.Phase)
+		assert.Equal(t, "ProvisioningTimeout", got.Status.TerminationReason)
+		assert.Equal(t, 1, prov.teardownCalls)
+		assert.Contains(t, stubRec.reasons, "ProvisioningTimeout")
+	})
+
+	t.Run("startup failure ImagePullBackOff tears down pod and records TerminationReason", func(t *testing.T) {
+		prov := &trackingSuspenderProvider{
+			phase:             "Failed",
+			ready:             false,
+			terminationReason: "ImagePullBackOff",
+			message:           "Sandbox container agent failed to start (ImagePullBackOff)",
+		}
+		reg := registry.New[pkgsandbox.SandboxProvider]("test-img-fail")
+		reg.Register("mock-img", registry.Provider[pkgsandbox.SandboxProvider]{
+			Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+			Description: "mock startup failure",
+		})
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "task-img-fail",
+				Namespace:  "factory-sandboxes",
+				Finalizers: []string{agentTaskFinalizer},
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Bad image pull",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Repository: v1alpha1.AgentTaskRepository{
+					PushMode:       v1alpha1.AgentTaskPushModeNone,
+					TarballURL:     "https://storage.example/t.tar.gz",
+					UploadPatchURL: "https://storage.example/p.diff",
+				},
+				Sandbox: v1alpha1.AgentTaskSandbox{Provider: "mock-img"},
+			},
+			Status: v1alpha1.AgentTaskStatus{
+				Phase: v1alpha1.AgentTaskPhaseProvisioning,
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+		stubRec := &stubK8sEventRecorder{}
+		reconciler := &AgentTaskReconciler{
+			Client:          fakeClient,
+			Scheme:          scheme,
+			Recorder:        events.NewRecorder(stubRec),
+			SandboxRegistry: reg,
+		}
+
+		_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-img-fail"}})
+		require.NoError(t, err)
+
+		var got v1alpha1.AgentTask
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-img-fail"}, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseFailed, got.Status.Phase)
+		assert.Equal(t, "ImagePullBackOff", got.Status.TerminationReason)
+		assert.Equal(t, 1, prov.teardownCalls)
+		assert.Contains(t, stubRec.reasons, "ImagePullBackOff")
+	})
+
+	t.Run("old CreationTimestamp with fresh provisioning-since does not prematurely timeout", func(t *testing.T) {
+		prov := &trackingSuspenderProvider{provisionPending: true}
+		reg := registry.New[pkgsandbox.SandboxProvider]("test-prov-since")
+		reg.Register("mock-prov-since", registry.Provider[pkgsandbox.SandboxProvider]{
+			Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+			Description: "mock provisioning clock",
+		})
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "task-prov-clock",
+				Namespace:         "factory-sandboxes",
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-10 * time.Minute)),
+				Finalizers:        []string{agentTaskFinalizer},
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Separate provisioning clock from Pending wait",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Repository: v1alpha1.AgentTaskRepository{
+					PushMode:       v1alpha1.AgentTaskPushModeNone,
+					TarballURL:     "https://storage.example/t.tar.gz",
+					UploadPatchURL: "https://storage.example/p.diff",
+				},
+				Sandbox: v1alpha1.AgentTaskSandbox{
+					Provider:                   "mock-prov-since",
+					ProvisioningTimeoutSeconds: 30,
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+		reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-clock"}}
+
+		// Pending -> Provisioning records fresh provisioning-since annotation.
+		_, err := reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+
+		var got v1alpha1.AgentTask
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+		assert.NotEmpty(t, got.Annotations[annotationProvisioningSince])
+
+		// Next reconcile in Provisioning must remain Provisioning (not timed out by 10m CreationTimestamp).
+		_, err = reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+	})
+
+	t.Run("startup teardown error retries before committing Failed", func(t *testing.T) {
+		prov := &trackingSuspenderProvider{
+			phase:             "Failed",
+			ready:             false,
+			terminationReason: "ImagePullBackOff",
+			teardownErr:       errors.New("transient api timeout"),
+		}
+		reg := registry.New[pkgsandbox.SandboxProvider]("test-teardown-retry")
+		reg.Register("mock-td-retry", registry.Provider[pkgsandbox.SandboxProvider]{
+			Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+			Description: "mock teardown retry",
+		})
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "task-td-retry",
+				Namespace:  "factory-sandboxes",
+				Finalizers: []string{agentTaskFinalizer},
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Retry failed teardown",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Repository: v1alpha1.AgentTaskRepository{
+					PushMode:       v1alpha1.AgentTaskPushModeNone,
+					TarballURL:     "https://storage.example/t.tar.gz",
+					UploadPatchURL: "https://storage.example/p.diff",
+				},
+				Sandbox: v1alpha1.AgentTaskSandbox{Provider: "mock-td-retry"},
+			},
+			Status: v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhaseProvisioning},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+		reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-td-retry"}}
+
+		res, err := reconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+		assert.Equal(t, 5*time.Second, res.RequeueAfter)
+
+		var got v1alpha1.AgentTask
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase, "must not commit Failed until teardown succeeds")
+
+		// Clear error and verify subsequent reconcile completes teardown & commits Failed.
+		prov.teardownErr = nil
+		_, err = reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseFailed, got.Status.Phase)
+	})
+
+	t.Run("preview hibernation error retries before committing Failed on provisioning timeout", func(t *testing.T) {
+		prov := &trackingSuspenderProvider{phase: "Pending", ready: false}
+		reg := registry.New[pkgsandbox.SandboxProvider]("test-hib-retry")
+		reg.Register("mock-hib-retry", registry.Provider[pkgsandbox.SandboxProvider]{
+			Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+			Description: "mock hibernation retry",
+		})
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "task-hib-retry",
+				Namespace:  "factory-sandboxes",
+				Finalizers: []string{agentTaskFinalizer},
+				Annotations: map[string]string{
+					annotationProvisioningSince: time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Hibernate preview reliably",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Repository: v1alpha1.AgentTaskRepository{
+					PushMode:       v1alpha1.AgentTaskPushModeNone,
+					TarballURL:     "https://storage.example/t.tar.gz",
+					UploadPatchURL: "https://storage.example/p.diff",
+				},
+				Preview: &v1alpha1.AgentTaskPreviewSpec{Enabled: true},
+				Sandbox: v1alpha1.AgentTaskSandbox{
+					Provider:                   "mock-hib-retry",
+					ProvisioningTimeoutSeconds: 30,
+				},
+			},
+			Status: v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhaseProvisioning},
+		}
+		envObj := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      linkedPreviewEnvironmentName(task.Name),
+				Namespace: "factory-sandboxes",
+				Labels: map[string]string{
+					labelAgentTask: task.Name,
+					labelManagedBy: managedByAgentTask,
+				},
+			},
+		}
+
+		failEnvPatch := true
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AgentTask{}).
+			WithObjects(task, envObj).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isEnv := obj.(*v1alpha1.Environment); isEnv && failEnvPatch {
+						return errors.New("transient env patch error")
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
+		reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-hib-retry"}}
+
+		res, err := reconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+		assert.Equal(t, 5*time.Second, res.RequeueAfter)
+
+		var got v1alpha1.AgentTask
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase, "must not commit Failed before preview hibernation succeeds")
+
+		failEnvPatch = false
+		_, err = reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseFailed, got.Status.Phase)
+
+		var gotEnv v1alpha1.Environment
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: envObj.Name}, &gotEnv))
+		assert.Equal(t, "true", gotEnv.Annotations[annotationHibernated])
+	})
 }
