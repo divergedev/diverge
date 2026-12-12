@@ -73,3 +73,46 @@ func TestReconcileAndCleanupTaskSecrets(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err))
 	require.NoError(t, r.cleanupTaskSecrets(ctx, task))
 }
+
+func TestReconcileAndCleanupTaskSecrets_SecretRefNoop(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	callerSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "caller-owned-secret",
+			Namespace: "factory-sandboxes",
+		},
+		Data: map[string][]byte{"tarball_url": []byte("https://storage.example/t.tar.gz")},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(callerSecret).Build()
+	r := &AgentTaskReconciler{Client: c, Scheme: scheme}
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-with-secretref", Namespace: "factory-sandboxes"},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Run with caller Secret",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/other.tar.gz",
+				UploadPatchURL: "https://storage.example/other.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				SecretRef: "caller-owned-secret",
+			},
+		},
+	}
+
+	require.NoError(t, r.reconcileTaskSecrets(ctx, task))
+	require.NoError(t, r.cleanupTaskSecrets(ctx, task))
+
+	// No controller-managed secret created, and caller-owned secret remains untouched.
+	var managed corev1.Secret
+	err := c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: pkgauth.TaskSecretsName(task.Name)}, &managed)
+	assert.True(t, apierrors.IsNotFound(err))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: "caller-owned-secret"}, &managed))
+	assert.Equal(t, "https://storage.example/t.tar.gz", string(managed.Data["tarball_url"]))
+}

@@ -474,6 +474,87 @@ func TestValidateAgentTask(t *testing.T) {
 			},
 			wantErrs: 4,
 		},
+		{
+			name: "valid pushMode=none with secretRef omitting inline URLs",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{Name: "builder-secretref-ok", Namespace: "factory-sandboxes"},
+				Spec: AgentTaskSpec{
+					Objective:         "Run deterministic build",
+					OrchestrationMode: AgentTaskOrchestrationModeExternal,
+					Repository:        AgentTaskRepository{PushMode: AgentTaskPushModeNone},
+					Sandbox: AgentTaskSandbox{
+						SecretRef:                  "run-secret-1",
+						ImagePullSecrets:           []corev1.LocalObjectReference{{Name: "harbor-pull"}},
+						EgressProxyPorts:           []int32{8080, 443},
+						PreviewNamespace:           "diverge-previews",
+						ProvisioningTimeoutSeconds: 120,
+						PodLabels:                  map[string]string{"example.com/run-id": "run-1"},
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "secretRef mutually exclusive with secretEnv",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{Name: "builder-secretref-conflict", Namespace: "factory-sandboxes"},
+				Spec: AgentTaskSpec{
+					Objective: "Run deterministic build",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "https://storage.googleapis.com/b/t.tar.gz",
+						UploadPatchURL: "https://storage.googleapis.com/b/p.diff",
+					},
+					Sandbox: AgentTaskSandbox{
+						SecretRef: "run-secret-1",
+						SecretEnv: map[string]string{"TOKEN": "val"},
+					},
+				},
+			},
+			wantErrs:  1,
+			wantField: "mutually exclusive",
+		},
+		{
+			name: "invalid secretRef, imagePullSecrets, egressProxyPorts, previewNamespace, provisioningTimeoutSeconds, and reserved podLabels",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{Name: "builder-invalid-hardening", Namespace: "factory-sandboxes"},
+				Spec: AgentTaskSpec{
+					Objective:  "Fix bug",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						SecretRef:                  "INVALID_SECRET",
+						ImagePullSecrets:           []corev1.LocalObjectReference{{Name: ""}},
+						EgressProxyPorts:           []int32{0, 70000},
+						PreviewNamespace:           "INVALID_NS",
+						ProvisioningTimeoutSeconds: -5,
+						PodLabels:                  map[string]string{"divergedev.com/agent-task": "hijack"},
+					},
+				},
+			},
+			wantErrs:  7,
+			wantField: "spec.sandbox",
+		},
+		{
+			name: "poolRef rejects secretRef and imagePullSecrets",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{Name: "pool-rejects-secretref", Namespace: "factory-sandboxes"},
+				Spec: AgentTaskSpec{
+					Objective: "Fix bug",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "https://storage.googleapis.com/b/t.tar.gz",
+						UploadPatchURL: "https://storage.googleapis.com/b/p.diff",
+					},
+					Sandbox: AgentTaskSandbox{
+						PoolRef:          "warm-go",
+						SecretRef:        "run-secret-1",
+						ImagePullSecrets: []corev1.LocalObjectReference{{Name: "pull-sec"}},
+					},
+				},
+			},
+			wantErrs:  2,
+			wantField: "SandboxTemplate",
+		},
 	}
 
 	for _, tt := range tests {

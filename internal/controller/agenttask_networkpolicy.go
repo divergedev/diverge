@@ -110,32 +110,40 @@ func buildTaskNetworkPolicy(task *v1alpha1.AgentTask) (*networkingv1.NetworkPoli
 					MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
 				}
 			}
-			p8080 := intstr.FromInt(8080)
-			p8091 := intstr.FromInt(8091)
-			p443 := intstr.FromInt(443)
+			ports := resolvedEgressProxyPorts(task.Spec.Sandbox.EgressProxyPorts)
+			netPorts := make([]networkingv1.NetworkPolicyPort, 0, len(ports))
+			for _, portNum := range ports {
+				p := intstr.FromInt(int(portNum))
+				netPorts = append(netPorts, networkingv1.NetworkPolicyPort{
+					Protocol: &tcpProto,
+					Port:     &p,
+				})
+			}
 			egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
-				To: []networkingv1.NetworkPolicyPeer{peer},
-				Ports: []networkingv1.NetworkPolicyPort{
-					{Protocol: &tcpProto, Port: &p8080},
-					{Protocol: &tcpProto, Port: &p8091},
-					{Protocol: &tcpProto, Port: &p443},
-				},
+				To:    []networkingv1.NetworkPolicyPeer{peer},
+				Ports: netPorts,
 			})
 		}
 	}
 
 	if profile == v1alpha1.AgentTaskNetworkProfilePreviewVerify {
 		previewEnvName := linkedPreviewEnvironmentName(task.Name)
-		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
-			To: []networkingv1.NetworkPolicyPeer{
-				{
-					PodSelector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{
-							"divergedev.com/environment": previewEnvName,
-						},
-					},
+		previewPeer := networkingv1.NetworkPolicyPeer{
+			PodSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"divergedev.com/environment": previewEnvName,
 				},
 			},
+		}
+		if previewNS := strings.TrimSpace(task.Spec.Sandbox.PreviewNamespace); previewNS != "" {
+			previewPeer.NamespaceSelector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"kubernetes.io/metadata.name": previewNS,
+				},
+			}
+		}
+		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
+			To: []networkingv1.NetworkPolicyPeer{previewPeer},
 		})
 	}
 
@@ -198,4 +206,24 @@ func (r *AgentTaskReconciler) reconcileTaskNetworkPolicy(ctx context.Context, ta
 		return fmt.Errorf("patch task NetworkPolicy %s: %w", desired.Name, err)
 	}
 	return nil
+}
+
+func resolvedEgressProxyPorts(configured []int32) []int32 {
+	if len(configured) == 0 {
+		return []int32{443, 8080, 8091}
+	}
+	seen := make(map[int32]bool, len(configured))
+	ports := make([]int32, 0, len(configured))
+	for _, p := range configured {
+		if p < 1 || p > 65535 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		ports = append(ports, p)
+	}
+	if len(ports) == 0 {
+		return []int32{443, 8080, 8091}
+	}
+	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+	return ports
 }

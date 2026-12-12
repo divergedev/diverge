@@ -208,6 +208,15 @@ type AgentTaskSandbox struct {
 	// +optional
 	SecretEnv map[string]string `json:"secretEnv,omitempty"`
 
+	// SecretRef references an existing same-namespace Secret mounted read-only at /run/diverge/secrets
+	// instead of placing secretEnv or signed URLs inline on AgentTask.Spec.
+	// +optional
+	SecretRef string `json:"secretRef,omitempty"`
+
+	// ImagePullSecrets lists Secret references in the task namespace for pulling private sandbox images.
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// NetworkProfile reconciles a per-task NetworkPolicy isolating sandbox egress.
 	// +optional
 	NetworkProfile AgentTaskNetworkProfile `json:"networkProfile,omitempty"`
@@ -220,6 +229,16 @@ type AgentTaskSandbox struct {
 	// +optional
 	EgressProxyPodSelector map[string]string `json:"egressProxyPodSelector,omitempty"`
 
+	// EgressProxyPorts restricts allowed TCP ports when connecting to egress proxy pods.
+	// Defaults to [8080, 8091, 443] when empty.
+	// +optional
+	EgressProxyPorts []int32 `json:"egressProxyPorts,omitempty"`
+
+	// PreviewNamespace selects the namespace hosting linked preview Environment pods for preview-verify NetworkPolicies.
+	// Defaults to the AgentTask namespace when empty.
+	// +optional
+	PreviewNamespace string `json:"previewNamespace,omitempty"`
+
 	// AllowedEgressCIDRs lists HTTPS (TCP 443) CIDR blocks reachable by the sandbox (e.g. object storage endpoints).
 	// +optional
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
@@ -227,6 +246,15 @@ type AgentTaskSandbox struct {
 	// CacheVolumes mounts optional pre-warmed PersistentVolumeClaims into inline sandboxes.
 	// +optional
 	CacheVolumes []AgentTaskCacheVolume `json:"cacheVolumes,omitempty"`
+
+	// ProvisioningTimeoutSeconds caps how long an AgentTask may remain in Provisioning before fast-failing.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ProvisioningTimeoutSeconds int32 `json:"provisioningTimeoutSeconds,omitempty"`
+
+	// PodLabels defines optional additional labels propagated to provisioned sandbox pods and claims.
+	// +optional
+	PodLabels map[string]string `json:"podLabels,omitempty"`
 }
 
 // AgentTaskSpec defines the desired execution state of an AgentTask.

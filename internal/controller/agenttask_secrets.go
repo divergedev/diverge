@@ -46,6 +46,9 @@ func buildTaskSecretData(task *v1alpha1.AgentTask) (map[string][]byte, error) {
 }
 
 func (r *AgentTaskReconciler) reconcileTaskSecrets(ctx context.Context, task *v1alpha1.AgentTask) error {
+	if task == nil || strings.TrimSpace(task.Spec.Sandbox.SecretRef) != "" {
+		return nil
+	}
 	data, err := buildTaskSecretData(task)
 	if err != nil {
 		return err
@@ -102,7 +105,7 @@ func (r *AgentTaskReconciler) reconcileTaskSecrets(ctx context.Context, task *v1
 }
 
 func (r *AgentTaskReconciler) cleanupTaskSecrets(ctx context.Context, task *v1alpha1.AgentTask) error {
-	if task == nil {
+	if task == nil || strings.TrimSpace(task.Spec.Sandbox.SecretRef) != "" {
 		return nil
 	}
 	sec := &corev1.Secret{

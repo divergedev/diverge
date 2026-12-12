@@ -170,12 +170,22 @@ func (in *AgentTaskSandbox) DeepCopyInto(out *AgentTaskSandbox) {
 			(*out)[key] = val
 		}
 	}
+	if in.ImagePullSecrets != nil {
+		in, out := &in.ImagePullSecrets, &out.ImagePullSecrets
+		*out = make([]v1.LocalObjectReference, len(*in))
+		copy(*out, *in)
+	}
 	if in.EgressProxyPodSelector != nil {
 		in, out := &in.EgressProxyPodSelector, &out.EgressProxyPodSelector
 		*out = make(map[string]string, len(*in))
 		for key, val := range *in {
 			(*out)[key] = val
 		}
+	}
+	if in.EgressProxyPorts != nil {
+		in, out := &in.EgressProxyPorts, &out.EgressProxyPorts
+		*out = make([]int32, len(*in))
+		copy(*out, *in)
 	}
 	if in.AllowedEgressCIDRs != nil {
 		in, out := &in.AllowedEgressCIDRs, &out.AllowedEgressCIDRs
@@ -187,6 +197,13 @@ func (in *AgentTaskSandbox) DeepCopyInto(out *AgentTaskSandbox) {
 		*out = make([]AgentTaskCacheVolume, len(*in))
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
+	if in.PodLabels != nil {
+		in, out := &in.PodLabels, &out.PodLabels
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
 		}
 	}
 }

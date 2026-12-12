@@ -378,7 +378,8 @@ func buildTaskContainerEnv(task *v1alpha1.AgentTask) []corev1.EnvVar {
 		env = append(env, corev1.EnvVar{Name: "DIVERGE_GUIDANCE", Value: guidance})
 	}
 
-	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+	useSecretsMount := hasTaskSecretsMount(task)
+	if useSecretsMount {
 		env = append(env, corev1.EnvVar{Name: "DIVERGE_SECRETS_DIR", Value: taskSecretsMountPath})
 	}
 
@@ -390,7 +391,7 @@ func buildTaskContainerEnv(task *v1alpha1.AgentTask) []corev1.EnvVar {
 		if sha := strings.TrimSpace(task.Spec.Repository.BaseSHA); sha != "" {
 			env = append(env, corev1.EnvVar{Name: "DIVERGE_BASE_SHA", Value: sha})
 		}
-		if len(task.Spec.Sandbox.SecretEnv) == 0 {
+		if len(task.Spec.Sandbox.SecretEnv) == 0 && strings.TrimSpace(task.Spec.Sandbox.SecretRef) == "" {
 			if u := strings.TrimSpace(task.Spec.Repository.TarballURL); u != "" {
 				env = append(env, corev1.EnvVar{Name: "DIVERGE_TARBALL_URL", Value: u})
 			}
@@ -552,15 +553,43 @@ func resolvedVolumeSize(task *v1alpha1.AgentTask) string {
 	return "10Gi"
 }
 
-func taskPodLabels(task *v1alpha1.AgentTask) map[string]interface{} {
-	labels := map[string]interface{}{
-		"divergedev.com/agent-task":    pkgauth.TaskLabelValue(task.Name),
-		"app.kubernetes.io/managed-by": "diverge",
+func resolvedTaskSecretsName(task *v1alpha1.AgentTask) string {
+	if ref := strings.TrimSpace(task.Spec.Sandbox.SecretRef); ref != "" {
+		return ref
 	}
-	if runID := strings.TrimSpace(task.Labels["azra.dev/factory-run-id"]); runID != "" {
-		labels["azra.dev/factory-run-id"] = runID
-	} else if runID := strings.TrimSpace(task.Annotations["azra.dev/factory-run-id"]); runID != "" {
-		labels["azra.dev/factory-run-id"] = runID
+	return pkgauth.TaskSecretsName(task.Name)
+}
+
+func hasTaskSecretsMount(task *v1alpha1.AgentTask) bool {
+	return task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone ||
+		len(task.Spec.Sandbox.SecretEnv) > 0 ||
+		strings.TrimSpace(task.Spec.Sandbox.SecretRef) != ""
+}
+
+func taskPodLabelsMap(task *v1alpha1.AgentTask, extra ...map[string]string) map[string]string {
+	labels := make(map[string]string, len(task.Spec.Sandbox.PodLabels)+4)
+	for k, v := range task.Spec.Sandbox.PodLabels {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			continue
+		}
+		labels[trimmedKey] = v
+	}
+	for _, m := range extra {
+		for k, v := range m {
+			labels[k] = v
+		}
+	}
+	labels["divergedev.com/agent-task"] = pkgauth.TaskLabelValue(task.Name)
+	labels["app.kubernetes.io/managed-by"] = "diverge"
+	return labels
+}
+
+func taskPodLabels(task *v1alpha1.AgentTask) map[string]interface{} {
+	raw := taskPodLabelsMap(task)
+	labels := make(map[string]interface{}, len(raw))
+	for k, v := range raw {
+		labels[k] = v
 	}
 	return labels
 }
@@ -678,7 +707,8 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 			},
 		})
 	}
-	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+	if hasTaskSecretsMount(task) {
+		optionalMount := strings.TrimSpace(task.Spec.Sandbox.SecretRef) == ""
 		mounts = append(mounts, map[string]interface{}{
 			"name":      "task-secrets",
 			"mountPath": taskSecretsMountPath,
@@ -687,9 +717,9 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 		volumes = append(volumes, map[string]interface{}{
 			"name": "task-secrets",
 			"secret": map[string]interface{}{
-				"secretName":  pkgauth.TaskSecretsName(task.Name),
+				"secretName":  resolvedTaskSecretsName(task),
 				"defaultMode": int64(0400),
-				"optional":    true,
+				"optional":    optionalMount,
 			},
 		})
 	}
@@ -746,6 +776,17 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 
 	if rc := resolvedRuntimeClass(task); rc != "" {
 		podSpec["runtimeClassName"] = rc
+	}
+	if len(task.Spec.Sandbox.ImagePullSecrets) > 0 {
+		pullSecrets := make([]interface{}, 0, len(task.Spec.Sandbox.ImagePullSecrets))
+		for _, ips := range task.Spec.Sandbox.ImagePullSecrets {
+			if name := strings.TrimSpace(ips.Name); name != "" {
+				pullSecrets = append(pullSecrets, map[string]interface{}{"name": name})
+			}
+		}
+		if len(pullSecrets) > 0 {
+			podSpec["imagePullSecrets"] = pullSecrets
+		}
 	}
 	if len(task.Spec.Sandbox.NodeSelector) > 0 {
 		ns := map[string]interface{}{}

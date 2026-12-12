@@ -168,7 +168,8 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			},
 		})
 	}
-	if task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone || len(task.Spec.Sandbox.SecretEnv) > 0 {
+	if hasTaskSecretsMount(task) {
+		optionalMount := strings.TrimSpace(task.Spec.Sandbox.SecretRef) == ""
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
 			Name:      "task-secrets",
 			MountPath: taskSecretsMountPath,
@@ -178,9 +179,9 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			Name: "task-secrets",
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
-					SecretName:  pkgauth.TaskSecretsName(task.Name),
+					SecretName:  resolvedTaskSecretsName(task),
 					DefaultMode: ptr(int32(0400)),
-					Optional:    ptr(true),
+					Optional:    ptr(optionalMount),
 				},
 			},
 		})
@@ -227,21 +228,27 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 		})
 	}
 
+	var pullSecrets []corev1.LocalObjectReference
+	for _, ips := range task.Spec.Sandbox.ImagePullSecrets {
+		if name := strings.TrimSpace(ips.Name); name != "" {
+			pullSecrets = append(pullSecrets, corev1.LocalObjectReference{Name: name})
+		}
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: task.Namespace,
-			Labels: map[string]string{
-				"divergedev.com/agent-task":       pkgauth.TaskLabelValue(task.Name),
-				"app.kubernetes.io/managed-by":    "diverge",
+			Labels: taskPodLabelsMap(task, map[string]string{
 				"divergedev.com/sandbox-provider": "pod",
-			},
+			}),
 		},
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: ptr(false),
 			RestartPolicy:                corev1.RestartPolicyNever,
 			ActiveDeadlineSeconds:        ptr(timeoutSec),
 			RuntimeClassName:             runtimeClassName,
+			ImagePullSecrets:             pullSecrets,
 			NodeSelector:                 task.Spec.Sandbox.NodeSelector,
 			Tolerations:                  task.Spec.Sandbox.Tolerations,
 			SecurityContext: &corev1.PodSecurityContext{
@@ -367,6 +374,15 @@ type terminationSummary struct {
 	MetaSHA256  string `json:"metaSha256"`
 }
 
+func isFatalContainerWaitingReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+		return true
+	default:
+		return false
+	}
+}
+
 func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) {
 	if pod == nil || out == nil {
 		return
@@ -375,10 +391,12 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 		startCopy := pod.Status.StartTime.DeepCopy()
 		out.StartedAt = startCopy
 	}
+	var agentTerminated bool
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name != "agent" || cs.State.Terminated == nil {
 			continue
 		}
+		agentTerminated = true
 		term := cs.State.Terminated
 		exitCode := term.ExitCode
 		out.ExitCode = &exitCode
@@ -394,6 +412,28 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 			}
 		}
 		break
+	}
+	if !agentTerminated && out.Phase != "Succeeded" {
+		for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+			for _, cs := range statuses {
+				if cs.State.Waiting == nil {
+					continue
+				}
+				reason := strings.TrimSpace(cs.State.Waiting.Reason)
+				if !isFatalContainerWaitingReason(reason) {
+					continue
+				}
+				out.Phase = "Failed"
+				out.Ready = false
+				out.TerminationReason = reason
+				if waitMsg := strings.TrimSpace(cs.State.Waiting.Message); waitMsg != "" {
+					out.Message = fmt.Sprintf("Sandbox container %s failed to start (%s): %s", cs.Name, reason, waitMsg)
+				} else {
+					out.Message = fmt.Sprintf("Sandbox container %s failed to start (%s)", cs.Name, reason)
+				}
+				return
+			}
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(pod.Status.Reason), "DeadlineExceeded") {
 		out.TerminationReason = "DeadlineExceeded"

@@ -89,5 +89,53 @@ func TestReconcileTaskNetworkPolicy_Profiles(t *testing.T) {
 		assert.Equal(t, "platform", proxyPeer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
 		require.NotNil(t, proxyPeer.PodSelector)
 		assert.Equal(t, "egress-proxy", proxyPeer.PodSelector.MatchLabels["app.kubernetes.io/name"])
+		var gotDefaultPorts []int
+		for _, p := range np.Spec.Egress[2].Ports {
+			gotDefaultPorts = append(gotDefaultPorts, p.Port.IntValue())
+		}
+		assert.Equal(t, []int{443, 8080, 8091}, gotDefaultPorts)
+	})
+
+	t.Run("preview-verify configures custom proxy ports and cross-namespace preview selector", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		r := &AgentTaskReconciler{Client: c, Scheme: scheme}
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "task-preview-verify",
+				Namespace: "factory-sandboxes",
+				UID:       "uid-netpol-3",
+			},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective: "Verify preview",
+				Sandbox: v1alpha1.AgentTaskSandbox{
+					NetworkProfile:         v1alpha1.AgentTaskNetworkProfilePreviewVerify,
+					EgressProxyNamespace:   "platform",
+					EgressProxyPodSelector: map[string]string{"app.kubernetes.io/name": "egress-proxy"},
+					EgressProxyPorts:       []int32{8443, 8080, 8443},
+					PreviewNamespace:       "diverge-previews",
+				},
+			},
+		}
+
+		require.NoError(t, r.reconcileTaskNetworkPolicy(ctx, task))
+
+		np := &networkingv1.NetworkPolicy{}
+		require.NoError(t, c.Get(ctx, client.ObjectKey{
+			Namespace: "factory-sandboxes",
+			Name:      taskNetworkPolicyName(task.Name),
+		}, np))
+		// Rule 0 = DNS, Rule 1 = Proxy (deduped sorted ports), Rule 2 = Preview
+		require.Len(t, np.Spec.Egress, 3)
+		var gotPorts []int
+		for _, p := range np.Spec.Egress[1].Ports {
+			gotPorts = append(gotPorts, p.Port.IntValue())
+		}
+		assert.Equal(t, []int{8080, 8443}, gotPorts)
+
+		previewPeer := np.Spec.Egress[2].To[0]
+		require.NotNil(t, previewPeer.NamespaceSelector)
+		assert.Equal(t, "diverge-previews", previewPeer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"])
+		require.NotNil(t, previewPeer.PodSelector)
+		assert.Equal(t, linkedPreviewEnvironmentName(task.Name), previewPeer.PodSelector.MatchLabels["divergedev.com/environment"])
 	})
 }
