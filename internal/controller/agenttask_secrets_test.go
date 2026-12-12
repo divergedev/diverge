@@ -87,11 +87,30 @@ func TestReconcileAndCleanupTaskSecrets_SecretRefNoop(t *testing.T) {
 		},
 		Data: map[string][]byte{"tarball_url": []byte("https://storage.example/t.tar.gz")},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(callerSecret).Build()
+	isCtrl := true
+	priorManaged := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pkgauth.TaskSecretsName("task-with-secretref"),
+			Namespace: "factory-sandboxes",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "divergedev.com/v1alpha1",
+				Kind:       "AgentTask",
+				Name:       "task-with-secretref",
+				UID:        "uid-secretref-1",
+				Controller: &isCtrl,
+			}},
+		},
+		Data: map[string][]byte{"tarball_url": []byte("https://storage.example/old.tar.gz")},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(callerSecret, priorManaged).Build()
 	r := &AgentTaskReconciler{Client: c, Scheme: scheme}
 
 	task := &v1alpha1.AgentTask{
-		ObjectMeta: metav1.ObjectMeta{Name: "task-with-secretref", Namespace: "factory-sandboxes"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-with-secretref",
+			Namespace: "factory-sandboxes",
+			UID:       "uid-secretref-1",
+		},
 		Spec: v1alpha1.AgentTaskSpec{
 			Objective:         "Run with caller Secret",
 			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
@@ -107,12 +126,25 @@ func TestReconcileAndCleanupTaskSecrets_SecretRefNoop(t *testing.T) {
 	}
 
 	require.NoError(t, r.reconcileTaskSecrets(ctx, task))
-	require.NoError(t, r.cleanupTaskSecrets(ctx, task))
 
-	// No controller-managed secret created, and caller-owned secret remains untouched.
+	// Prior Diverge-owned managed secret must be cleaned up when transitioning to secretRef.
 	var managed corev1.Secret
 	err := c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: pkgauth.TaskSecretsName(task.Name)}, &managed)
 	assert.True(t, apierrors.IsNotFound(err))
+
+	// Unowned secret sharing the managed name must NOT be deleted.
+	unowned := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pkgauth.TaskSecretsName(task.Name),
+			Namespace: "factory-sandboxes",
+		},
+		Data: map[string][]byte{"tarball_url": []byte("https://storage.example/unowned.tar.gz")},
+	}
+	require.NoError(t, c.Create(ctx, unowned))
+	require.NoError(t, r.cleanupTaskSecrets(ctx, task))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: pkgauth.TaskSecretsName(task.Name)}, &managed))
+
+	// Caller-owned secretRef remains completely untouched.
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: "caller-owned-secret"}, &managed))
 	assert.Equal(t, "https://storage.example/t.tar.gz", string(managed.Data["tarball_url"]))
 }

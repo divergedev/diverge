@@ -77,10 +77,7 @@ func (p *AgentSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Age
 	claim.SetNamespace(task.Namespace)
 
 	claim.Object["spec"] = BuildSandboxClaimSpec(task)
-	claim.SetLabels(map[string]string{
-		"divergedev.com/agent-task":    pkgauth.TaskLabelValue(task.Name),
-		"app.kubernetes.io/managed-by": "diverge",
-	})
+	claim.SetLabels(taskPodLabelsMap(task))
 
 	if p.scheme != nil {
 		if err := controllerutil.SetControllerReference(task, claim, p.scheme); err != nil {
@@ -702,7 +699,7 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 			"name": "token",
 			"secret": map[string]interface{}{
 				"secretName":  pkgauth.SecretName(task.Name),
-				"defaultMode": int64(0400),
+				"defaultMode": int64(0440),
 				"optional":    true,
 			},
 		})
@@ -718,7 +715,7 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 			"name": "task-secrets",
 			"secret": map[string]interface{}{
 				"secretName":  resolvedTaskSecretsName(task),
-				"defaultMode": int64(0400),
+				"defaultMode": int64(0440),
 				"optional":    optionalMount,
 			},
 		})
@@ -751,6 +748,8 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 		"securityContext": map[string]interface{}{
 			"runAsNonRoot": true,
 			"runAsUser":    int64(10001),
+			"runAsGroup":   int64(10001),
+			"fsGroup":      int64(10001),
 			"seccompProfile": map[string]interface{}{
 				"type": "RuntimeDefault",
 			},

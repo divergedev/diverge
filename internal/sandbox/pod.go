@@ -180,7 +180,7 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName:  resolvedTaskSecretsName(task),
-					DefaultMode: ptr(int32(0400)),
+					DefaultMode: ptr(int32(0440)),
 					Optional:    ptr(optionalMount),
 				},
 			},
@@ -221,7 +221,7 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName:  pkgauth.SecretName(task.Name),
-					DefaultMode: ptr(int32(0400)),
+					DefaultMode: ptr(int32(0440)),
 					Optional:    ptr(true),
 				},
 			},
@@ -254,6 +254,8 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot: ptr(true),
 				RunAsUser:    ptr(int64(10001)),
+				RunAsGroup:   ptr(int64(10001)),
+				FSGroup:      ptr(int64(10001)),
 				SeccompProfile: &corev1.SeccompProfile{
 					Type: corev1.SeccompProfileTypeRuntimeDefault,
 				},

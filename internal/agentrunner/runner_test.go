@@ -169,6 +169,49 @@ func TestLoadConfigFromEnv_DefaultsAndCustomValues(t *testing.T) {
 		}
 	})
 
+	t.Run("pushMode=none reads signed URLs from DIVERGE_SECRETS_DIR with env precedence", func(t *testing.T) {
+		secDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(secDir, "tarball_url"), []byte("https://storage.example/from-file.tar.gz\n"), 0600); err != nil {
+			t.Fatalf("write tarball_url: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(secDir, "upload_patch_url"), []byte("https://storage.example/from-file.diff\n"), 0600); err != nil {
+			t.Fatalf("write upload_patch_url: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(secDir, "upload_meta_url"), []byte("https://storage.example/from-file.json\n"), 0600); err != nil {
+			t.Fatalf("write upload_meta_url: %v", err)
+		}
+
+		env := map[string]string{
+			"DIVERGE_TASK_NAME":          "secretref-task",
+			"DIVERGE_OBJECTIVE":          "Run via mounted SecretRef",
+			"DIVERGE_ORCHESTRATION_MODE": "external",
+			"DIVERGE_PUSH_MODE":          "none",
+			"DIVERGE_SECRETS_DIR":        secDir,
+		}
+		cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("unexpected error reading mounted secret files: %v", err)
+		}
+		if cfg.TarballURL != "https://storage.example/from-file.tar.gz" {
+			t.Errorf("TarballURL = %q", cfg.TarballURL)
+		}
+		if cfg.UploadPatchURL != "https://storage.example/from-file.diff" {
+			t.Errorf("UploadPatchURL = %q", cfg.UploadPatchURL)
+		}
+		if cfg.UploadMetaURL != "https://storage.example/from-file.json" {
+			t.Errorf("UploadMetaURL = %q", cfg.UploadMetaURL)
+		}
+
+		env["DIVERGE_TARBALL_URL"] = "https://storage.example/from-env.tar.gz"
+		cfg, err = LoadConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("unexpected error with env override: %v", err)
+		}
+		if cfg.TarballURL != "https://storage.example/from-env.tar.gz" {
+			t.Errorf("TarballURL override = %q, want env override", cfg.TarballURL)
+		}
+	})
+
 	t.Run("missing required fields", func(t *testing.T) {
 		cases := []struct {
 			name string

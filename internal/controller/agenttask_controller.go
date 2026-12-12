@@ -27,22 +27,58 @@ import (
 )
 
 const (
-	agentTaskFinalizer    = "divergedev.com/agenttask-finalizer"
-	annotationActiveSince = "divergedev.com/active-since"
+	agentTaskFinalizer          = "divergedev.com/agenttask-finalizer"
+	annotationActiveSince       = "divergedev.com/active-since"
+	annotationProvisioningSince = "divergedev.com/provisioning-since"
 )
 
+func parseTaskTimestampAnnotation(task *v1alpha1.AgentTask, key string) (time.Time, bool) {
+	if task == nil || task.Annotations == nil {
+		return time.Time{}, false
+	}
+	if raw := strings.TrimSpace(task.Annotations[key]); raw != "" {
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func activeStartTime(task *v1alpha1.AgentTask) time.Time {
+	if t, ok := parseTaskTimestampAnnotation(task, annotationActiveSince); ok {
+		return t
+	}
 	if task == nil {
 		return time.Time{}
 	}
-	if task.Annotations != nil {
-		if raw := task.Annotations[annotationActiveSince]; raw != "" {
-			if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-				return parsed
-			}
-		}
+	return task.CreationTimestamp.Time
+}
+
+func provisioningStartTime(task *v1alpha1.AgentTask) time.Time {
+	if t, ok := parseTaskTimestampAnnotation(task, annotationProvisioningSince); ok {
+		return t
+	}
+	if task == nil {
+		return time.Time{}
 	}
 	return task.CreationTimestamp.Time
+}
+
+func (r *AgentTaskReconciler) setTaskTimestampAnnotation(ctx context.Context, task *v1alpha1.AgentTask, key, val string) error {
+	if task == nil || (task.Annotations != nil && task.Annotations[key] == val) {
+		return nil
+	}
+	metaPatch := client.MergeFrom(task.DeepCopy())
+	if task.Annotations == nil {
+		task.Annotations = make(map[string]string)
+	}
+	task.Annotations[key] = val
+	savedStatus := task.Status.DeepCopy()
+	if err := r.Patch(ctx, task, metaPatch); err != nil {
+		return err
+	}
+	restoreReconcilerStatus(task, savedStatus)
+	return nil
 }
 
 // TaskNotifier notifies external observers when an AgentTask changes phases.
@@ -320,6 +356,16 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		if res.Ready {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, nowStr); err != nil {
+				logger.Error(err, "Failed to record active-since timestamp")
+			}
+		} else {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationProvisioningSince, nowStr); err != nil {
+				logger.Error(err, "Failed to record provisioning-since timestamp")
+			}
+		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 
 		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
@@ -341,7 +387,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
 
 	case v1alpha1.AgentTaskPhaseProvisioning:
-		startTime := activeStartTime(task)
+		startTime := provisioningStartTime(task)
 		if task.Spec.Sandbox.ProvisioningTimeoutSeconds > 0 && !startTime.IsZero() &&
 			time.Since(startTime) > time.Duration(task.Spec.Sandbox.ProvisioningTimeoutSeconds)*time.Second {
 			if err := provider.Teardown(ctx, task); err != nil {
@@ -350,6 +396,12 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
 			}
 			_ = r.cleanupTaskSecrets(ctx, task)
+			if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+				if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+					logger.Error(err, "Failed to hibernate linked preview environment after provisioning timeout")
+					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+				}
+			}
 			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			oldPhase := task.Status.Phase
 			now := metav1.Now()
@@ -364,9 +416,6 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			r.recordEvent(task, corev1.EventTypeWarning, "ProvisioningTimeout", task.Status.Message)
 			r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
-			if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
-				_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
-			}
 			if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 				if err := r.revokeToken(ctx, task, "sandbox provisioning timeout exceeded"); err != nil {
 					return ctrl.Result{}, err
@@ -391,6 +440,11 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		task.Status.Message = sbStatus.Message
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
+		}
+		if sbStatus.Ready && oldPhase != v1alpha1.AgentTaskPhaseActive {
+			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, time.Now().UTC().Format(time.RFC3339)); err != nil {
+				logger.Error(err, "Failed to record active-since timestamp")
+			}
 		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
@@ -649,8 +703,15 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 		revokeReason = "task failed"
 		if isStartupFailureReason(sbStatus.TerminationReason) {
 			if prov, provErr := r.resolveSandboxProvider(task); provErr == nil && prov != nil {
-				_ = prov.Teardown(ctx, task)
+				if teardownErr := prov.Teardown(ctx, task); teardownErr != nil {
+					return true, ctrl.Result{RequeueAfter: 5 * time.Second}, teardownErr
+				}
 			}
+		}
+	}
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+		if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+			return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
 		}
 	}
 	if err := r.Status().Patch(ctx, task, patch); err != nil {
@@ -667,9 +728,6 @@ func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, ta
 	}
 	r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
 	_ = r.cleanupTaskSecrets(ctx, task)
-	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
-		_ = r.setLinkedPreviewEnvironmentHibernated(ctx, task, true)
-	}
 	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
 		if err := r.revokeToken(ctx, task, revokeReason); err != nil {
 			return true, ctrl.Result{}, err

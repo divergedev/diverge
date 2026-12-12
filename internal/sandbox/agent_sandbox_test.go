@@ -422,6 +422,12 @@ func TestBuildSandboxClaimSpec_PoolRefPreservesEnvAndExternalHardening(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, "sb-claim-factory-run-task", res.ClaimName)
 
+	claim := &unstructured.Unstructured{}
+	claim.SetGroupVersionKind(sandboxClaimGVK)
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: res.ClaimName}, claim))
+	assert.Equal(t, "run-123", claim.GetLabels()["example.com/run-id"])
+	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), claim.GetLabels()["divergedev.com/agent-task"])
+
 	spec := BuildSandboxClaimSpec(task)
 	assert.Equal(t, map[string]interface{}{"name": "factory-sandbox-go"}, spec["warmPoolRef"])
 	assert.Nil(t, spec["volumeClaimTemplates"])
@@ -489,6 +495,10 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 	assert.Equal(t, "run-456", tmplLabels["example.com/run-id"])
 	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), tmplLabels["divergedev.com/agent-task"])
 	podSpec := tmpl["spec"].(map[string]interface{})
+	secCtx := podSpec["securityContext"].(map[string]interface{})
+	assert.Equal(t, int64(10001), secCtx["runAsUser"])
+	assert.Equal(t, int64(10001), secCtx["runAsGroup"])
+	assert.Equal(t, int64(10001), secCtx["fsGroup"])
 	assert.Equal(t, "gvisor", podSpec["runtimeClassName"])
 	assert.Equal(t, map[string]interface{}{"example.com/pool": "sandbox"}, podSpec["nodeSelector"])
 	assert.Equal(t, []interface{}{map[string]interface{}{"name": "registry-pull"}}, podSpec["imagePullSecrets"])
@@ -509,6 +519,7 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 	assert.NotContains(t, volNames, "token")
 	require.NotNil(t, taskSecretsVol)
 	assert.Equal(t, "run-secret-123", taskSecretsVol["secretName"])
+	assert.Equal(t, int64(0440), taskSecretsVol["defaultMode"])
 	assert.Equal(t, false, taskSecretsVol["optional"])
 
 	containers := podSpec["containers"].([]interface{})

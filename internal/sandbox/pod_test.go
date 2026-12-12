@@ -165,7 +165,7 @@ func TestPodSandboxProvider_ProvisionAndSpec(t *testing.T) {
 	require.NotNil(t, pod.Spec.Volumes[2].Secret)
 	assert.Equal(t, pkgauth.SecretName("fix-checkout"), pod.Spec.Volumes[2].Secret.SecretName)
 	require.NotNil(t, pod.Spec.Volumes[2].Secret.DefaultMode)
-	assert.Equal(t, int32(0400), *pod.Spec.Volumes[2].Secret.DefaultMode)
+	assert.Equal(t, int32(0440), *pod.Spec.Volumes[2].Secret.DefaultMode)
 	require.NotNil(t, pod.Spec.Volumes[2].Secret.Optional)
 	assert.True(t, *pod.Spec.Volumes[2].Secret.Optional)
 
@@ -570,6 +570,12 @@ func TestPodSandboxProvider_SecretRefPullSecretsPodLabelsAndFastFail(t *testing.
 	assert.Equal(t, pkgauth.TaskLabelValue(task.Name), pod.Labels["divergedev.com/agent-task"])
 	require.Equal(t, []corev1.LocalObjectReference{{Name: "private-registry"}}, pod.Spec.ImagePullSecrets)
 
+	require.NotNil(t, pod.Spec.SecurityContext)
+	require.NotNil(t, pod.Spec.SecurityContext.RunAsGroup)
+	require.NotNil(t, pod.Spec.SecurityContext.FSGroup)
+	assert.Equal(t, int64(10001), *pod.Spec.SecurityContext.RunAsGroup)
+	assert.Equal(t, int64(10001), *pod.Spec.SecurityContext.FSGroup)
+
 	var secretVol *corev1.SecretVolumeSource
 	for _, v := range pod.Spec.Volumes {
 		if v.Name == "task-secrets" && v.Secret != nil {
@@ -578,6 +584,8 @@ func TestPodSandboxProvider_SecretRefPullSecretsPodLabelsAndFastFail(t *testing.
 	}
 	require.NotNil(t, secretVol)
 	assert.Equal(t, "caller-run-secret", secretVol.SecretName)
+	require.NotNil(t, secretVol.DefaultMode)
+	assert.Equal(t, int32(0440), *secretVol.DefaultMode)
 	require.NotNil(t, secretVol.Optional)
 	assert.False(t, *secretVol.Optional)
 
