@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.34.0] - 2026-12-12
+
+### 🚀 Highlights & New Features
+- **Hardened `AgentTask` Secrets, NetworkPolicies, Status & Admission (`api/v1alpha1/`, `internal/controller/`, `internal/sandbox/`) (#371)**: Added per-task mounted Secret projection (`/run/diverge/secrets`) for `secretEnv` and `pushMode: none` signed URLs, per-task egress `NetworkPolicy` profiles (`airgapped-codemod`, `egress-proxy-only`, `preview-verify`), structured termination/artifact digests (`exitCode`, `terminationReason`, `artifacts.patchSha256`/`metaSha256`), and stricter `poolRef`/`templateRef` admission rules.
+- **Cache Volumes & Explicit `spec.preview` Bridge (`api/v1alpha1/`, `internal/sandbox/`, `internal/controller/`) (#372)**: Added read-only `sandbox.cacheVolumes` PVC mounts for inline sandboxes and first-class `spec.preview` configuration with `status.previewEnvironmentName` / `status.previewURL` syncing.
+- **Event-Driven Watches, `secretRef`, `imagePullSecrets`, Fast-Fail & OSS Hygiene (`api/v1alpha1/`, `internal/controller/`, `internal/sandbox/`, `internal/agentrunner/`, `charts/diverge/`) (#373)**: Added `.Owns(Pod)` and `.Owns(Environment)` controller watches + Kubernetes `Event` recording; added `sandbox.secretRef` (with `fsGroup`/`runAsGroup` `10001`, `0440` Secret mode, `ValidatingAdmissionPolicy` CEL support, and `DIVERGE_SECRETS_DIR` runner support), `sandbox.imagePullSecrets`, configurable `egressProxyPorts` and cross-namespace `previewNamespace`, `provisioningTimeoutSeconds` with separate `provisioning-since`/`active-since` clocks and startup-failure fast-fail teardown retries, and generic `sandbox.podLabels` propagated to both pods and `SandboxClaim`s.
+
+---
+
 ## [v0.33.0] - 2026-12-11
 
 ### 🚀 Highlights & New Features
