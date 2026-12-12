@@ -144,6 +144,22 @@ spec:
               sandbox:
                 description: Sandbox configures the isolated sandbox execution runtime.
                 properties:
+                  allowedEgressCIDRs:
+                    description: AllowedEgressCIDRs lists HTTPS (TCP 443) CIDR blocks
+                      reachable by the sandbox (e.g. object storage endpoints).
+                    items:
+                      type: string
+                    type: array
+                  egressProxyNamespace:
+                    description: EgressProxyNamespace selects the namespace hosting
+                      egress proxy pods for egress-proxy-only/preview-verify profiles.
+                    type: string
+                  egressProxyPodSelector:
+                    additionalProperties:
+                      type: string
+                    description: EgressProxyPodSelector selects the egress proxy pods
+                      allowed under egress-proxy-only/preview-verify profiles.
+                    type: object
                   env:
                     description: Env provides additional per-task environment variables
                       passed to the sandbox container.
@@ -311,6 +327,15 @@ spec:
                     description: Image overrides the container image used by inline
                       pod/claim templates.
                     type: string
+                  networkProfile:
+                    description: NetworkProfile reconciles a per-task NetworkPolicy
+                      isolating sandbox egress.
+                    enum:
+                    - default
+                    - airgapped-codemod
+                    - egress-proxy-only
+                    - preview-verify
+                    type: string
                   nodeSelector:
                     additionalProperties:
                       type: string
@@ -390,6 +415,13 @@ spec:
                     description: RuntimeClassName specifies the Kubernetes RuntimeClass
                       for the sandbox pod (e.g. "gvisor").
                     type: string
+                  secretEnv:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      SecretEnv supplies key-value secrets written to an AgentTask-owned Secret and mounted
+                      read-only at /run/diverge/secrets instead of plaintext Pod.Spec.Env.
+                    type: object
                   templateRef:
                     description: TemplateRef references a SandboxTemplate definition.
                     type: string
@@ -462,6 +494,19 @@ spec:
           status:
             description: AgentTaskStatus defines the observed state of an AgentTask.
             properties:
+              artifacts:
+                description: Artifacts holds structured digests reported by the sandbox
+                  termination log.
+                properties:
+                  metaSha256:
+                    description: MetaSHA256 is the SHA-256 hex digest reported for
+                      the uploaded metadata artifact.
+                    type: string
+                  patchSha256:
+                    description: PatchSHA256 is the SHA-256 hex digest reported for
+                      the uploaded patch artifact.
+                    type: string
+                type: object
               completionTime:
                 description: CompletionTime records when the AgentTask entered Completed
                   or Failed phase.
@@ -527,6 +572,11 @@ spec:
               costUSD:
                 description: CostUSD is the accumulated token/compute cost in USD.
                 type: string
+              exitCode:
+                description: ExitCode records the container termination exit code
+                  once execution completes.
+                format: int32
+                type: integer
               iteration:
                 description: Iteration tracks the current autonomous loop cycle.
                 format: int32
@@ -563,6 +613,15 @@ spec:
                 type: string
               sandboxPodName:
                 description: SandboxPodName is the pod executing the sandbox workspace.
+                type: string
+              startedAt:
+                description: StartedAt records when the sandbox pod or container began
+                  executing.
+                format: date-time
+                type: string
+              terminationReason:
+                description: TerminationReason records the container or pod termination
+                  reason (e.g. Completed, OOMKilled, DeadlineExceeded).
                 type: string
               tokensConsumed:
                 description: TokensConsumed is the accumulated count of prompt and

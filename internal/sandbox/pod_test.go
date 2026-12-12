@@ -442,3 +442,77 @@ func TestPodSandboxProvider_LimitsOnlyAndInvalidVolumeSize(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "volumeSize")
 }
+
+func TestPodSandboxProvider_Status_TerminationDetailsAndSecretMount(t *testing.T) {
+	ctx := context.Background()
+	scheme := buildPodTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	p := NewPodSandboxProvider(c, nil, scheme)
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-secret-term",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Run isolated codemod",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/base.tar.gz",
+				UploadPatchURL: "https://storage.example/patch.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				SecretEnv: map[string]string{"CONVERGE_EGRESS_TOKEN": "nonce-1"},
+			},
+		},
+	}
+
+	_, err := p.Provision(ctx, task)
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "factory-sandboxes", Name: SandboxPodName(task.Name)}, pod))
+
+	var hasSecretMount bool
+	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+		if vm.Name == "task-secrets" && vm.MountPath == "/run/diverge/secrets" && vm.ReadOnly {
+			hasSecretMount = true
+		}
+	}
+	assert.True(t, hasSecretMount, "expected read-only /run/diverge/secrets mount")
+
+	for _, e := range pod.Spec.Containers[0].Env {
+		assert.NotContains(t, e.Value, "nonce-1", "secretEnv value must not leak into plaintext Pod env")
+		assert.NotEqual(t, "DIVERGE_TARBALL_URL", e.Name, "tarball URL should live only in mounted Secret when secretEnv is set")
+		assert.NotEqual(t, "DIVERGE_UPLOAD_PATCH_URL", e.Name, "upload URL should live only in mounted Secret when secretEnv is set")
+	}
+
+	started := metav1.Now()
+	pod.Status = corev1.PodStatus{
+		Phase:     corev1.PodFailed,
+		StartTime: &started,
+		ContainerStatuses: []corev1.ContainerStatus{
+			{
+				Name: "agent",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "OOMKilled",
+						Message:  `{"patchSha256":"abc123","metaSha256":"def456"}`,
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, c.Status().Update(ctx, pod))
+
+	st, err := p.Status(ctx, task)
+	require.NoError(t, err)
+	require.NotNil(t, st.StartedAt)
+	require.NotNil(t, st.ExitCode)
+	assert.Equal(t, int32(137), *st.ExitCode)
+	assert.Equal(t, "OOMKilled", st.TerminationReason)
+	assert.Equal(t, "abc123", st.PatchSHA256)
+	assert.Equal(t, "def456", st.MetaSHA256)
+}

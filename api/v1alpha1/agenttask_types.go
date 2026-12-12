@@ -27,6 +27,21 @@ const (
 	AgentTaskPushModeNone AgentTaskPushMode = "none"
 )
 
+// AgentTaskNetworkProfile constrains egress NetworkPolicy rules for an AgentTask sandbox.
+// +kubebuilder:validation:Enum=default;airgapped-codemod;egress-proxy-only;preview-verify
+type AgentTaskNetworkProfile string
+
+const (
+	// AgentTaskNetworkProfileDefault relies on the namespace's baseline NetworkPolicy.
+	AgentTaskNetworkProfileDefault AgentTaskNetworkProfile = "default"
+	// AgentTaskNetworkProfileAirgappedCodemod permits only DNS and optional AllowedEgressCIDRs (zero internet/LLM egress).
+	AgentTaskNetworkProfileAirgappedCodemod AgentTaskNetworkProfile = "airgapped-codemod"
+	// AgentTaskNetworkProfileEgressProxyOnly permits DNS, optional AllowedEgressCIDRs, and the configured egress proxy pods.
+	AgentTaskNetworkProfileEgressProxyOnly AgentTaskNetworkProfile = "egress-proxy-only"
+	// AgentTaskNetworkProfilePreviewVerify extends egress-proxy-only with traffic to the task's linked preview environment.
+	AgentTaskNetworkProfilePreviewVerify AgentTaskNetworkProfile = "preview-verify"
+)
+
 // AgentTaskPhase represents the lifecycle phase of an AgentTask.
 type AgentTaskPhase string
 
@@ -136,6 +151,27 @@ type AgentTaskSandbox struct {
 	// +kubebuilder:default=3600
 	// +optional
 	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+
+	// SecretEnv supplies key-value secrets written to an AgentTask-owned Secret and mounted
+	// read-only at /run/diverge/secrets instead of plaintext Pod.Spec.Env.
+	// +optional
+	SecretEnv map[string]string `json:"secretEnv,omitempty"`
+
+	// NetworkProfile reconciles a per-task NetworkPolicy isolating sandbox egress.
+	// +optional
+	NetworkProfile AgentTaskNetworkProfile `json:"networkProfile,omitempty"`
+
+	// EgressProxyNamespace selects the namespace hosting egress proxy pods for egress-proxy-only/preview-verify profiles.
+	// +optional
+	EgressProxyNamespace string `json:"egressProxyNamespace,omitempty"`
+
+	// EgressProxyPodSelector selects the egress proxy pods allowed under egress-proxy-only/preview-verify profiles.
+	// +optional
+	EgressProxyPodSelector map[string]string `json:"egressProxyPodSelector,omitempty"`
+
+	// AllowedEgressCIDRs lists HTTPS (TCP 443) CIDR blocks reachable by the sandbox (e.g. object storage endpoints).
+	// +optional
+	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
 }
 
 // AgentTaskSpec defines the desired execution state of an AgentTask.
@@ -192,6 +228,17 @@ type AgentTaskSpec struct {
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 }
 
+// AgentTaskArtifacts records SHA-256 digests of sandbox-produced patch and metadata outputs.
+type AgentTaskArtifacts struct {
+	// PatchSHA256 is the SHA-256 hex digest reported for the uploaded patch artifact.
+	// +optional
+	PatchSHA256 string `json:"patchSha256,omitempty"`
+
+	// MetaSHA256 is the SHA-256 hex digest reported for the uploaded metadata artifact.
+	// +optional
+	MetaSHA256 string `json:"metaSha256,omitempty"`
+}
+
 // AgentTaskStatus defines the observed state of an AgentTask.
 type AgentTaskStatus struct {
 	// Phase is the current lifecycle state.
@@ -209,6 +256,22 @@ type AgentTaskStatus struct {
 	// SandboxIP is the IP address of the sandbox pod.
 	// +optional
 	SandboxIP string `json:"sandboxIP,omitempty"`
+
+	// StartedAt records when the sandbox pod or container began executing.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// ExitCode records the container termination exit code once execution completes.
+	// +optional
+	ExitCode *int32 `json:"exitCode,omitempty"`
+
+	// TerminationReason records the container or pod termination reason (e.g. Completed, OOMKilled, DeadlineExceeded).
+	// +optional
+	TerminationReason string `json:"terminationReason,omitempty"`
+
+	// Artifacts holds structured digests reported by the sandbox termination log.
+	// +optional
+	Artifacts *AgentTaskArtifacts `json:"artifacts,omitempty"`
 
 	// Iteration tracks the current autonomous loop cycle.
 	// +optional
