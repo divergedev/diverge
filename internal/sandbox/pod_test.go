@@ -464,6 +464,14 @@ func TestPodSandboxProvider_Status_TerminationDetailsAndSecretMount(t *testing.T
 			},
 			Sandbox: v1alpha1.AgentTaskSandbox{
 				SecretEnv: map[string]string{"CONVERGE_EGRESS_TOKEN": "nonce-1"},
+				CacheVolumes: []v1alpha1.AgentTaskCacheVolume{
+					{
+						Name:      "gomod-cache",
+						ClaimName: "shared-gomod-pvc",
+						MountPath: "/cache/gomod",
+						SubPath:   "linux-amd64",
+					},
+				},
 			},
 		},
 	}
@@ -481,6 +489,14 @@ func TestPodSandboxProvider_Status_TerminationDetailsAndSecretMount(t *testing.T
 		}
 	}
 	assert.True(t, hasSecretMount, "expected read-only /run/diverge/secrets mount")
+
+	var hasCacheMount bool
+	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+		if vm.Name == "gomod-cache" && vm.MountPath == "/cache/gomod" && vm.SubPath == "linux-amd64" && vm.ReadOnly {
+			hasCacheMount = true
+		}
+	}
+	assert.True(t, hasCacheMount, "expected read-only /cache/gomod PVC mount with SubPath")
 
 	for _, e := range pod.Spec.Containers[0].Env {
 		assert.NotContains(t, e.Value, "nonce-1", "secretEnv value must not leak into plaintext Pod env")

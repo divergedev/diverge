@@ -356,3 +356,66 @@ func TestAgentTaskPreview_HibernationOnPauseAndResume(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: expectedEnvName, Namespace: "default"}, &env))
 	assert.Empty(t, env.Annotations["divergedev.com/hibernated"])
 }
+
+func TestAgentTaskPreview_ExternalPushModeNoneWithSpecPreview(t *testing.T) {
+	ctx := context.Background()
+	s := newAgentTaskTestScheme(t)
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ext-preview-task",
+			Namespace: "factory-sandboxes",
+			UID:       "uid-ext-preview",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Verify holdout candidate preview",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/base.tar.gz",
+				UploadPatchURL: "https://storage.example/patch.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Provider: "noop",
+			},
+			Preview: &v1alpha1.AgentTaskPreviewSpec{
+				Enabled: true,
+				Service: "payments-api",
+				Image:   "ghcr.io/example/payments:candidate",
+				Port:    8081,
+				Branch:  "converge/candidate-1",
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(task).
+		WithStatusSubresource(&v1alpha1.AgentTask{}, &v1alpha1.Environment{}).
+		Build()
+
+	reconciler := &AgentTaskReconciler{
+		Client:          c,
+		Scheme:          s,
+		SandboxRegistry: pkgsandbox.Providers,
+	}
+
+	// Pre-create or reconcile Environment and simulate Running URL assignment.
+	require.NoError(t, reconciler.reconcileLinkedPreviewEnvironment(ctx, task))
+	expectedEnvName := linkedPreviewEnvironmentName(task.Name)
+
+	var env v1alpha1.Environment
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: expectedEnvName, Namespace: "factory-sandboxes"}, &env))
+	assert.Equal(t, "payments-api", env.Spec.ServiceConfig.ServiceName)
+	assert.Equal(t, "ghcr.io/example/payments:candidate", env.Spec.ServiceConfig.Image)
+	assert.Equal(t, int32(8081), env.Spec.ServiceConfig.Port)
+	assert.Equal(t, "converge/candidate-1", env.Spec.Source.Branch)
+	assert.Equal(t, expectedEnvName, task.Status.PreviewEnvironmentName)
+
+	env.Status.Phase = v1alpha1.PhaseRunning
+	env.Status.URL = "http://agent-preview-ext-preview-task.factory-sandboxes.svc:8081"
+	require.NoError(t, c.Status().Update(ctx, &env))
+
+	require.NoError(t, reconciler.reconcileLinkedPreviewEnvironment(ctx, task))
+	assert.Equal(t, "http://agent-preview-ext-preview-task.factory-sandboxes.svc:8081", task.Status.PreviewURL)
+}

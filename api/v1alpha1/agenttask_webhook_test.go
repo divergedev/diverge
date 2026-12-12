@@ -412,6 +412,68 @@ func TestValidateAgentTask(t *testing.T) {
 			},
 			wantErrs: 3,
 		},
+		{
+			name: "valid cacheVolumes and preview spec",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "cache-preview-ok",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective: "Run cached verification with preview",
+					Repository: AgentTaskRepository{
+						PushMode:       AgentTaskPushModeNone,
+						TarballURL:     "https://storage.example/base.tar.gz",
+						UploadPatchURL: "https://storage.example/patch.diff",
+					},
+					Sandbox: AgentTaskSandbox{
+						CacheVolumes: []AgentTaskCacheVolume{
+							{
+								Name:      "gomod-cache",
+								ClaimName: "shared-gomod-pvc",
+								MountPath: "/cache/gomod",
+								SubPath:   "linux-amd64",
+							},
+						},
+					},
+					Preview: &AgentTaskPreviewSpec{
+						Enabled: true,
+						Service: "payments-api",
+						Image:   "ghcr.io/example/payments:candidate",
+						Port:    8080,
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "invalid cacheVolumes reserved mount and bad preview port rejected",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "cache-preview-bad",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Reject unsafe cache volume",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						CacheVolumes: []AgentTaskCacheVolume{
+							{
+								Name:      "workspace",
+								ClaimName: "shared-pvc",
+								MountPath: "/run/diverge/secrets",
+								SubPath:   "../escape",
+							},
+						},
+					},
+					Preview: &AgentTaskPreviewSpec{
+						Enabled: true,
+						Port:    70000,
+					},
+				},
+			},
+			wantErrs: 4,
+		},
 	}
 
 	for _, tt := range tests {

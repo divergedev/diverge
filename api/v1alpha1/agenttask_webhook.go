@@ -6,10 +6,12 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -245,6 +247,40 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		if strings.TrimSpace(task.Spec.Sandbox.VolumeSize) != "" {
 			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("volumeSize"), task.Spec.Sandbox.VolumeSize, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
 		}
+		if len(task.Spec.Sandbox.CacheVolumes) > 0 {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("cacheVolumes"), len(task.Spec.Sandbox.CacheVolumes), "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
+	}
+
+	seenCacheNames := make(map[string]bool, len(task.Spec.Sandbox.CacheVolumes))
+	for i, cv := range task.Spec.Sandbox.CacheVolumes {
+		cvPath := specPath.Child("sandbox", "cacheVolumes").Index(i)
+		name := strings.TrimSpace(cv.Name)
+		if name == "" || len(validation.IsDNS1123Label(name)) > 0 {
+			allErrs = append(allErrs, field.Invalid(cvPath.Child("name"), cv.Name, "must be a valid DNS-1123 label"))
+		} else if isReservedVolumeName(name) {
+			allErrs = append(allErrs, field.Invalid(cvPath.Child("name"), cv.Name, "cannot reuse reserved volume name"))
+		} else if seenCacheNames[name] {
+			allErrs = append(allErrs, field.Duplicate(cvPath.Child("name"), cv.Name))
+		} else {
+			seenCacheNames[name] = true
+		}
+
+		if strings.TrimSpace(cv.ClaimName) == "" {
+			allErrs = append(allErrs, field.Required(cvPath.Child("claimName"), "claimName is required"))
+		}
+		if errMsg := validateCacheMountPath(cv.MountPath); errMsg != "" {
+			allErrs = append(allErrs, field.Invalid(cvPath.Child("mountPath"), cv.MountPath, errMsg))
+		}
+		if sub := strings.TrimSpace(cv.SubPath); sub != "" {
+			if strings.HasPrefix(sub, "/") || strings.Contains(sub, "..") {
+				allErrs = append(allErrs, field.Invalid(cvPath.Child("subPath"), cv.SubPath, "must be relative and must not contain '..'"))
+			}
+		}
+	}
+
+	if task.Spec.Preview != nil && (task.Spec.Preview.Port < 0 || task.Spec.Preview.Port > 65535) {
+		allErrs = append(allErrs, field.Invalid(specPath.Child("preview", "port"), task.Spec.Preview.Port, "must be between 0 and 65535"))
 	}
 
 	switch task.Spec.Sandbox.NetworkProfile {
@@ -287,6 +323,34 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 	}
 
 	return allErrs
+}
+
+func isReservedVolumeName(name string) bool {
+	switch name {
+	case "workspace", "tmp", "work", "token", "task-secrets":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateCacheMountPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "must be an absolute path"
+	}
+	if strings.Contains(trimmed, "..") {
+		return "must not contain '..'"
+	}
+	cleaned := path.Clean(trimmed)
+	switch cleaned {
+	case "/", "/workspace", "/work", "/tmp", "/etc/diverge", "/run/diverge":
+		return "cannot mount over reserved sandbox path"
+	}
+	if strings.HasPrefix(cleaned, "/etc/diverge/") || strings.HasPrefix(cleaned, "/run/diverge/") {
+		return "cannot mount under reserved diverge secrets path"
+	}
+	return ""
 }
 
 func isValidSecretEnvKey(key string) bool {

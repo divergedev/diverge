@@ -99,6 +99,30 @@ spec:
                 - internal
                 - external
                 type: string
+              preview:
+                description: Preview explicitly configures an ephemeral preview Environment
+                  for holdout verification.
+                properties:
+                  branch:
+                    description: Branch overrides the preview source branch.
+                    type: string
+                  enabled:
+                    description: Enabled activates creation of a linked Preview Environment
+                      owned by this AgentTask.
+                    type: boolean
+                  image:
+                    description: Image sets the candidate container image deployed
+                      into the linked preview Environment.
+                    type: string
+                  port:
+                    description: Port configures the target HTTP port exposed by the
+                      preview ServicePreviewConfig.
+                    format: int32
+                    type: integer
+                  service:
+                    description: Service sets the preview ServicePreviewConfig.ServiceName.
+                    type: string
+                type: object
               repository:
                 description: Repository specifies the target VCS repository.
                 properties:
@@ -149,6 +173,43 @@ spec:
                       reachable by the sandbox (e.g. object storage endpoints).
                     items:
                       type: string
+                    type: array
+                  cacheVolumes:
+                    description: CacheVolumes mounts optional pre-warmed PersistentVolumeClaims
+                      into inline sandboxes.
+                    items:
+                      description: |-
+                        AgentTaskCacheVolume mounts a pre-populated PersistentVolumeClaim (for example,
+                        cached module or package stores) into an AgentTask sandbox container.
+                      properties:
+                        claimName:
+                          description: ClaimName references the PersistentVolumeClaim
+                            in the same namespace.
+                          minLength: 1
+                          type: string
+                        mountPath:
+                          description: MountPath is the absolute container directory
+                            path where the cache is mounted.
+                          minLength: 2
+                          type: string
+                        name:
+                          description: Name is a unique DNS-1123 label for this volume
+                            mount.
+                          minLength: 1
+                          type: string
+                        readOnly:
+                          description: ReadOnly mounts the cache volume read-only
+                            by default (true when nil).
+                          type: boolean
+                        subPath:
+                          description: SubPath optionally mounts a subdirectory within
+                            the PersistentVolumeClaim.
+                          type: string
+                      required:
+                      - claimName
+                      - mountPath
+                      - name
+                      type: object
                     type: array
                   egressProxyNamespace:
                     description: EgressProxyNamespace selects the namespace hosting
@@ -603,6 +664,14 @@ spec:
               prURL:
                 description: PRURL is the URL of the created draft pull request once
                   opened.
+                type: string
+              previewEnvironmentName:
+                description: PreviewEnvironmentName records the name of the linked
+                  Environment provisioned for this AgentTask.
+                type: string
+              previewURL:
+                description: PreviewURL records the live URL of the linked preview
+                  Environment once assigned.
                 type: string
               sandboxClaimRef:
                 description: SandboxClaimRef is the name of the SandboxClaim created

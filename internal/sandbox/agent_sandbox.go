@@ -693,6 +693,28 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 			},
 		})
 	}
+	for _, cv := range task.Spec.Sandbox.CacheVolumes {
+		ro := true
+		if cv.ReadOnly != nil {
+			ro = *cv.ReadOnly
+		}
+		vm := map[string]interface{}{
+			"name":      cv.Name,
+			"mountPath": cv.MountPath,
+			"readOnly":  ro,
+		}
+		if strings.TrimSpace(cv.SubPath) != "" {
+			vm["subPath"] = strings.TrimSpace(cv.SubPath)
+		}
+		mounts = append(mounts, vm)
+		volumes = append(volumes, map[string]interface{}{
+			"name": cv.Name,
+			"persistentVolumeClaim": map[string]interface{}{
+				"claimName": cv.ClaimName,
+				"readOnly":  ro,
+			},
+		})
+	}
 
 	podSpec := map[string]interface{}{
 		"automountServiceAccountToken": false,

@@ -48,6 +48,12 @@ func restoreReconcilerStatus(task *v1alpha1.AgentTask, saved *v1alpha1.AgentTask
 	if saved.SandboxIP != "" {
 		task.Status.SandboxIP = saved.SandboxIP
 	}
+	if saved.PreviewEnvironmentName != "" {
+		task.Status.PreviewEnvironmentName = saved.PreviewEnvironmentName
+	}
+	if saved.PreviewURL != "" {
+		task.Status.PreviewURL = saved.PreviewURL
+	}
 	if task.Status.Message == "" && saved.Message != "" {
 		task.Status.Message = saved.Message
 	}
@@ -59,6 +65,9 @@ func restoreReconcilerStatus(task *v1alpha1.AgentTask, saved *v1alpha1.AgentTask
 func isPreviewEnabledForTask(task *v1alpha1.AgentTask) bool {
 	if task == nil {
 		return false
+	}
+	if task.Spec.Preview != nil {
+		return task.Spec.Preview.Enabled
 	}
 	if val, ok := task.Annotations[annotationPreviewEnabled]; ok {
 		if val == "false" {
@@ -72,6 +81,9 @@ func isPreviewEnabledForTask(task *v1alpha1.AgentTask) bool {
 }
 
 func resolveTaskPreviewBranch(task *v1alpha1.AgentTask) string {
+	if task.Spec.Preview != nil && strings.TrimSpace(task.Spec.Preview.Branch) != "" {
+		return strings.TrimSpace(task.Spec.Preview.Branch)
+	}
 	if task.Spec.Repository.WorkingBranch != "" {
 		return task.Spec.Repository.WorkingBranch
 	}
@@ -85,6 +97,9 @@ func resolveTaskPreviewBranch(task *v1alpha1.AgentTask) string {
 }
 
 func resolveTaskPreviewService(task *v1alpha1.AgentTask) string {
+	if task.Spec.Preview != nil && strings.TrimSpace(task.Spec.Preview.Service) != "" {
+		return strings.TrimSpace(task.Spec.Preview.Service)
+	}
 	if svc := task.Annotations[annotationPreviewService]; svc != "" {
 		return svc
 	}
@@ -95,6 +110,9 @@ func resolveTaskPreviewService(task *v1alpha1.AgentTask) string {
 }
 
 func resolveTaskPreviewImage(task *v1alpha1.AgentTask) string {
+	if task.Spec.Preview != nil && strings.TrimSpace(task.Spec.Preview.Image) != "" {
+		return strings.TrimSpace(task.Spec.Preview.Image)
+	}
 	if img := task.Annotations[annotationPreviewImage]; img != "" {
 		return img
 	}
@@ -102,7 +120,13 @@ func resolveTaskPreviewImage(task *v1alpha1.AgentTask) string {
 }
 
 func resolveTaskPreviewPort(task *v1alpha1.AgentTask) int32 {
-	if task == nil || task.Annotations == nil {
+	if task == nil {
+		return 0
+	}
+	if task.Spec.Preview != nil && task.Spec.Preview.Port > 0 && task.Spec.Preview.Port <= 65535 {
+		return task.Spec.Preview.Port
+	}
+	if task.Annotations == nil {
 		return 0
 	}
 	raw := strings.TrimSpace(task.Annotations[annotationPreviewPort])
@@ -196,6 +220,8 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 			restoreReconcilerStatus(task, savedStatus)
 		}
 
+		task.Status.PreviewEnvironmentName = ""
+		task.Status.PreviewURL = ""
 		meta.RemoveStatusCondition(&task.Status.Conditions, conditionPreviewEnvReady)
 		return nil
 	}
@@ -265,7 +291,7 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 		if env.Spec.ServiceConfig.Port == 0 {
 			if customPort := resolveTaskPreviewPort(task); customPort > 0 {
 				env.Spec.ServiceConfig.Port = customPort
-			} else if task.Annotations[annotationPreviewImage] == "" {
+			} else if task.Annotations[annotationPreviewImage] == "" && (task.Spec.Preview == nil || strings.TrimSpace(task.Spec.Preview.Image) == "") {
 				env.Spec.ServiceConfig.Port = 80
 			} else {
 				env.Spec.ServiceConfig.Port = 8080
@@ -279,6 +305,10 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 
 	// Re-fetch to inspect current Status (e.g., URL / Phase)
 	_ = r.Get(ctx, types.NamespacedName{Name: envName, Namespace: task.Namespace}, env)
+	task.Status.PreviewEnvironmentName = envName
+	if env.Status.URL != "" {
+		task.Status.PreviewURL = env.Status.URL
+	}
 
 	// Record linked environment name and URL in task annotations
 	needAnnoPatch := false
