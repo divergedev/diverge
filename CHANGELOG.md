@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.35.1] - 2026-12-13
+
+### 🐛 Bug Fixes
+- **`agy 1.5.28` CLI Flag & Prompt Ordering (`internal/agentrunner/`) (#379)**: Attached the prompt directly to `-p=<prompt>` after all flags and added `--disable-slash-commands` in `BuildDriverInvocation` (`fix(agentrunner): attach prompt to -p=<prompt> after flags for agy 1.5.28`), preventing `agy 1.5.28` CLI flag parsing errors and safely handling prompts starting with `-`.
+
+---
+
 ## [v0.35.0] - 2026-12-12
 
 ### 🚀 Highlights & New Features

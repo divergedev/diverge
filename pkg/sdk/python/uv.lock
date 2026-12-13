@@ -248,7 +248,7 @@ wheels = [
 
 [[package]]
 name = "diverge-sdk"
-version = "0.35.0"
+version = "0.35.1"
 source = { editable = "." }
 
 [package.optional-dependencies]
