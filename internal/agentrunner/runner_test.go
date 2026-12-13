@@ -1459,3 +1459,288 @@ func TestRunner_PushModeNone_ExportsCommittedAgentEditsAndSanitizesGitConfig(t *
 		t.Fatalf("expected leading-space filename preserved via -z, got ChangedFiles=%v", uploadedMet.ChangedFiles)
 	}
 }
+
+func TestRunner_TerminationLogAndUnifiedDrivers(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	tarBytes := makeTestTarGz(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+	}, nil)
+
+	t.Run("termination log records exitCode=0 and exact sha256 digests on success", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			uploadedDif []byte
+			uploadedMet []byte
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz":
+				_, _ = w.Write(tarBytes)
+			case r.Method == http.MethodPut && r.URL.Path == "/patch.diff":
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				uploadedDif = b
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPut && r.URL.Path == "/meta.json":
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				uploadedMet = b
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		workRoot := t.TempDir()
+		termLogPath := filepath.Join(workRoot, "termination-log")
+		workspace := filepath.Join(workRoot, "repo")
+		outDir := filepath.Join(workRoot, "out")
+
+		// Pre-populate ambient secret env vars that must be stripped before driver execution.
+		t.Setenv("OPENAI_API_KEY", "sk-ambient-leak")
+		t.Setenv("DIVERGE_UPLOAD_PATCH_URL", "https://leaked-url.example/patch")
+
+		streamOutput := strings.Join([]string{
+			`{"type":"assistant","usage":{"input_tokens":100,"output_tokens":25,"thinking_tokens":10,"cache_read_tokens":80,"total_tokens":135}}`,
+			`{"type":"result","result":{"usage":{"input_tokens":50,"output_tokens":15,"cache_read_tokens":40,"total_tokens":65}}}`,
+		}, "\n")
+
+		fakeExec := &mockCommandExecutor{
+			handler: func(_ int, cmd recordedCommand) (string, error) {
+				if cmd.Name == "agy" {
+					// Simulate agent edit and return stream-json usage.
+					if err := os.WriteFile(filepath.Join(cmd.Dir, "fix.txt"), []byte("fixed\n"), 0644); err != nil {
+						return "", err
+					}
+					return streamOutput, nil
+				}
+				return OSCommandExecutor{}.Run(context.Background(), cmd.Dir, cmd.Env, cmd.Name, cmd.Args...)
+			},
+		}
+
+		runner := &Runner{
+			Config: &Config{
+				TaskName:          "run-driver-1",
+				RunID:             "run-driver-1",
+				TaskNamespace:     "factory-sandboxes",
+				Objective:         "Apply automated fix",
+				OrchestrationMode: "external",
+				PushMode:          "none",
+				AgentDriver:       "agy",
+				Model:             "gemini-2.5-pro",
+				EgressURL:         "https://egress.internal:8091",
+				EgressToken:       "nonce-xyz",
+				TarballURL:        srv.URL + "/base.tar.gz",
+				BaseSHA:           "abc123",
+				UploadPatchURL:    srv.URL + "/patch.diff",
+				UploadMetaURL:     srv.URL + "/meta.json",
+				WorkspaceDir:      workspace,
+				OutDir:            outDir,
+				TerminationLog:    termLogPath,
+				MaxIterations:     1,
+			},
+			Exec:       fakeExec,
+			HTTPClient: srv.Client(),
+		}
+
+		res, err := runner.Run(context.Background())
+		if err != nil {
+			t.Fatalf("Runner.Run() error = %v", err)
+		}
+		if !res.Succeeded || !res.Committed {
+			t.Fatalf("unexpected RunResult: %+v", res)
+		}
+
+		// Verify driver invocation & egress env injection + ambient secret stripping.
+		var agyCall *recordedCommand
+		for _, c := range fakeExec.Calls() {
+			if c.Name == "agy" {
+				cp := c
+				agyCall = &cp
+				break
+			}
+		}
+		if agyCall == nil {
+			t.Fatalf("expected agy driver invocation")
+		}
+		envMap := make(map[string]string, len(agyCall.Env))
+		for _, e := range agyCall.Env {
+			if k, v, ok := strings.Cut(e, "="); ok {
+				envMap[k] = v
+			}
+		}
+		if envMap["GOOGLE_GEMINI_BASE_URL"] != "https://egress.internal:8091/proxy/google" {
+			t.Fatalf("GOOGLE_GEMINI_BASE_URL = %q", envMap["GOOGLE_GEMINI_BASE_URL"])
+		}
+		if envMap["GEMINI_API_KEY"] != "nonce-xyz" || envMap["CONVERGE_EGRESS_TOKEN"] != "nonce-xyz" {
+			t.Fatalf("expected egress token propagation, got GEMINI_API_KEY=%q CONVERGE_EGRESS_TOKEN=%q", envMap["GEMINI_API_KEY"], envMap["CONVERGE_EGRESS_TOKEN"])
+		}
+		if envMap["OPENAI_API_KEY"] != "" || envMap["DIVERGE_UPLOAD_PATCH_URL"] != "" {
+			t.Fatalf("ambient secrets not scrubbed: OPENAI=%q UPLOAD=%q", envMap["OPENAI_API_KEY"], envMap["DIVERGE_UPLOAD_PATCH_URL"])
+		}
+
+		// Verify BuilderMeta usage aggregation & digests.
+		mu.Lock()
+		gotPatch := append([]byte(nil), uploadedDif...)
+		gotMeta := append([]byte(nil), uploadedMet...)
+		mu.Unlock()
+
+		var meta BuilderMeta
+		if err := json.Unmarshal(gotMeta, &meta); err != nil {
+			t.Fatalf("unmarshal uploaded meta: %v", err)
+		}
+		if meta.Usage == nil || meta.Usage.Turns != 2 || meta.Usage.TotalTokens != 200 || meta.Usage.CacheReadTokens != 120 {
+			t.Fatalf("unexpected aggregated usage: %+v", meta.Usage)
+		}
+		if meta.Driver != "agy" || meta.Model != "gemini-2.5-pro" || meta.RunID != "run-driver-1" {
+			t.Fatalf("unexpected meta driver/model/runId: %+v", meta)
+		}
+
+		// Verify termination log matches exact uploaded digests.
+		termRaw, err := os.ReadFile(termLogPath)
+		if err != nil {
+			t.Fatalf("read termination log: %v", err)
+		}
+		var termRec TerminationRecord
+		if err := json.Unmarshal(termRaw, &termRec); err != nil {
+			t.Fatalf("unmarshal termination log %q: %v", string(termRaw), err)
+		}
+		wantPatchSum := sha256.Sum256(gotPatch)
+		wantMetaSum := sha256.Sum256(gotMeta)
+		if termRec.ExitCode != 0 {
+			t.Fatalf("termRec.ExitCode = %d, want 0", termRec.ExitCode)
+		}
+		if termRec.PatchSHA256 != hex.EncodeToString(wantPatchSum[:]) {
+			t.Fatalf("termRec.PatchSHA256 = %q, want %q", termRec.PatchSHA256, hex.EncodeToString(wantPatchSum[:]))
+		}
+		if termRec.MetaSHA256 != hex.EncodeToString(wantMetaSum[:]) {
+			t.Fatalf("termRec.MetaSHA256 = %q, want %q", termRec.MetaSHA256, hex.EncodeToString(wantMetaSum[:]))
+		}
+	})
+
+	t.Run("termination log records exitCode=1, metaSha256, and truncated error on failure", func(t *testing.T) {
+		var uploadedMet []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz":
+				_, _ = w.Write(tarBytes)
+			case r.Method == http.MethodPut && r.URL.Path == "/meta.json":
+				uploadedMet, _ = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		workRoot := t.TempDir()
+		termLogPath := filepath.Join(workRoot, "termination-log")
+		longErr := strings.Repeat("x", 900)
+		fakeExec := &mockCommandExecutor{
+			handler: func(_ int, cmd recordedCommand) (string, error) {
+				if cmd.Name == "sh" {
+					return "", errors.New(longErr)
+				}
+				return OSCommandExecutor{}.Run(context.Background(), cmd.Dir, cmd.Env, cmd.Name, cmd.Args...)
+			},
+		}
+
+		runner := &Runner{
+			Config: &Config{
+				TaskName:          "run-fail-1",
+				Objective:         "Fail deterministically",
+				OrchestrationMode: "external",
+				PushMode:          "none",
+				TarballURL:        srv.URL + "/base.tar.gz",
+				UploadPatchURL:    srv.URL + "/patch.diff",
+				UploadMetaURL:     srv.URL + "/meta.json",
+				WorkspaceDir:      filepath.Join(workRoot, "repo"),
+				OutDir:            filepath.Join(workRoot, "out"),
+				TerminationLog:    termLogPath,
+				MaxIterations:     1,
+				AgentCommand:      "false",
+			},
+			Exec:       fakeExec,
+			HTTPClient: srv.Client(),
+		}
+
+		if _, err := runner.Run(context.Background()); err == nil {
+			t.Fatalf("expected error on failing agent command")
+		}
+		termRaw, err := os.ReadFile(termLogPath)
+		if err != nil {
+			t.Fatalf("read termination log: %v", err)
+		}
+		var termRec TerminationRecord
+		if err := json.Unmarshal(termRaw, &termRec); err != nil {
+			t.Fatalf("unmarshal termination log: %v", err)
+		}
+		wantMetaSum := sha256.Sum256(uploadedMet)
+		if termRec.ExitCode != 1 || termRec.MetaSHA256 != hex.EncodeToString(wantMetaSum[:]) {
+			t.Fatalf("unexpected failure termination record: %+v", termRec)
+		}
+		if len(termRec.Error) > maxTerminationErrorBytes || !strings.HasSuffix(termRec.Error, "...") {
+			t.Fatalf("expected truncated error <= %d bytes with ellipsis, got len=%d err=%q", maxTerminationErrorBytes, len(termRec.Error), termRec.Error)
+		}
+	})
+
+	t.Run("BuildDriverInvocation and CodemodOnly + CONVERGE fallback", func(t *testing.T) {
+		if _, err := BuildDriverInvocation("agy", "", "prompt"); err == nil {
+			t.Fatalf("expected error on missing model")
+		}
+		if _, err := BuildDriverInvocation("claude", "claude-sonnet-4", ""); err == nil {
+			t.Fatalf("expected error on empty prompt")
+		}
+		if _, err := BuildDriverInvocation("unknown", "m", "p"); err == nil {
+			t.Fatalf("expected error on unknown driver")
+		}
+		for _, drv := range []string{"agy", "claude", "opencode"} {
+			argv, err := BuildDriverInvocation(drv, "test-model", "fix bug")
+			if err != nil || len(argv) < 4 || argv[0] != drv {
+				t.Fatalf("unexpected %s invocation: argv=%v err=%v", drv, argv, err)
+			}
+		}
+
+		// CONVERGE_* compatibility + CodemodOnly behavior + missing model fail-closed check when driver is set.
+		env := map[string]string{
+			"CONVERGE_RUN_ID":          "conv-123",
+			"CONVERGE_COMMAND":         "gofmt -w .",
+			"CONVERGE_DRIVER":          "claude",
+			"CONVERGE_MODEL":           "claude-sonnet-4",
+			"CONVERGE_CODEMOD_ONLY":    "true",
+			"CONVERGE_BASE_SHA":        "deadbeef",
+			"DIVERGE_PUSH_MODE":        "none",
+			"DIVERGE_TARBALL_URL":      "https://storage.example/base.tar.gz",
+			"DIVERGE_UPLOAD_PATCH_URL": "https://storage.example/patch.diff",
+			"CONVERGE_EGRESS_URL":      "https://egress.internal:8091",
+			"CONVERGE_EGRESS_TOKEN":    "secret-nonce",
+			"DIVERGE_TERMINATION_LOG":  "/tmp/custom-term-log",
+		}
+		cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv with CONVERGE_* fallbacks failed: %v", err)
+		}
+		if cfg.TaskName != "conv-123" || cfg.AgentDriver != "claude" || !cfg.CodemodOnly || cfg.BaseSHA != "deadbeef" || cfg.TerminationLog != "/tmp/custom-term-log" {
+			t.Fatalf("unexpected loaded CONVERGE_* config: %+v", cfg)
+		}
+		if egress := driverEgressEnv(cfg); len(egress) != 0 {
+			t.Fatalf("expected CodemodOnly=true to produce zero egress env vars, got %v", egress)
+		}
+
+		// When AgentDriver is set with empty model, LoadConfigFromEnv must keep Model empty so BuildDriverInvocation fails closed.
+		delete(env, "CONVERGE_MODEL")
+		cfgNoModel, err := LoadConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv without model failed: %v", err)
+		}
+		if cfgNoModel.Model != "" {
+			t.Fatalf("expected Model to remain empty when AgentDriver is set without model, got %q", cfgNoModel.Model)
+		}
+	})
+}
