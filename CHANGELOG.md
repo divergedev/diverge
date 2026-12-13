@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.35.2] - 2026-12-13
+
+### 🐛 Bug Fixes
+- **`AgentTaskReconciler` Optimistic-Lock Conflict Handling (`internal/controller/`) (#381)**: Wrapped `AgentTaskReconciler.Reconcile` so `apierrors.IsConflict(err)` logs at `V(1)` and requeues after `100ms` instead of emitting `409 Conflict` error stack traces when concurrent `Pod`, `SandboxClaim`, and `AgentTask` watches race against informer cache updates, and propagated `Status().Patch` errors during `Active` phase refreshes.
+
+### 🔧 CI & Build
+- **BuildKit GHA Cache Export Resilience (`.github/workflows/`) (#382)**: Added `ignore-error=true` to `cache-to: type=gha,...` across `ci.yml`, `e2e.yaml`, and `release.yml` so transient concurrent cache export conflicts do not fail otherwise passing builds.
+
+---
+
 ## [v0.35.1] - 2026-12-13
 
 ### 🐛 Bug Fixes
