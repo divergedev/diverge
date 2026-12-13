@@ -58,9 +58,34 @@ func TestBuildDriverInvocation_ArgsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDriverInvocation(agy) error = %v", err)
 	}
-	wantAgy := []string{"agy", "-p", "--settings", `{"modelProvider":"gemini"}`, "--model", "gemini-2.5-pro", "--output-format", "stream-json", "--dangerously-skip-permissions", "fix test"}
+	wantAgy := []string{
+		"agy",
+		"--settings", `{"modelProvider":"gemini"}`,
+		"--model", "gemini-2.5-pro",
+		"--output-format", "stream-json",
+		"--dangerously-skip-permissions",
+		"--disable-slash-commands",
+		"-p=fix test",
+	}
 	if !slices.Equal(agyArgs, wantAgy) {
 		t.Fatalf("agyArgs = %v, want %v", agyArgs, wantAgy)
+	}
+
+	agyDashArgs, err := BuildDriverInvocation("agy", "gemini-2.5-pro", "-leading-dash --flag")
+	if err != nil {
+		t.Fatalf("BuildDriverInvocation(agy leading dash) error = %v", err)
+	}
+	wantAgyDash := []string{
+		"agy",
+		"--settings", `{"modelProvider":"gemini"}`,
+		"--model", "gemini-2.5-pro",
+		"--output-format", "stream-json",
+		"--dangerously-skip-permissions",
+		"--disable-slash-commands",
+		"-p=-leading-dash --flag",
+	}
+	if !slices.Equal(agyDashArgs, wantAgyDash) {
+		t.Fatalf("agyDashArgs = %v, want %v", agyDashArgs, wantAgyDash)
 	}
 
 	claudeArgs, err := BuildDriverInvocation("claude", "claude-sonnet-4", "fix test")

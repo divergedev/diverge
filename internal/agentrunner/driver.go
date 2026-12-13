@@ -115,12 +115,12 @@ func BuildDriverInvocation(driverName, model, prompt string) ([]string, error) {
 	case "agy":
 		return []string{
 			"agy",
-			"-p",
 			"--settings", `{"modelProvider":"gemini"}`,
 			"--model", m,
 			"--output-format", "stream-json",
 			"--dangerously-skip-permissions",
-			prompt,
+			"--disable-slash-commands",
+			"-p=" + prompt,
 		}, nil
 	case "claude":
 		return []string{
