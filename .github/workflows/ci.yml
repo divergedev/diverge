@@ -346,7 +346,7 @@ jobs:
           load: true
           tags: diverge:local
           cache-from: type=gha,scope=diverge
-          cache-to: type=gha,mode=max,scope=diverge
+          cache-to: type=gha,mode=max,scope=diverge,ignore-error=true
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297
         with:
