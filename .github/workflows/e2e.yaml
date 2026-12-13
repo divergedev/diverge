@@ -34,7 +34,7 @@ jobs:
           load: true
           tags: divergedev/diverge:latest
           cache-from: type=gha,scope=diverge
-          cache-to: type=gha,mode=max,scope=diverge
+          cache-to: type=gha,mode=max,scope=diverge,ignore-error=true
       - name: Install Kind
         run: go install sigs.k8s.io/kind@v0.29.0
       - name: Setup cluster

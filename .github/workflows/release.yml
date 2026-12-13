@@ -149,7 +149,7 @@ jobs:
             ghcr.io/divergedev/agent-runner:${{ github.ref_name }}
             ghcr.io/divergedev/agent-runner:latest
           cache-from: type=gha,scope=agent-runner
-          cache-to: type=gha,mode=max,scope=agent-runner
+          cache-to: type=gha,mode=max,scope=agent-runner,ignore-error=true
       - name: Generate SBOM
         env:
           RELEASE_TAG: ${{ github.ref_name }}
