@@ -39,6 +39,7 @@ const (
 	annotationProvisioningSince  = "divergedev.com/provisioning-since"
 	conditionSandboxProvisioning = "SandboxProvisioning"
 	conditionSandboxActive       = "SandboxActive"
+	conflictRequeueDelay         = 100 * time.Millisecond
 )
 
 var sandboxClaimGVK = schema.GroupVersionKind{
@@ -163,6 +164,16 @@ type AgentTaskReconciler struct {
 
 // Reconcile manages the AgentTask lifecycle.
 func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, err := r.reconcile(ctx, req)
+	if apierrors.IsConflict(err) {
+		// Expected when concurrent Pod/SandboxClaim/AgentTask watches race against an informer update.
+		log.FromContext(ctx).V(1).Info("Requeuing AgentTask after optimistic-lock conflict", "agenttask", req.NamespacedName)
+		return ctrl.Result{RequeueAfter: conflictRequeueDelay}, nil
+	}
+	return res, err
+}
+
+func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("agenttask", req.NamespacedName)
 
 	task := &v1alpha1.AgentTask{}
@@ -614,7 +625,9 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 		if !equality.Semantic.DeepEqual(baseTask.Status, task.Status) {
 			patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
-			_ = r.Status().Patch(ctx, task, patch)
+			if err := r.Status().Patch(ctx, task, patch); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 
