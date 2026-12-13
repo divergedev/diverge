@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.35.0] - 2026-12-12
+
+### 🚀 Highlights & New Features
+- **Conflict-Free `AgentTask` Status Clocks, `SandboxClaim` Watch & Unified `diverge-agent-runner` (`internal/controller/`, `internal/agentrunner/`) (#377)**: Replaced mid-reconcile `setTaskTimestampAnnotation` metadata patches with atomic `SandboxProvisioning` and `SandboxActive` status conditions (clearing legacy annotations on resume and refreshing condition clocks across retries/resumes) plus `equality.Semantic.DeepEqual` guards on unchanged polling ticks; added a conditional direct `SandboxClaim` `.Owns` watch and backing `sb-claim-*` `Pod` mapper for sub-second terminal detection; and unified `diverge-agent-runner` with compact `/dev/termination-log` JSON digests, `agy`/`claude`/`opencode` CLI driver invocations, `stream-json` usage aggregation (including Claude `--verbose` and string-valued `"result"` records), provider-routed egress env injection, and `CONVERGE_*` drop-in fallbacks.
+
+---
+
 ## [v0.34.1] - 2026-12-12
 
 ### 🐛 Bug Fixes
