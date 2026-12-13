@@ -36,6 +36,8 @@ const (
 	DefaultModel               = "claude-3-7-sonnet"
 	DefaultTokensPerIteration  = int64(2500)
 	DefaultCostPerIterationUSD = 0.05
+	DefaultTerminationLog      = "/dev/termination-log"
+	maxTerminationErrorBytes   = 512
 	maxTarballBytes            = 256 << 20 // 256 MiB compressed tarball cap
 	maxUnpackedFileBytes       = 64 << 20  // 64 MiB per unpacked file cap
 	DefaultGitHubAPIURL        = "https://api.github.com"
@@ -82,6 +84,11 @@ type Config struct {
 	PreviewHeaderValue  string
 	WorkspaceDir        string
 	AgentCommand        string
+	AgentDriver         string
+	CodemodOnly         bool
+	EgressURL           string
+	EgressToken         string
+	TerminationLog      string
 	VerifyCommand       string
 	Guidance            string
 	Model               string
@@ -90,18 +97,32 @@ type Config struct {
 	CostPerIterationUSD float64
 }
 
+// TerminationRecord is written as compact JSON to /dev/termination-log (or Config.TerminationLog)
+// so controllers can extract artifact digests and failure reasons directly from container state.
+type TerminationRecord struct {
+	ExitCode    int    `json:"exitCode"`
+	PatchSHA256 string `json:"patchSha256,omitempty"`
+	MetaSHA256  string `json:"metaSha256,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 // BuilderMeta captures deterministic execution metadata uploaded to UploadMetaURL in PushMode=none.
 type BuilderMeta struct {
-	TaskName     string   `json:"taskName"`
-	BaseSHA      string   `json:"baseSHA,omitempty"`
-	ExitCode     int      `json:"exitCode"`
-	VerifyPassed bool     `json:"verifyPassed"`
-	Iterations   int      `json:"iterations"`
-	DurationMS   int64    `json:"durationMs"`
-	DiffBytes    int      `json:"diffBytes"`
-	ChangedFiles []string `json:"changedFiles,omitempty"`
-	PatchSHA256  string   `json:"patchSha256,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	TaskName     string        `json:"taskName"`
+	RunID        string        `json:"runId,omitempty"`
+	BaseSHA      string        `json:"baseSHA,omitempty"`
+	Driver       string        `json:"driver,omitempty"`
+	Model        string        `json:"model,omitempty"`
+	CodemodOnly  bool          `json:"codemodOnly,omitempty"`
+	ExitCode     int           `json:"exitCode"`
+	VerifyPassed bool          `json:"verifyPassed"`
+	Iterations   int           `json:"iterations"`
+	DurationMS   int64         `json:"durationMs"`
+	DiffBytes    int           `json:"diffBytes"`
+	ChangedFiles []string      `json:"changedFiles,omitempty"`
+	PatchSHA256  string        `json:"patchSha256,omitempty"`
+	Usage        *UsageSummary `json:"usage,omitempty"`
+	Error        string        `json:"error,omitempty"`
 }
 
 // LoadConfigFromEnv parses and validates the agent runner configuration from environment variables.
@@ -110,12 +131,12 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		getenv = os.Getenv
 	}
 
-	taskName := strings.TrimSpace(getenv("DIVERGE_TASK_NAME"))
+	taskName := firstNonEmpty(getenv("DIVERGE_TASK_NAME"), getenv("CONVERGE_RUN_ID"))
 	if taskName == "" {
 		return nil, errors.New("DIVERGE_TASK_NAME is required")
 	}
 
-	objective := strings.TrimSpace(getenv("DIVERGE_OBJECTIVE"))
+	objective := firstNonEmpty(getenv("DIVERGE_OBJECTIVE"), getenv("CONVERGE_COMMAND"))
 	if objective == "" {
 		return nil, errors.New("DIVERGE_OBJECTIVE is required")
 	}
@@ -138,12 +159,16 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 
 	secretsDir := strings.TrimSpace(getenv("DIVERGE_SECRETS_DIR"))
 	tarballURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_TARBALL_URL", "tarball_url")
-	baseSHA := strings.TrimSpace(getenv("DIVERGE_BASE_SHA"))
+	baseSHA := firstNonEmpty(getenv("DIVERGE_BASE_SHA"), getenv("CONVERGE_BASE_SHA"))
 	uploadPatchURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_PATCH_URL", "upload_patch_url")
 	uploadMetaURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_META_URL", "upload_meta_url")
 	outDir := strings.TrimSpace(getenv("DIVERGE_OUT_DIR"))
 	if outDir == "" {
 		outDir = DefaultOutDir
+	}
+	terminationLog := strings.TrimSpace(getenv("DIVERGE_TERMINATION_LOG"))
+	if terminationLog == "" {
+		terminationLog = DefaultTerminationLog
 	}
 
 	repoURL := strings.TrimSpace(getenv("DIVERGE_REPO_URL"))
@@ -239,14 +264,24 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		previewHeaderKey = DefaultPreviewHeaderKey
 	}
 
-	workspaceDir := strings.TrimSpace(getenv("DIVERGE_WORKSPACE_DIR"))
+	workspaceDir := firstNonEmpty(getenv("DIVERGE_WORKSPACE_DIR"), getenv("DIVERGE_WORKSPACE"))
 	if workspaceDir == "" {
 		workspaceDir = DefaultWorkspaceDir
 	}
 
-	model := strings.TrimSpace(getenv("DIVERGE_MODEL"))
-	if model == "" {
+	agentDriver := firstNonEmpty(getenv("DIVERGE_AGENT_DRIVER"), getenv("CONVERGE_DRIVER"))
+	codemodRaw := strings.ToLower(firstNonEmpty(getenv("DIVERGE_CODEMOD_ONLY"), getenv("CONVERGE_CODEMOD_ONLY")))
+	codemodOnly := codemodRaw == "true" || codemodRaw == "1" || codemodRaw == "yes"
+
+	model := firstNonEmpty(getenv("DIVERGE_MODEL"), getenv("CONVERGE_MODEL"))
+	if model == "" && agentDriver == "" {
 		model = DefaultModel
+	}
+
+	egressURL := firstNonEmpty(getenv("DIVERGE_EGRESS_URL"), getenv("CONVERGE_EGRESS_URL"))
+	egressToken := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_EGRESS_TOKEN", "egress_token")
+	if egressToken == "" {
+		egressToken = resolveEnvOrSecretFile(getenv, secretsDir, "CONVERGE_EGRESS_TOKEN", "CONVERGE_EGRESS_TOKEN")
 	}
 
 	tokensPerIteration := DefaultTokensPerIteration
@@ -296,11 +331,16 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		PreviewHeaderKey:    previewHeaderKey,
 		PreviewHeaderValue:  strings.TrimSpace(getenv("DIVERGE_PREVIEW_HEADER_VALUE")),
 		WorkspaceDir:        workspaceDir,
-		AgentCommand:        strings.TrimSpace(getenv("DIVERGE_AGENT_CMD")),
+		AgentCommand:        firstNonEmpty(getenv("DIVERGE_AGENT_CMD"), getenv("CONVERGE_COMMAND")),
+		AgentDriver:         agentDriver,
+		CodemodOnly:         codemodOnly,
+		EgressURL:           egressURL,
+		EgressToken:         egressToken,
+		TerminationLog:      terminationLog,
 		VerifyCommand:       strings.TrimSpace(getenv("DIVERGE_VERIFY_CMD")),
 		Guidance:            strings.TrimSpace(getenv("DIVERGE_GUIDANCE")),
 		Model:               model,
-		RunID:               strings.TrimSpace(getenv("DIVERGE_RUN_ID")),
+		RunID:               firstNonEmpty(getenv("DIVERGE_RUN_ID"), getenv("CONVERGE_RUN_ID")),
 		TokensPerIteration:  tokensPerIteration,
 		CostPerIterationUSD: costPerIterationUSD,
 	}, nil
@@ -361,6 +401,8 @@ type RunResult struct {
 	Committed       bool
 	WorkingBranch   string
 	PRURL           string
+	PatchSHA256     string
+	MetaSHA256      string
 	TotalTokensUsed int64
 	TotalCostUSD    float64
 }
@@ -932,7 +974,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if pushNone {
 		r.logf("downloading baseline tarball from signed URL into %s", r.Config.WorkspaceDir)
 		if err := r.prepareTarballWorkspace(ctx, exec); err != nil {
-			return nil, fmt.Errorf("prepare tarball workspace: %w", err)
+			prepErr := fmt.Errorf("prepare tarball workspace: %w", err)
+			r.recordPushNoneFailure(ctx, 0, startTime, UsageSummary{}, prepErr)
+			return nil, prepErr
 		}
 	} else {
 		r.logf("cloning repository %s (branch %s) into %s", r.Config.RepoURL, r.Config.BaseBranch, r.Config.WorkspaceDir)
@@ -950,6 +994,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		lastTokens  int64
 		lastCost    float64
 		lastFailure string
+		totalUsage  UsageSummary
 	)
 
 	maxIter := r.Config.MaxIterations
@@ -999,11 +1044,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				}
 			}
 			if err != nil {
+				if pushNone {
+					r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, err)
+				}
 				return failedResult(), err
 			}
 		}
 
-		if r.Config.AgentCommand != "" {
+		useDriver := r.Config.AgentDriver != "" && !r.Config.CodemodOnly
+		if useDriver || r.Config.AgentCommand != "" {
 			agentEnv := []string{
 				fmt.Sprintf("DIVERGE_ITERATION=%d", iter),
 				fmt.Sprintf("DIVERGE_OBJECTIVE=%s", r.Config.Objective),
@@ -1015,8 +1064,11 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_MCP_URL=%s", r.Config.MCPURL))
 			}
 			if pushNone {
-				// Shadow any ambient SCM credentials or Git config overrides in subprocess environment.
+				// Shadow any ambient SCM credentials, URLs, or Git config overrides in subprocess environment.
 				agentEnv = append(agentEnv, noPushSanitizedEnv()...)
+				if !r.Config.CodemodOnly {
+					agentEnv = append(agentEnv, driverEgressEnv(r.Config)...)
+				}
 			}
 			if isExternal {
 				agentEnv = append(agentEnv, "DIVERGE_MACAROON_TOKEN=")
@@ -1027,19 +1079,35 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			if r.Config.Guidance != "" {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_GUIDANCE=%s", r.Config.Guidance))
 			}
-			if _, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, "sh", "-c", r.Config.AgentCommand); err != nil {
-				runErr := fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
-				if pushNone {
-					_ = r.uploadBuilderMeta(ctx, BuilderMeta{
-						TaskName:   r.Config.TaskName,
-						BaseSHA:    r.Config.BaseSHA,
-						ExitCode:   1,
-						Iterations: iter,
-						DurationMS: time.Since(startTime).Milliseconds(),
-						Error:      runErr.Error(),
-					})
+
+			if useDriver {
+				prompt := buildDriverPrompt(r.Config.AgentCommand, r.Config.Objective, r.Config.Guidance, lastFailure)
+				argv, drvErr := BuildDriverInvocation(r.Config.AgentDriver, r.Config.Model, prompt)
+				if drvErr != nil {
+					if pushNone {
+						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, drvErr)
+					}
+					return failedResult(), drvErr
 				}
-				return failedResult(), runErr
+				out, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, argv[0], argv[1:]...)
+				if u, parseErr := ParseStreamJSONUsage(strings.NewReader(out)); parseErr == nil {
+					totalUsage.Add(u)
+				}
+				if err != nil {
+					runErr := fmt.Errorf("agent driver %s failed on iteration %d: %w", r.Config.AgentDriver, iter, err)
+					if pushNone {
+						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
+					}
+					return failedResult(), runErr
+				}
+			} else {
+				if _, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, "sh", "-c", r.Config.AgentCommand); err != nil {
+					runErr := fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
+					if pushNone {
+						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
+					}
+					return failedResult(), runErr
+				}
 			}
 		}
 
@@ -1069,15 +1137,28 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 
 		if pushNone {
-			committed, err := r.publishPatchArtifacts(ctx, exec, iter, startTime)
+			committed, patchSHA, metaSHA, err := r.publishPatchArtifacts(ctx, exec, iter, startTime, totalUsage)
 			if err != nil {
+				r.writeTerminationRecord(TerminationRecord{
+					ExitCode:    1,
+					PatchSHA256: patchSHA,
+					MetaSHA256:  metaSHA,
+					Error:       err.Error(),
+				})
 				return failedResult(), err
 			}
+			r.writeTerminationRecord(TerminationRecord{
+				ExitCode:    0,
+				PatchSHA256: patchSHA,
+				MetaSHA256:  metaSHA,
+			})
 			return &RunResult{
 				Succeeded:       true,
 				Iterations:      iter,
 				Committed:       committed,
 				WorkingBranch:   r.Config.WorkingBranch,
+				PatchSHA256:     patchSHA,
+				MetaSHA256:      metaSHA,
 				TotalTokensUsed: lastTokens,
 				TotalCostUSD:    lastCost,
 			}, nil
@@ -1143,15 +1224,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 
 	if pushNone {
-		_ = r.uploadBuilderMeta(ctx, BuilderMeta{
-			TaskName:     r.Config.TaskName,
-			BaseSHA:      r.Config.BaseSHA,
-			ExitCode:     1,
-			VerifyPassed: false,
-			Iterations:   maxIter,
-			DurationMS:   time.Since(startTime).Milliseconds(),
-			Error:        firstNonEmpty(lastFailure, ErrMaxIterationsReached.Error()),
-		})
+		failMsg := firstNonEmpty(lastFailure, ErrMaxIterationsReached.Error())
+		r.recordPushNoneFailure(ctx, maxIter, startTime, totalUsage, errors.New(failMsg))
 	}
 
 	return &RunResult{
@@ -1213,24 +1287,134 @@ func (r *Runner) prepareTarballWorkspace(ctx context.Context, exec CommandExecut
 func noPushSanitizedEnv() []string {
 	env := []string{
 		"DIVERGE_SCM_TOKEN=",
+		"DIVERGE_TARBALL_URL=",
+		"DIVERGE_UPLOAD_PATCH_URL=",
+		"DIVERGE_UPLOAD_META_URL=",
+		"DIVERGE_SECRETS_DIR=",
+		"DIVERGE_EGRESS_TOKEN=",
+		"CONVERGE_EGRESS_TOKEN=",
 		"GITHUB_TOKEN=",
 		"GITLAB_TOKEN=",
+		"OPENAI_API_KEY=",
+		"ANTHROPIC_API_KEY=",
+		"GEMINI_API_KEY=",
+		"GOOGLE_API_KEY=",
+		"HTTP_PROXY=",
+		"HTTPS_PROXY=",
+		"http_proxy=",
+		"https_proxy=",
 		"GIT_CONFIG_COUNT=0",
 		"GIT_CONFIG_PARAMETERS=",
 		"GIT_ASKPASS=",
 		"GIT_SSH_COMMAND=",
 		"GIT_TERMINAL_PROMPT=0",
 	}
+	blockedPrefixes := []string{
+		"GIT_CONFIG_KEY_",
+		"GIT_CONFIG_VALUE_",
+		"AWS_",
+		"GOOGLE_",
+		"GCP_",
+		"GITLAB_",
+		"GITHUB_",
+	}
 	for _, entry := range os.Environ() {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
-		if strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") {
-			env = append(env, key+"=")
+		upper := strings.ToUpper(key)
+		for _, pref := range blockedPrefixes {
+			if strings.HasPrefix(upper, pref) {
+				env = append(env, key+"=")
+				break
+			}
 		}
 	}
 	return env
+}
+
+func egressProxyEndpoint(base, suffix string) string {
+	if base == "" {
+		return ""
+	}
+	if strings.HasSuffix(base, suffix) {
+		return base
+	}
+	return base + suffix
+}
+
+func driverEgressEnv(cfg *Config) []string {
+	if cfg == nil || cfg.CodemodOnly {
+		return nil
+	}
+	var env []string
+	egressBase := strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/")
+	if egressBase != "" {
+		env = append(env, "CONVERGE_EGRESS_URL="+egressBase)
+	}
+	if cfg.EgressToken != "" {
+		env = append(env, "CONVERGE_EGRESS_TOKEN="+cfg.EgressToken)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.AgentDriver)) {
+	case "", "agy":
+		if u := egressProxyEndpoint(egressBase, "/proxy/google"); u != "" {
+			env = append(env, "GOOGLE_GEMINI_BASE_URL="+u)
+		}
+		if cfg.EgressToken != "" {
+			env = append(env, "GEMINI_API_KEY="+cfg.EgressToken)
+		}
+	case "claude":
+		if u := egressProxyEndpoint(egressBase, "/proxy/anthropic"); u != "" {
+			env = append(env, "ANTHROPIC_BASE_URL="+u)
+		}
+		if cfg.EgressToken != "" {
+			env = append(env, "ANTHROPIC_API_KEY="+cfg.EgressToken)
+		}
+	case "opencode":
+		m := strings.ToLower(strings.TrimSpace(cfg.Model))
+		switch {
+		case strings.HasPrefix(m, "anthropic/") || strings.Contains(m, "claude"):
+			if u := egressProxyEndpoint(egressBase, "/proxy/anthropic"); u != "" {
+				env = append(env, "ANTHROPIC_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env, "ANTHROPIC_API_KEY="+cfg.EgressToken)
+			}
+		case strings.HasPrefix(m, "google/") || strings.Contains(m, "gemini"):
+			if u := egressProxyEndpoint(egressBase, "/proxy/google"); u != "" {
+				env = append(env, "GOOGLE_GEMINI_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env,
+					"GEMINI_API_KEY="+cfg.EgressToken,
+					"GOOGLE_GENERATIVE_AI_API_KEY="+cfg.EgressToken,
+				)
+			}
+		default:
+			if u := egressProxyEndpoint(egressBase, "/proxy/openai"); u != "" {
+				env = append(env, "OPENAI_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env, "OPENAI_API_KEY="+cfg.EgressToken)
+			}
+		}
+	}
+	return env
+}
+
+func buildDriverPrompt(agentCmd, objective, guidance, lastFailure string) string {
+	var b strings.Builder
+	b.WriteString(firstNonEmpty(agentCmd, objective))
+	if g := strings.TrimSpace(guidance); g != "" {
+		b.WriteString("\n\nGuidance:\n")
+		b.WriteString(g)
+	}
+	if lf := strings.TrimSpace(lastFailure); lf != "" {
+		b.WriteString("\n\nPrevious verification failure:\n")
+		b.WriteString(lf)
+	}
+	return b.String()
 }
 
 func unpackTarGzSafely(r io.Reader, destDir string) error {
@@ -1302,9 +1486,9 @@ func unpackTarGzSafely(r io.Reader, destDir string) error {
 	return nil
 }
 
-func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor, iter int, startTime time.Time) (bool, error) {
+func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor, iter int, startTime time.Time, totalUsage UsageSummary) (bool, string, string, error) {
 	if _, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "add", "-N", "."); err != nil {
-		return false, fmt.Errorf("git add -N: %w", err)
+		return false, "", "", fmt.Errorf("git add -N: %w", err)
 	}
 	baseRef := r.baselineRef
 	if baseRef == "" {
@@ -1312,11 +1496,11 @@ func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor
 	}
 	patchOut, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", baseRef)
 	if err != nil {
-		return false, fmt.Errorf("git diff: %w", err)
+		return false, "", "", fmt.Errorf("git diff: %w", err)
 	}
 	changedRaw, err := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "diff", "--name-only", "-z", baseRef)
 	if err != nil {
-		return false, fmt.Errorf("git diff --name-only: %w", err)
+		return false, "", "", fmt.Errorf("git diff --name-only: %w", err)
 	}
 	var changedFiles []string
 	for _, entry := range strings.Split(changedRaw, "\x00") {
@@ -1334,18 +1518,27 @@ func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor
 		outDir = DefaultOutDir
 	}
 	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return false, fmt.Errorf("create output dir %q: %w", outDir, err)
+		return false, patchSHA, "", fmt.Errorf("create output dir %q: %w", outDir, err)
 	}
 	if err := os.WriteFile(filepath.Join(outDir, "patch.diff"), patchBytes, 0600); err != nil {
-		return false, fmt.Errorf("write patch.diff: %w", err)
+		return false, patchSHA, "", fmt.Errorf("write patch.diff: %w", err)
 	}
-	if err := r.putSignedURL(ctx, r.Config.UploadPatchURL, patchBytes); err != nil {
-		return false, fmt.Errorf("upload patch.diff: %w", err)
+	if err := r.putSignedURL(ctx, r.Config.UploadPatchURL, "text/x-diff", patchBytes); err != nil {
+		return false, patchSHA, "", fmt.Errorf("upload patch.diff: %w", err)
 	}
 
+	var usagePtr *UsageSummary
+	if !totalUsage.IsZero() {
+		uCopy := totalUsage
+		usagePtr = &uCopy
+	}
 	meta := BuilderMeta{
 		TaskName:     r.Config.TaskName,
+		RunID:        r.Config.RunID,
 		BaseSHA:      r.Config.BaseSHA,
+		Driver:       r.Config.AgentDriver,
+		Model:        r.Config.Model,
+		CodemodOnly:  r.Config.CodemodOnly,
 		ExitCode:     0,
 		VerifyPassed: true,
 		Iterations:   iter,
@@ -1353,18 +1546,51 @@ func (r *Runner) publishPatchArtifacts(ctx context.Context, exec CommandExecutor
 		DiffBytes:    len(patchBytes),
 		ChangedFiles: changedFiles,
 		PatchSHA256:  patchSHA,
+		Usage:        usagePtr,
 	}
-	if err := r.uploadBuilderMeta(ctx, meta); err != nil {
-		return len(patchBytes) > 0, err
+	metaSHA, err := r.uploadBuilderMeta(ctx, meta)
+	if err != nil {
+		return len(patchBytes) > 0, patchSHA, metaSHA, err
 	}
-	return len(patchBytes) > 0, nil
+	return len(patchBytes) > 0, patchSHA, metaSHA, nil
 }
 
-func (r *Runner) uploadBuilderMeta(ctx context.Context, meta BuilderMeta) error {
+func (r *Runner) recordPushNoneFailure(ctx context.Context, iter int, startTime time.Time, totalUsage UsageSummary, err error) {
+	if r == nil || r.Config == nil || err == nil {
+		return
+	}
+	var usagePtr *UsageSummary
+	if !totalUsage.IsZero() {
+		uCopy := totalUsage
+		usagePtr = &uCopy
+	}
+	metaSHA, _ := r.uploadBuilderMeta(ctx, BuilderMeta{
+		TaskName:    r.Config.TaskName,
+		RunID:       r.Config.RunID,
+		BaseSHA:     r.Config.BaseSHA,
+		Driver:      r.Config.AgentDriver,
+		Model:       r.Config.Model,
+		CodemodOnly: r.Config.CodemodOnly,
+		ExitCode:    1,
+		Iterations:  iter,
+		DurationMS:  time.Since(startTime).Milliseconds(),
+		Usage:       usagePtr,
+		Error:       err.Error(),
+	})
+	r.writeTerminationRecord(TerminationRecord{
+		ExitCode:   1,
+		MetaSHA256: metaSHA,
+		Error:      err.Error(),
+	})
+}
+
+func (r *Runner) uploadBuilderMeta(ctx context.Context, meta BuilderMeta) (string, error) {
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal builder_meta.json: %w", err)
+		return "", fmt.Errorf("marshal builder_meta.json: %w", err)
 	}
+	sum := sha256.Sum256(metaBytes)
+	metaSHA := hex.EncodeToString(sum[:])
 	outDir := r.Config.OutDir
 	if outDir == "" {
 		outDir = DefaultOutDir
@@ -1373,18 +1599,39 @@ func (r *Runner) uploadBuilderMeta(ctx context.Context, meta BuilderMeta) error 
 		_ = os.WriteFile(filepath.Join(outDir, "builder_meta.json"), metaBytes, 0600)
 	}
 	if strings.TrimSpace(r.Config.UploadMetaURL) == "" {
-		return nil
+		return metaSHA, nil
 	}
-	if err := r.putSignedURL(ctx, r.Config.UploadMetaURL, metaBytes); err != nil {
-		return fmt.Errorf("upload builder_meta.json: %w", err)
+	if err := r.putSignedURL(ctx, r.Config.UploadMetaURL, "application/json", metaBytes); err != nil {
+		return metaSHA, fmt.Errorf("upload builder_meta.json: %w", err)
 	}
-	return nil
+	return metaSHA, nil
 }
 
-func (r *Runner) putSignedURL(ctx context.Context, signedURL string, data []byte) error {
+func (r *Runner) writeTerminationRecord(rec TerminationRecord) {
+	if r == nil || r.Config == nil {
+		return
+	}
+	termPath := strings.TrimSpace(r.Config.TerminationLog)
+	if termPath == "" {
+		return
+	}
+	if len(rec.Error) > maxTerminationErrorBytes {
+		rec.Error = strings.TrimSpace(rec.Error[:maxTerminationErrorBytes-3]) + "..."
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(termPath, raw, 0600)
+}
+
+func (r *Runner) putSignedURL(ctx context.Context, signedURL, contentType string, data []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("create PUT request: %w", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	req.ContentLength = int64(len(data))
 	resp, err := r.httpClient().Do(req)
@@ -1401,8 +1648,8 @@ func (r *Runner) putSignedURL(ctx context.Context, signedURL string, data []byte
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""

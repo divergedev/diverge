@@ -11,8 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1287,24 +1289,53 @@ func TestAgentTaskReconciler_ProvisioningTimeoutFastFailAndEvents(t *testing.T) 
 			},
 		}
 
-		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+		var metaPatchCalls int
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AgentTask{}).
+			WithObjects(task).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isTask := obj.(*v1alpha1.AgentTask); isTask {
+						metaPatchCalls++
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
 		reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
 		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-clock"}}
 
-		// Pending -> Provisioning records fresh provisioning-since annotation.
+		// Pending -> Provisioning records fresh SandboxProvisioning condition without a metadata Patch.
 		_, err := reconciler.Reconcile(ctx, req)
 		require.NoError(t, err)
 
 		var got v1alpha1.AgentTask
 		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
 		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
-		assert.NotEmpty(t, got.Annotations[annotationProvisioningSince])
+		assert.Empty(t, got.Annotations[annotationProvisioningSince])
+		provCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxProvisioning)
+		require.NotNil(t, provCond)
+		assert.Equal(t, metav1.ConditionTrue, provCond.Status)
+		assert.Equal(t, 0, metaPatchCalls, "Pending -> Provisioning must not issue a metadata Patch")
 
-		// Next reconcile in Provisioning must remain Provisioning (not timed out by 10m CreationTimestamp).
+		// Next reconcile in Provisioning must remain Provisioning (not timed out by 10m CreationTimestamp)
+		// and should transition to Active without any metadata Patch when sandbox becomes Ready.
 		_, err = reconciler.Reconcile(ctx, req)
 		require.NoError(t, err)
 		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
 		assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+
+		prov.phase = "Running"
+		prov.ready = true
+		_, err = reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseActive, got.Status.Phase)
+		activeCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxActive)
+		require.NotNil(t, activeCond)
+		assert.Equal(t, metav1.ConditionTrue, activeCond.Status)
+		assert.Equal(t, 0, metaPatchCalls, "Provisioning -> Active must not issue a metadata Patch")
 	})
 
 	t.Run("startup teardown error retries before committing Failed", func(t *testing.T) {
@@ -1438,4 +1469,163 @@ func TestAgentTaskReconciler_ProvisioningTimeoutFastFailAndEvents(t *testing.T) 
 		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "factory-sandboxes", Name: envObj.Name}, &gotEnv))
 		assert.Equal(t, "true", gotEnv.Annotations[annotationHibernated])
 	})
+}
+
+func TestAgentTaskReconciler_WatchesAndPodMapper(t *testing.T) {
+	ctx := context.Background()
+	r := &AgentTaskReconciler{}
+
+	t.Run("mapSandboxPodToAgentTask skips AgentTask-owned pods", func(t *testing.T) {
+		isCtrl := true
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sb-claim-my-task",
+				Namespace: "factory-sandboxes",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "divergedev.com/v1alpha1",
+					Kind:       "AgentTask",
+					Name:       "my-task",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		assert.Empty(t, r.mapSandboxPodToAgentTask(ctx, pod))
+	})
+
+	t.Run("mapSandboxPodToAgentTask skips unrelated pods", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "other-pod",
+				Namespace: "factory-sandboxes",
+			},
+		}
+		assert.Empty(t, r.mapSandboxPodToAgentTask(ctx, pod))
+		emptySuffix := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sb-claim-",
+				Namespace: "factory-sandboxes",
+			},
+		}
+		assert.Empty(t, r.mapSandboxPodToAgentTask(ctx, emptySuffix))
+	})
+
+	t.Run("mapSandboxPodToAgentTask maps sb-claim pods to AgentTask", func(t *testing.T) {
+		isCtrl := true
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sb-claim-converge-run-123",
+				Namespace: "factory-sandboxes",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "agents.x-k8s.io/v1alpha1",
+					Kind:       "Sandbox",
+					Name:       "sb-claim-converge-run-123",
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		reqs := r.mapSandboxPodToAgentTask(ctx, pod)
+		require.Len(t, reqs, 1)
+		assert.Equal(t, types.NamespacedName{Namespace: "factory-sandboxes", Name: "converge-run-123"}, reqs[0].NamespacedName)
+	})
+
+	t.Run("sandboxClaimCRDAvailable detects registered vs missing CRD", func(t *testing.T) {
+		assert.False(t, sandboxClaimCRDAvailable(nil))
+
+		emptyMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "divergedev.com", Version: "v1alpha1"}})
+		assert.False(t, sandboxClaimCRDAvailable(emptyMapper))
+
+		regMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{sandboxClaimGVK.GroupVersion()})
+		regMapper.Add(sandboxClaimGVK, meta.RESTScopeNamespace)
+		assert.True(t, sandboxClaimCRDAvailable(regMapper))
+	})
+}
+
+func TestAgentTaskReconciler_SuspendDuringProvisioningRefreshesClockOnResume(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	prov := &trackingSuspenderProvider{provisionPending: true, phase: "Pending", ready: false}
+	reg := registry.New[pkgsandbox.SandboxProvider]("test-prov-suspend-resume")
+	reg.Register("pod", registry.Provider[pkgsandbox.SandboxProvider]{
+		Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+		Description: "mock pod provider",
+	})
+
+	staleTime := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "task-prov-suspend-resume",
+			Namespace:  "factory-sandboxes",
+			Finalizers: []string{agentTaskFinalizer},
+			Annotations: map[string]string{
+				annotationProvisioningSince: staleTime.UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Verify provisioning clock refreshes across suspend/resume",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Suspended:         true,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/t.tar.gz",
+				UploadPatchURL: "https://storage.example/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Provider:                   "pod",
+				ProvisioningTimeoutSeconds: 30,
+			},
+		},
+		Status: v1alpha1.AgentTaskStatus{
+			Phase:          v1alpha1.AgentTaskPhaseProvisioning,
+			SandboxPodName: "pod-1",
+			Conditions: []metav1.Condition{{
+				Type:               conditionSandboxProvisioning,
+				Status:             metav1.ConditionTrue,
+				Reason:             "ProvisioningStarted",
+				LastTransitionTime: staleTime,
+			}},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+	reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-suspend-resume"}}
+
+	// 1. Suspend while Provisioning -> transitions to Paused and flips SandboxProvisioning to False.
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var got v1alpha1.AgentTask
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhasePaused, got.Status.Phase)
+	assert.Empty(t, got.Status.SandboxPodName)
+	provCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxProvisioning)
+	require.NotNil(t, provCond)
+	assert.Equal(t, metav1.ConditionFalse, provCond.Status)
+
+	// 2. Unsuspend -> clears stale provisioning-since annotation and moves back to Pending.
+	got.Spec.Suspended = false
+	require.NoError(t, fakeClient.Update(ctx, &got))
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhasePending, got.Status.Phase)
+	assert.Empty(t, got.Annotations[annotationProvisioningSince])
+
+	// 3. Re-provision -> refreshes SandboxProvisioning=True clock so next Provisioning reconcile does NOT timeout.
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+	refreshedCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxProvisioning)
+	require.NotNil(t, refreshedCond)
+	assert.Equal(t, metav1.ConditionTrue, refreshedCond.Status)
+	assert.True(t, refreshedCond.LastTransitionTime.After(staleTime.Time))
+
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
 }

@@ -48,6 +48,25 @@ func restoreReconcilerStatus(task *v1alpha1.AgentTask, saved *v1alpha1.AgentTask
 	if saved.SandboxIP != "" {
 		task.Status.SandboxIP = saved.SandboxIP
 	}
+	if saved.StartedAt != nil && task.Status.StartedAt == nil {
+		task.Status.StartedAt = saved.StartedAt.DeepCopy()
+	}
+	if saved.ExitCode != nil && task.Status.ExitCode == nil {
+		ec := *saved.ExitCode
+		task.Status.ExitCode = &ec
+	}
+	if saved.TerminationReason != "" && task.Status.TerminationReason == "" {
+		task.Status.TerminationReason = saved.TerminationReason
+	}
+	if saved.Artifacts != nil && task.Status.Artifacts == nil {
+		task.Status.Artifacts = saved.Artifacts.DeepCopy()
+	}
+	if saved.CompletionTime != nil && task.Status.CompletionTime == nil {
+		task.Status.CompletionTime = saved.CompletionTime.DeepCopy()
+	}
+	if saved.ObservedGeneration != 0 && task.Status.ObservedGeneration == 0 {
+		task.Status.ObservedGeneration = saved.ObservedGeneration
+	}
 	if saved.PreviewEnvironmentName != "" {
 		task.Status.PreviewEnvironmentName = saved.PreviewEnvironmentName
 	}

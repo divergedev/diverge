@@ -10,14 +10,21 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/events"
@@ -27,10 +34,18 @@ import (
 )
 
 const (
-	agentTaskFinalizer          = "divergedev.com/agenttask-finalizer"
-	annotationActiveSince       = "divergedev.com/active-since"
-	annotationProvisioningSince = "divergedev.com/provisioning-since"
+	agentTaskFinalizer           = "divergedev.com/agenttask-finalizer"
+	annotationActiveSince        = "divergedev.com/active-since"
+	annotationProvisioningSince  = "divergedev.com/provisioning-since"
+	conditionSandboxProvisioning = "SandboxProvisioning"
+	conditionSandboxActive       = "SandboxActive"
 )
+
+var sandboxClaimGVK = schema.GroupVersionKind{
+	Group:   "extensions.agents.x-k8s.io",
+	Version: "v1beta1",
+	Kind:    "SandboxClaim",
+}
 
 func parseTaskTimestampAnnotation(task *v1alpha1.AgentTask, key string) (time.Time, bool) {
 	if task == nil || task.Annotations == nil {
@@ -51,6 +66,9 @@ func activeStartTime(task *v1alpha1.AgentTask) time.Time {
 	if task == nil {
 		return time.Time{}
 	}
+	if cond := meta.FindStatusCondition(task.Status.Conditions, conditionSandboxActive); cond != nil && cond.Status == metav1.ConditionTrue && !cond.LastTransitionTime.IsZero() {
+		return cond.LastTransitionTime.Time
+	}
 	return task.CreationTimestamp.Time
 }
 
@@ -61,24 +79,25 @@ func provisioningStartTime(task *v1alpha1.AgentTask) time.Time {
 	if task == nil {
 		return time.Time{}
 	}
+	if cond := meta.FindStatusCondition(task.Status.Conditions, conditionSandboxProvisioning); cond != nil && !cond.LastTransitionTime.IsZero() {
+		return cond.LastTransitionTime.Time
+	}
 	return task.CreationTimestamp.Time
 }
 
-func (r *AgentTaskReconciler) setTaskTimestampAnnotation(ctx context.Context, task *v1alpha1.AgentTask, key, val string) error {
-	if task == nil || (task.Annotations != nil && task.Annotations[key] == val) {
-		return nil
+func setLifecycleCondition(conditions *[]metav1.Condition, cond metav1.Condition, forceRefresh bool) {
+	if conditions == nil {
+		return
 	}
-	metaPatch := client.MergeFrom(task.DeepCopy())
-	if task.Annotations == nil {
-		task.Annotations = make(map[string]string)
+	meta.SetStatusCondition(conditions, cond)
+	if forceRefresh {
+		for i := range *conditions {
+			if (*conditions)[i].Type == cond.Type {
+				(*conditions)[i].LastTransitionTime = cond.LastTransitionTime
+				break
+			}
+		}
 	}
-	task.Annotations[key] = val
-	savedStatus := task.Status.DeepCopy()
-	if err := r.Patch(ctx, task, metaPatch); err != nil {
-		return err
-	}
-	restoreReconcilerStatus(task, savedStatus)
-	return nil
 }
 
 // TaskNotifier notifies external observers when an AgentTask changes phases.
@@ -270,6 +289,25 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			if task.Spec.Sandbox.Provider == "pod" || task.Spec.Sandbox.Provider == "k8s-pod" {
 				task.Status.SandboxPodName = ""
 			}
+			now := metav1.Now()
+			if oldPhase == v1alpha1.AgentTaskPhaseProvisioning {
+				setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+					Type:               conditionSandboxProvisioning,
+					Status:             metav1.ConditionFalse,
+					Reason:             "Suspended",
+					Message:            task.Status.Message,
+					ObservedGeneration: task.Generation,
+					LastTransitionTime: now,
+				}, false)
+			}
+			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+				Type:               conditionSandboxActive,
+				Status:             metav1.ConditionFalse,
+				Reason:             "Suspended",
+				Message:            task.Status.Message,
+				ObservedGeneration: task.Generation,
+				LastTransitionTime: now,
+			}, false)
 			if err := r.Status().Patch(ctx, task, patch); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -356,15 +394,25 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.reconcileLinkedPreviewEnvironment(ctx, task); err != nil {
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
-		nowStr := time.Now().UTC().Format(time.RFC3339)
+		now := metav1.Now()
 		if res.Ready {
-			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, nowStr); err != nil {
-				logger.Error(err, "Failed to record active-since timestamp")
-			}
+			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+				Type:               conditionSandboxActive,
+				Status:             metav1.ConditionTrue,
+				Reason:             "SandboxReady",
+				Message:            "Sandbox provisioned and active",
+				ObservedGeneration: task.Generation,
+				LastTransitionTime: now,
+			}, true)
 		} else {
-			if err := r.setTaskTimestampAnnotation(ctx, task, annotationProvisioningSince, nowStr); err != nil {
-				logger.Error(err, "Failed to record provisioning-since timestamp")
-			}
+			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+				Type:               conditionSandboxProvisioning,
+				Status:             metav1.ConditionTrue,
+				Reason:             "ProvisioningStarted",
+				Message:            fmt.Sprintf("Provisioned sandbox %s", res.ClaimName),
+				ObservedGeneration: task.Generation,
+				LastTransitionTime: now,
+			}, true)
 		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 
@@ -442,19 +490,26 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
 		if sbStatus.Ready && oldPhase != v1alpha1.AgentTaskPhaseActive {
-			if err := r.setTaskTimestampAnnotation(ctx, task, annotationActiveSince, time.Now().UTC().Format(time.RFC3339)); err != nil {
-				logger.Error(err, "Failed to record active-since timestamp")
-			}
+			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+				Type:               conditionSandboxActive,
+				Status:             metav1.ConditionTrue,
+				Reason:             "SandboxReady",
+				Message:            "Sandbox active and ready",
+				ObservedGeneration: task.Generation,
+				LastTransitionTime: metav1.Now(),
+			}, false)
 		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
-		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
 		if sbStatus.Ready {
 			task.Status.Phase = v1alpha1.AgentTaskPhaseActive
 			task.Status.Message = "Sandbox active and ready"
 		}
 
-		if err := r.Status().Patch(ctx, task, patch); err != nil {
-			return ctrl.Result{}, err
+		if !equality.Semantic.DeepEqual(baseTask.Status, task.Status) {
+			patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
+			if err := r.Status().Patch(ctx, task, patch); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		if task.Status.Phase == v1alpha1.AgentTaskPhaseActive && oldPhase != v1alpha1.AgentTaskPhaseActive {
 			r.recordEvent(task, corev1.EventTypeNormal, "SandboxActive", "Sandbox active and ready")
@@ -519,6 +574,14 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			if task.Spec.Sandbox.Provider == "pod" || task.Spec.Sandbox.Provider == "k8s-pod" {
 				task.Status.SandboxPodName = ""
 			}
+			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+				Type:               conditionSandboxActive,
+				Status:             metav1.ConditionFalse,
+				Reason:             "LimitExceeded",
+				Message:            reason,
+				ObservedGeneration: task.Generation,
+				LastTransitionTime: metav1.Now(),
+			}, false)
 			if err := r.Status().Patch(ctx, task, patch); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -549,9 +612,10 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			logger.Error(err, "Failed to reconcile linked preview environment")
 		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
-		patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
-
-		_ = r.Status().Patch(ctx, task, patch)
+		if !equality.Semantic.DeepEqual(baseTask.Status, task.Status) {
+			patch := client.MergeFromWithOptions(baseTask, client.MergeFromWithOptimisticLock{})
+			_ = r.Status().Patch(ctx, task, patch)
+		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 
 	case v1alpha1.AgentTaskPhasePaused:
@@ -562,13 +626,10 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				}
 				return ctrl.Result{}, nil
 			}
-			if task.Spec.Sandbox.TimeoutSeconds > 0 && !task.CreationTimestamp.IsZero() &&
-				time.Since(task.CreationTimestamp.Time) > time.Duration(task.Spec.Sandbox.TimeoutSeconds)*time.Second {
+			if task.Annotations != nil && (task.Annotations[annotationActiveSince] != "" || task.Annotations[annotationProvisioningSince] != "") {
 				metaPatch := client.MergeFrom(task.DeepCopy())
-				if task.Annotations == nil {
-					task.Annotations = make(map[string]string)
-				}
-				task.Annotations[annotationActiveSince] = time.Now().UTC().Format(time.RFC3339)
+				delete(task.Annotations, annotationActiveSince)
+				delete(task.Annotations, annotationProvisioningSince)
 				savedStatus := task.Status.DeepCopy()
 				if err := r.Patch(ctx, task, metaPatch); err != nil {
 					return ctrl.Result{}, err
@@ -599,6 +660,14 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				}
 				task.Status.Phase = v1alpha1.AgentTaskPhaseActive
 				task.Status.Message = "Task resumed and active"
+				setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+					Type:               conditionSandboxActive,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Resumed",
+					Message:            "Task resumed and active",
+					ObservedGeneration: task.Generation,
+					LastTransitionTime: metav1.Now(),
+				}, true)
 			} else {
 				task.Status.Phase = v1alpha1.AgentTaskPhasePending
 				task.Status.Message = "Task resumed, awaiting provisioning"
@@ -963,6 +1032,39 @@ func (r *AgentTaskReconciler) recordEvent(task *v1alpha1.AgentTask, eventType, r
 	r.Recorder.Event(task, eventType, reason, msg)
 }
 
+func sandboxClaimCRDAvailable(mapper meta.RESTMapper) bool {
+	if mapper == nil {
+		return false
+	}
+	_, err := mapper.RESTMapping(sandboxClaimGVK.GroupKind(), sandboxClaimGVK.Version)
+	return err == nil
+}
+
+func (r *AgentTaskReconciler) mapSandboxPodToAgentTask(_ context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod == nil {
+		return nil
+	}
+	for _, ref := range pod.OwnerReferences {
+		if ref.Controller != nil && *ref.Controller && ref.Kind == "AgentTask" {
+			return nil
+		}
+	}
+	if !strings.HasPrefix(pod.Name, "sb-claim-") {
+		return nil
+	}
+	taskName := strings.TrimPrefix(pod.Name, "sb-claim-")
+	if taskName == "" {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{
+			Namespace: pod.Namespace,
+			Name:      taskName,
+		},
+	}}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Clientset == nil && mgr.GetConfig() != nil {
@@ -970,9 +1072,17 @@ func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Clientset = cs
 		}
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.AgentTask{}).
 		Owns(&corev1.Pod{}).
 		Owns(&v1alpha1.Environment{}).
-		Complete(r)
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapSandboxPodToAgentTask))
+	if sandboxClaimCRDAvailable(mgr.GetRESTMapper()) {
+		claim := &unstructured.Unstructured{}
+		claim.SetGroupVersionKind(sandboxClaimGVK)
+		b = b.Owns(claim)
+	} else {
+		mgr.GetLogger().WithName("agenttask-setup").Info("SandboxClaim CRD not registered; skipping direct SandboxClaim watch", "gvk", sandboxClaimGVK.String())
+	}
+	return b.Complete(r)
 }
