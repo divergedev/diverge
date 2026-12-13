@@ -1629,3 +1629,121 @@ func TestAgentTaskReconciler_SuspendDuringProvisioningRefreshesClockOnResume(t *
 	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
 	assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
 }
+
+func newConflictTestReconciler(task *v1alpha1.AgentTask, funcs interceptor.Funcs) (*AgentTaskReconciler, *trackingTaskNotifier, ctrl.Request) {
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	prov := &trackingSuspenderProvider{provisionPending: true, phase: "Running", ready: true}
+	reg := registry.New[pkgsandbox.SandboxProvider]("test-conflict-" + task.Name)
+	reg.Register("pod", registry.Provider[pkgsandbox.SandboxProvider]{
+		Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+		Description: "mock pod provider",
+	})
+
+	notifier := &trackingTaskNotifier{}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.AgentTask{}).
+		WithObjects(task).
+		WithInterceptorFuncs(funcs).
+		Build()
+
+	reconciler := &AgentTaskReconciler{
+		Client:          fakeClient,
+		Scheme:          scheme,
+		SandboxRegistry: reg,
+		Notifier:        notifier,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: task.Namespace, Name: task.Name}}
+	return reconciler, notifier, req
+}
+
+func newConflictTestTask(name string, phase v1alpha1.AgentTaskPhase, withFinalizer bool) *v1alpha1.AgentTask {
+	var finalizers []string
+	if withFinalizer {
+		finalizers = []string{agentTaskFinalizer}
+	}
+	return &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       name,
+			Namespace:  "factory-sandboxes",
+			Finalizers: finalizers,
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective: "Verify conflict handling",
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/t.tar.gz",
+				UploadPatchURL: "https://storage.example/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{Provider: "pod"},
+		},
+		Status: v1alpha1.AgentTaskStatus{
+			Phase: phase,
+		},
+	}
+}
+
+func newTaskConflictErr(name string) error {
+	return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("agenttasks").GroupResource(), name, errors.New("the object has been modified"))
+}
+
+func TestAgentTaskReconciler_StatusPatchConflictRequeuesCleanly(t *testing.T) {
+	ctx := context.Background()
+	task := newConflictTestTask("task-status-conflict", v1alpha1.AgentTaskPhasePending, true)
+	reconciler, notifier, req := newConflictTestReconciler(task, interceptor.Funcs{
+		SubResourcePatch: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+			return newTaskConflictErr(obj.GetName())
+		},
+	})
+
+	res, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, conflictRequeueDelay, res.RequeueAfter)
+	assert.Empty(t, notifier.transitions)
+}
+
+func TestAgentTaskReconciler_FinalizerUpdateConflictRequeuesCleanly(t *testing.T) {
+	ctx := context.Background()
+	task := newConflictTestTask("task-finalizer-conflict", "", false)
+	reconciler, _, req := newConflictTestReconciler(task, interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			return newTaskConflictErr(obj.GetName())
+		},
+	})
+
+	res, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, conflictRequeueDelay, res.RequeueAfter)
+}
+
+func TestAgentTaskReconciler_ActiveStatusPatchConflictRequeuesCleanly(t *testing.T) {
+	ctx := context.Background()
+	task := newConflictTestTask("task-active-conflict", v1alpha1.AgentTaskPhaseActive, true)
+	reconciler, _, req := newConflictTestReconciler(task, interceptor.Funcs{
+		SubResourcePatch: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+			return newTaskConflictErr(obj.GetName())
+		},
+	})
+
+	res, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, conflictRequeueDelay, res.RequeueAfter)
+}
+
+func TestAgentTaskReconciler_NonConflictStatusPatchErrorPropagates(t *testing.T) {
+	ctx := context.Background()
+	task := newConflictTestTask("task-non-conflict-error", v1alpha1.AgentTaskPhasePending, true)
+	reconciler, _, req := newConflictTestReconciler(task, interceptor.Funcs{
+		SubResourcePatch: func(_ context.Context, _ client.Client, _ string, _ client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+			return apierrors.NewInternalError(errors.New("apiserver unavailable"))
+		},
+	})
+
+	res, err := reconciler.Reconcile(ctx, req)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsInternalError(err))
+	assert.True(t, res.IsZero())
+}
