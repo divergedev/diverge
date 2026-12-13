@@ -40,6 +40,7 @@ func TestParseStreamJSONUsage(t *testing.T) {
 		"{malformed json",
 		`{"type":"assistant","usage":{"input_tokens":40,"output_tokens":10,"cache_read_tokens":20,"total_tokens":50}}`,
 		`{"type":"ping"}`,
+		`{"type":"result","result":"done","usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`,
 		`{"type":"result","result":{"usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":2,"total_tokens":17}}}`,
 	}, "\n")
 
@@ -47,7 +48,7 @@ func TestParseStreamJSONUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseStreamJSONUsage() error = %v", err)
 	}
-	if sum.Turns != 2 || sum.InputTokens != 50 || sum.OutputTokens != 15 || sum.ThinkingTokens != 2 || sum.CacheReadTokens != 20 || sum.TotalTokens != 67 {
+	if sum.Turns != 3 || sum.InputTokens != 55 || sum.OutputTokens != 18 || sum.ThinkingTokens != 2 || sum.CacheReadTokens != 20 || sum.TotalTokens != 75 {
 		t.Fatalf("unexpected ParseStreamJSONUsage sum: %+v", sum)
 	}
 }
@@ -66,7 +67,7 @@ func TestBuildDriverInvocation_ArgsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDriverInvocation(claude) error = %v", err)
 	}
-	wantClaude := []string{"claude", "-p", "--model", "claude-sonnet-4", "--output-format", "stream-json", "--dangerously-skip-permissions", "fix test"}
+	wantClaude := []string{"claude", "-p", "--verbose", "--model", "claude-sonnet-4", "--output-format", "stream-json", "--dangerously-skip-permissions", "fix test"}
 	if !slices.Equal(claudeArgs, wantClaude) {
 		t.Fatalf("claudeArgs = %v, want %v", claudeArgs, wantClaude)
 	}

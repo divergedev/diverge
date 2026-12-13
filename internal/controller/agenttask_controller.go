@@ -289,13 +289,24 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			if task.Spec.Sandbox.Provider == "pod" || task.Spec.Sandbox.Provider == "k8s-pod" {
 				task.Status.SandboxPodName = ""
 			}
+			now := metav1.Now()
+			if oldPhase == v1alpha1.AgentTaskPhaseProvisioning {
+				setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+					Type:               conditionSandboxProvisioning,
+					Status:             metav1.ConditionFalse,
+					Reason:             "Suspended",
+					Message:            task.Status.Message,
+					ObservedGeneration: task.Generation,
+					LastTransitionTime: now,
+				}, false)
+			}
 			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
 				Type:               conditionSandboxActive,
 				Status:             metav1.ConditionFalse,
 				Reason:             "Suspended",
 				Message:            task.Status.Message,
 				ObservedGeneration: task.Generation,
-				LastTransitionTime: metav1.Now(),
+				LastTransitionTime: now,
 			}, false)
 			if err := r.Status().Patch(ctx, task, patch); err != nil {
 				return ctrl.Result{}, err
@@ -392,7 +403,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				Message:            "Sandbox provisioned and active",
 				ObservedGeneration: task.Generation,
 				LastTransitionTime: now,
-			}, false)
+			}, true)
 		} else {
 			setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
 				Type:               conditionSandboxProvisioning,
@@ -401,7 +412,7 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				Message:            fmt.Sprintf("Provisioned sandbox %s", res.ClaimName),
 				ObservedGeneration: task.Generation,
 				LastTransitionTime: now,
-			}, false)
+			}, true)
 		}
 		baseTask.ObjectMeta = *task.ObjectMeta.DeepCopy()
 
@@ -615,9 +626,10 @@ func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				}
 				return ctrl.Result{}, nil
 			}
-			if task.Annotations != nil && task.Annotations[annotationActiveSince] != "" {
+			if task.Annotations != nil && (task.Annotations[annotationActiveSince] != "" || task.Annotations[annotationProvisioningSince] != "") {
 				metaPatch := client.MergeFrom(task.DeepCopy())
 				delete(task.Annotations, annotationActiveSince)
+				delete(task.Annotations, annotationProvisioningSince)
 				savedStatus := task.Status.DeepCopy()
 				if err := r.Patch(ctx, task, metaPatch); err != nil {
 					return ctrl.Result{}, err

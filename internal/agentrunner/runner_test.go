@@ -1707,14 +1707,15 @@ func TestRunner_TerminationLogAndUnifiedDrivers(t *testing.T) {
 			}
 		}
 
-		// CONVERGE_* compatibility + CodemodOnly behavior + missing model fail-closed check when driver is set.
+		// CONVERGE_* compatibility + CodemodOnly behavior + trimming + opencode egress + missing model fail-closed check.
 		env := map[string]string{
-			"CONVERGE_RUN_ID":          "conv-123",
-			"CONVERGE_COMMAND":         "gofmt -w .",
-			"CONVERGE_DRIVER":          "claude",
-			"CONVERGE_MODEL":           "claude-sonnet-4",
+			"CONVERGE_RUN_ID":          " conv-123 ",
+			"CONVERGE_COMMAND":         " gofmt -w . ",
+			"CONVERGE_DRIVER":          " claude ",
+			"CONVERGE_MODEL":           " claude-sonnet-4 ",
+			"DIVERGE_WORKSPACE":        " /tmp/ws ",
 			"CONVERGE_CODEMOD_ONLY":    "true",
-			"CONVERGE_BASE_SHA":        "deadbeef",
+			"CONVERGE_BASE_SHA":        " deadbeef ",
 			"DIVERGE_PUSH_MODE":        "none",
 			"DIVERGE_TARBALL_URL":      "https://storage.example/base.tar.gz",
 			"DIVERGE_UPLOAD_PATCH_URL": "https://storage.example/patch.diff",
@@ -1726,11 +1727,33 @@ func TestRunner_TerminationLogAndUnifiedDrivers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadConfigFromEnv with CONVERGE_* fallbacks failed: %v", err)
 		}
-		if cfg.TaskName != "conv-123" || cfg.AgentDriver != "claude" || !cfg.CodemodOnly || cfg.BaseSHA != "deadbeef" || cfg.TerminationLog != "/tmp/custom-term-log" {
+		if cfg.TaskName != "conv-123" || cfg.AgentDriver != "claude" || cfg.Model != "claude-sonnet-4" || cfg.WorkspaceDir != "/tmp/ws" || !cfg.CodemodOnly || cfg.BaseSHA != "deadbeef" || cfg.TerminationLog != "/tmp/custom-term-log" {
 			t.Fatalf("unexpected loaded CONVERGE_* config: %+v", cfg)
 		}
 		if egress := driverEgressEnv(cfg); len(egress) != 0 {
 			t.Fatalf("expected CodemodOnly=true to produce zero egress env vars, got %v", egress)
+		}
+
+		// Verify OpenCode egress env routing by model provider prefix.
+		for _, tc := range []struct {
+			model     string
+			wantKey   string
+			wantProxy string
+		}{
+			{"openai/o3", "OPENAI_API_KEY=tok", "OPENAI_BASE_URL=https://egress.internal:8091/proxy/openai"},
+			{"anthropic/claude-sonnet-4", "ANTHROPIC_API_KEY=tok", "ANTHROPIC_BASE_URL=https://egress.internal:8091/proxy/anthropic"},
+			{"google/gemini-2.5-pro", "GEMINI_API_KEY=tok", "GOOGLE_GEMINI_BASE_URL=https://egress.internal:8091/proxy/google"},
+		} {
+			ocCfg := &Config{
+				AgentDriver: "opencode",
+				Model:       tc.model,
+				EgressURL:   "https://egress.internal:8091",
+				EgressToken: "tok",
+			}
+			got := strings.Join(driverEgressEnv(ocCfg), "\n")
+			if !strings.Contains(got, tc.wantKey) || !strings.Contains(got, tc.wantProxy) {
+				t.Fatalf("opencode model %q egress env missing %q or %q:\n%s", tc.model, tc.wantKey, tc.wantProxy, got)
+			}
 		}
 
 		// When AgentDriver is set with empty model, LoadConfigFromEnv must keep Model empty so BuildDriverInvocation fails closed.

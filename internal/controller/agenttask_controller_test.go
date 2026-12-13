@@ -1539,3 +1539,93 @@ func TestAgentTaskReconciler_WatchesAndPodMapper(t *testing.T) {
 		assert.True(t, sandboxClaimCRDAvailable(regMapper))
 	})
 }
+
+func TestAgentTaskReconciler_SuspendDuringProvisioningRefreshesClockOnResume(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	prov := &trackingSuspenderProvider{provisionPending: true, phase: "Pending", ready: false}
+	reg := registry.New[pkgsandbox.SandboxProvider]("test-prov-suspend-resume")
+	reg.Register("pod", registry.Provider[pkgsandbox.SandboxProvider]{
+		Create:      func(_ registry.Deps) (pkgsandbox.SandboxProvider, error) { return prov, nil },
+		Description: "mock pod provider",
+	})
+
+	staleTime := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "task-prov-suspend-resume",
+			Namespace:  "factory-sandboxes",
+			Finalizers: []string{agentTaskFinalizer},
+			Annotations: map[string]string{
+				annotationProvisioningSince: staleTime.UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective:         "Verify provisioning clock refreshes across suspend/resume",
+			OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+			Suspended:         true,
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode:       v1alpha1.AgentTaskPushModeNone,
+				TarballURL:     "https://storage.example/t.tar.gz",
+				UploadPatchURL: "https://storage.example/p.diff",
+			},
+			Sandbox: v1alpha1.AgentTaskSandbox{
+				Provider:                   "pod",
+				ProvisioningTimeoutSeconds: 30,
+			},
+		},
+		Status: v1alpha1.AgentTaskStatus{
+			Phase:          v1alpha1.AgentTaskPhaseProvisioning,
+			SandboxPodName: "pod-1",
+			Conditions: []metav1.Condition{{
+				Type:               conditionSandboxProvisioning,
+				Status:             metav1.ConditionTrue,
+				Reason:             "ProvisioningStarted",
+				LastTransitionTime: staleTime,
+			}},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AgentTask{}).WithObjects(task).Build()
+	reconciler := &AgentTaskReconciler{Client: fakeClient, Scheme: scheme, SandboxRegistry: reg}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "factory-sandboxes", Name: "task-prov-suspend-resume"}}
+
+	// 1. Suspend while Provisioning -> transitions to Paused and flips SandboxProvisioning to False.
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var got v1alpha1.AgentTask
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhasePaused, got.Status.Phase)
+	assert.Empty(t, got.Status.SandboxPodName)
+	provCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxProvisioning)
+	require.NotNil(t, provCond)
+	assert.Equal(t, metav1.ConditionFalse, provCond.Status)
+
+	// 2. Unsuspend -> clears stale provisioning-since annotation and moves back to Pending.
+	got.Spec.Suspended = false
+	require.NoError(t, fakeClient.Update(ctx, &got))
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhasePending, got.Status.Phase)
+	assert.Empty(t, got.Annotations[annotationProvisioningSince])
+
+	// 3. Re-provision -> refreshes SandboxProvisioning=True clock so next Provisioning reconcile does NOT timeout.
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+	refreshedCond := meta.FindStatusCondition(got.Status.Conditions, conditionSandboxProvisioning)
+	require.NotNil(t, refreshedCond)
+	assert.Equal(t, metav1.ConditionTrue, refreshedCond.Status)
+	assert.True(t, refreshedCond.LastTransitionTime.After(staleTime.Time))
+
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &got))
+	assert.Equal(t, v1alpha1.AgentTaskPhaseProvisioning, got.Status.Phase)
+}

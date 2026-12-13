@@ -54,9 +54,7 @@ type streamUsagePayload struct {
 type streamJSONEnvelope struct {
 	Type   string              `json:"type"`
 	Usage  *streamUsagePayload `json:"usage"`
-	Result *struct {
-		Usage *streamUsagePayload `json:"usage"`
-	} `json:"result"`
+	Result json.RawMessage     `json:"result"`
 }
 
 // ParseStreamJSONUsage scans stream-json NDJSON lines and aggregates all emitted usage blocks.
@@ -74,8 +72,16 @@ func ParseStreamJSONUsage(r io.Reader) (UsageSummary, error) {
 			continue
 		}
 		u := env.Usage
-		if u == nil && env.Result != nil {
-			u = env.Result.Usage
+		if u == nil {
+			rawRes := bytes.TrimSpace(env.Result)
+			if bytes.HasPrefix(rawRes, []byte("{")) {
+				var nested struct {
+					Usage *streamUsagePayload `json:"usage"`
+				}
+				if err := json.Unmarshal(rawRes, &nested); err == nil {
+					u = nested.Usage
+				}
+			}
 		}
 		if u == nil {
 			continue
@@ -120,6 +126,7 @@ func BuildDriverInvocation(driverName, model, prompt string) ([]string, error) {
 		return []string{
 			"claude",
 			"-p",
+			"--verbose",
 			"--model", m,
 			"--output-format", "stream-json",
 			"--dangerously-skip-permissions",

@@ -1334,6 +1334,16 @@ func noPushSanitizedEnv() []string {
 	return env
 }
 
+func egressProxyEndpoint(base, suffix string) string {
+	if base == "" {
+		return ""
+	}
+	if strings.HasSuffix(base, suffix) {
+		return base
+	}
+	return base + suffix
+}
+
 func driverEgressEnv(cfg *Config) []string {
 	if cfg == nil || cfg.CodemodOnly {
 		return nil
@@ -1348,26 +1358,46 @@ func driverEgressEnv(cfg *Config) []string {
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.AgentDriver)) {
 	case "", "agy":
-		if egressBase != "" {
-			geminiURL := egressBase
-			if !strings.HasSuffix(geminiURL, "/proxy/google") {
-				geminiURL += "/proxy/google"
-			}
-			env = append(env, "GOOGLE_GEMINI_BASE_URL="+geminiURL)
+		if u := egressProxyEndpoint(egressBase, "/proxy/google"); u != "" {
+			env = append(env, "GOOGLE_GEMINI_BASE_URL="+u)
 		}
 		if cfg.EgressToken != "" {
 			env = append(env, "GEMINI_API_KEY="+cfg.EgressToken)
 		}
 	case "claude":
-		if egressBase != "" {
-			anthropicURL := egressBase
-			if !strings.HasSuffix(anthropicURL, "/proxy/anthropic") {
-				anthropicURL += "/proxy/anthropic"
-			}
-			env = append(env, "ANTHROPIC_BASE_URL="+anthropicURL)
+		if u := egressProxyEndpoint(egressBase, "/proxy/anthropic"); u != "" {
+			env = append(env, "ANTHROPIC_BASE_URL="+u)
 		}
 		if cfg.EgressToken != "" {
 			env = append(env, "ANTHROPIC_API_KEY="+cfg.EgressToken)
+		}
+	case "opencode":
+		m := strings.ToLower(strings.TrimSpace(cfg.Model))
+		switch {
+		case strings.HasPrefix(m, "anthropic/") || strings.Contains(m, "claude"):
+			if u := egressProxyEndpoint(egressBase, "/proxy/anthropic"); u != "" {
+				env = append(env, "ANTHROPIC_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env, "ANTHROPIC_API_KEY="+cfg.EgressToken)
+			}
+		case strings.HasPrefix(m, "google/") || strings.Contains(m, "gemini"):
+			if u := egressProxyEndpoint(egressBase, "/proxy/google"); u != "" {
+				env = append(env, "GOOGLE_GEMINI_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env,
+					"GEMINI_API_KEY="+cfg.EgressToken,
+					"GOOGLE_GENERATIVE_AI_API_KEY="+cfg.EgressToken,
+				)
+			}
+		default:
+			if u := egressProxyEndpoint(egressBase, "/proxy/openai"); u != "" {
+				env = append(env, "OPENAI_BASE_URL="+u)
+			}
+			if cfg.EgressToken != "" {
+				env = append(env, "OPENAI_API_KEY="+cfg.EgressToken)
+			}
 		}
 	}
 	return env
@@ -1618,8 +1648,8 @@ func (r *Runner) putSignedURL(ctx context.Context, signedURL, contentType string
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
