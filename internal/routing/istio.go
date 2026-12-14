@@ -79,10 +79,7 @@ func (r *IstioRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment) 
 	}
 
 	policyName := fmt.Sprintf("diverge-dev-%s", env.Name)
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	u := &unstructured.Unstructured{}
 	u.SetAPIVersion("security.istio.io/v1")
@@ -180,10 +177,7 @@ func (r *IstioRouter) Teardown(ctx context.Context, env *v1alpha1.Environment) e
 	defer cancel()
 	logger := log.FromContext(ctx).WithName("istio-router")
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	selector := labels.SelectorFromSet(map[string]string{
 		"divergedev.com/environment": env.Name,

@@ -940,10 +940,7 @@ func (r *EnvironmentReconciler) ensureDatabaseEnvSecret(ctx context.Context, env
 
 	secretName := internaldb.EnvSecretName(env.Name)
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1081,10 +1078,7 @@ func (r *EnvironmentReconciler) readSharedGroupDatabaseDSN(ctx context.Context, 
 	if targetClient == nil {
 		return "", "", false, fmt.Errorf("target cluster client unavailable for shared database lookup")
 	}
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 	var sec corev1.Secret
 	secretName := strings.TrimSpace(env.Spec.Database.ConnectionRef)
 	if secretName != "" {

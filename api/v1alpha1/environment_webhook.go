@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -182,6 +183,42 @@ func ValidateEnvironment(env *Environment) field.ErrorList {
 					specPath.Child("serviceConfig", "endpoint"),
 					env.Spec.ServiceConfig.Endpoint,
 					err.Error(),
+				))
+			}
+		}
+		if env.Spec.ServiceConfig.CloneBaseline {
+			clonePath := specPath.Child("serviceConfig", "cloneBaseline")
+			cloneNS := strings.TrimSpace(env.Spec.ServiceConfig.Namespace)
+			if cloneNS == "" {
+				allErrs = append(allErrs, field.Required(
+					specPath.Child("serviceConfig", "namespace"),
+					"namespace is required when cloneBaseline is true",
+				))
+			} else if errs := validation.IsDNS1123Label(cloneNS); len(errs) > 0 {
+				allErrs = append(allErrs, field.Invalid(
+					specPath.Child("serviceConfig", "namespace"),
+					env.Spec.ServiceConfig.Namespace,
+					fmt.Sprintf("must be a valid DNS-1123 label: %s", strings.Join(errs, "; ")),
+				))
+			}
+			if strings.TrimSpace(env.Spec.ServiceConfig.ServiceName) == "" {
+				allErrs = append(allErrs, field.Required(
+					specPath.Child("serviceConfig", "serviceName"),
+					"serviceName is required when cloneBaseline is true",
+				))
+			}
+			if env.Spec.ServiceConfig.Tunnel || strings.TrimSpace(env.Spec.ServiceConfig.Endpoint) != "" {
+				allErrs = append(allErrs, field.Invalid(
+					clonePath,
+					true,
+					"cloneBaseline cannot be combined with tunnel or endpoint",
+				))
+			}
+			if env.Spec.Deploy.Namespace == "create" {
+				allErrs = append(allErrs, field.Invalid(
+					clonePath,
+					true,
+					"cloneBaseline deploys into spec.serviceConfig.namespace and cannot be combined with deploy.namespace=\"create\"",
 				))
 			}
 		}

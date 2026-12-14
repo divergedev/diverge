@@ -148,26 +148,26 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 		}
 
 		// Delete auto-provisioned database env Secret (after workloads have terminated)
-		targetNS := env.Namespace
-		if env.Spec.Deploy.Namespace == "create" {
-			targetNS = env.PreviewNamespace()
-		}
+		targetNS := env.WorkloadNamespace()
 		if !skipRemoteTargetCleanup && targetClient != nil && deployerStatusErr == nil {
-			for _, dbSecretName := range []string{
-				database.EnvSecretName(env.Name),
-				database.GroupEnvSecretName(env.Name),
-			} {
-				dbSecret := &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      dbSecretName,
-						Namespace: targetNS,
-					},
+			hasDB := env.Spec.Database.Mode != "" || env.Status.DatabaseProvider != "" || env.Status.DatabaseStatus != ""
+			if env.Spec.ServiceConfig == nil || !env.Spec.ServiceConfig.CloneBaseline || hasDB {
+				for _, dbSecretName := range []string{
+					database.EnvSecretName(env.Name),
+					database.GroupEnvSecretName(env.Name),
+				} {
+					dbSecret := &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      dbSecretName,
+							Namespace: targetNS,
+						},
+					}
+					delSecCtx, cancelDelSec := context.WithTimeout(ctx, 15*time.Second)
+					if err := targetClient.Delete(delSecCtx, dbSecret); err != nil && !apierrors.IsNotFound(err) {
+						errs = append(errs, fmt.Errorf("failed to delete database env secret: %w", err))
+					}
+					cancelDelSec()
 				}
-				delSecCtx, cancelDelSec := context.WithTimeout(ctx, 15*time.Second)
-				if err := targetClient.Delete(delSecCtx, dbSecret); err != nil && !apierrors.IsNotFound(err) {
-					errs = append(errs, fmt.Errorf("failed to delete database env secret: %w", err))
-				}
-				cancelDelSec()
 			}
 
 			// On remote spoke clusters in "same" namespace mode, OwnerReferences are omitted, so also clean up any banner ConfigMap.

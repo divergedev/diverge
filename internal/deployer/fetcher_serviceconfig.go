@@ -6,10 +6,17 @@ import (
 	"sort"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/database"
+	"github.com/divergedev/diverge/internal/multicluster"
 	"github.com/divergedev/diverge/pkg/features"
 )
 
@@ -17,7 +24,9 @@ import (
 // from the ServicePreviewConfig on the Environment CR. This is used for
 // multi-repo preview mode where we deploy a single preview pod based on
 // the .diverge.yaml configuration rather than fetching pre-rendered manifests.
-type ServiceConfigFetcher struct{}
+type ServiceConfigFetcher struct {
+	Client client.Client
+}
 
 var _ ManifestFetcher = (*ServiceConfigFetcher)(nil)
 
@@ -35,6 +44,9 @@ func (f *ServiceConfigFetcher) Fetch(ctx context.Context, env *v1alpha1.Environm
 	}
 	if cfg.Image == "" {
 		return nil, fmt.Errorf("serviceConfig.image is required")
+	}
+	if cfg.CloneBaseline {
+		return f.fetchCloneBaseline(ctx, env, cfg)
 	}
 
 	previewName := v1alpha1.ServiceConfigServiceName(env.Name, cfg.ServiceName)
@@ -341,4 +353,392 @@ func resolveDBSecretWithContext(ctx context.Context, env *v1alpha1.Environment) 
 
 func sanitizeDBEnvSecretName(raw, hashInput string, maxLength int) string {
 	return database.SanitizeK8sSecretName(raw, hashInput, maxLength)
+}
+
+func (f *ServiceConfigFetcher) resolveCloneClient(ctx context.Context) (client.Client, error) {
+	if pinned, ok := multicluster.TargetFromContext(ctx); ok && pinned != nil && pinned.Client != nil {
+		return pinned.Client, nil
+	}
+	if f != nil && f.Client != nil {
+		return f.Client, nil
+	}
+	return nil, fmt.Errorf("kubernetes client is required when serviceConfig.cloneBaseline is true")
+}
+
+func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1alpha1.Environment, cfg *v1alpha1.ServicePreviewConfig) ([]unstructured.Unstructured, error) {
+	baselineNS := strings.TrimSpace(cfg.Namespace)
+	if baselineNS == "" {
+		return nil, fmt.Errorf("serviceConfig.namespace is required when serviceConfig.cloneBaseline is true")
+	}
+	c, err := f.resolveCloneClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	baselineDep, err := findBaselineDeployment(ctx, c, baselineNS, cfg.ServiceName)
+	if err != nil {
+		return nil, err
+	}
+
+	previewName := v1alpha1.ServiceConfigServiceName(env.Name, cfg.ServiceName)
+	previewID := env.Name
+
+	template := *baselineDep.Spec.Template.DeepCopy()
+	if len(template.Spec.Containers) == 0 {
+		return nil, fmt.Errorf("baseline deployment %s/%s has no containers", baselineNS, baselineDep.Name)
+	}
+
+	// Strip all baseline pod labels so the baseline Kubernetes Service selector
+	// never routes baseline traffic to cloned preview pods.
+	template.Labels = map[string]string{
+		"app":                        previewName,
+		"divergedev.com/service":     cfg.ServiceName,
+		"divergedev.com/role":        "preview",
+		"divergedev.com/preview-id":  previewID,
+		"divergedev.com/environment": env.Name,
+	}
+
+	annos := make(map[string]string, len(baselineDep.Spec.Template.Annotations)+2)
+	for k, v := range baselineDep.Spec.Template.Annotations {
+		annos[k] = v
+	}
+	if fp := strings.TrimSpace(env.Annotations["divergedev.com/baseline-fingerprint"]); fp != "" {
+		annos["divergedev.com/baseline-fingerprint"] = fp
+	}
+	if rev := strings.TrimSpace(env.Annotations[database.AnnotationDBCredentialRevision]); rev != "" {
+		annos[database.AnnotationDBCredentialRevision] = rev
+	}
+	if len(annos) > 0 {
+		template.Annotations = annos
+	} else {
+		template.Annotations = nil
+	}
+
+	target := selectTargetContainer(template.Spec.Containers, cfg.ServiceName, cfg.Port)
+	target.Image = cfg.Image
+	if pullPolicy := strings.TrimSpace(cfg.ImagePullPolicy); pullPolicy != "" {
+		target.ImagePullPolicy = corev1.PullPolicy(pullPolicy)
+	}
+
+	dbSecretName := resolveDBSecretWithContext(ctx, env)
+	target.Env = mergeCloneContainerEnv(target.Env, env, cfg, previewID, dbSecretName)
+
+	if dbSecretName != "" && !hasEnvFromSecret(target.EnvFrom, dbSecretName) {
+		target.EnvFrom = append(target.EnvFrom, corev1.EnvFromSource{
+			SecretRef: &corev1.SecretEnvSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: dbSecretName},
+			},
+		})
+	}
+
+	if env.Spec.Features != nil {
+		cmName := features.ConfigMapName(env.Name)
+		upsertVolumeMount(target, corev1.VolumeMount{
+			Name:      "diverge-features",
+			MountPath: "/etc/diverge/flags",
+			ReadOnly:  true,
+		})
+		upsertConfigMapVolume(&template.Spec, "diverge-features", cmName)
+	}
+
+	if cfg.Resources != nil {
+		if err := applyResourceOverride(&target.Resources, cfg.Resources); err != nil {
+			return nil, fmt.Errorf("invalid serviceConfig.resources: %w", err)
+		}
+	}
+
+	templateMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&template)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert cloned pod template: %w", err)
+	}
+	if metaMap, ok := templateMap["metadata"].(map[string]interface{}); ok {
+		delete(metaMap, "creationTimestamp")
+	}
+
+	replicas := int64(1)
+	if strings.EqualFold(strings.TrimSpace(env.Annotations["divergedev.com/hibernated"]), "true") {
+		replicas = 0
+	}
+
+	deploy := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":      previewName,
+				"namespace": baselineNS,
+				"labels": map[string]interface{}{
+					"app":                        previewName,
+					"divergedev.com/service":     cfg.ServiceName,
+					"divergedev.com/role":        "preview",
+					"divergedev.com/preview-id":  previewID,
+					"divergedev.com/environment": env.Name,
+					"divergedev.com/managed-by":  "diverge",
+				},
+			},
+			"spec": map[string]interface{}{
+				"replicas": replicas,
+				"selector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{
+						"app":                       previewName,
+						"divergedev.com/preview-id": previewID,
+					},
+				},
+				"template": templateMap,
+			},
+		},
+	}
+
+	svc := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"metadata": map[string]interface{}{
+				"name":      previewName,
+				"namespace": baselineNS,
+				"labels": map[string]interface{}{
+					"divergedev.com/role":        "preview",
+					"divergedev.com/preview-id":  previewID,
+					"divergedev.com/environment": env.Name,
+					"divergedev.com/managed-by":  "diverge",
+				},
+			},
+			"spec": map[string]interface{}{
+				"selector": map[string]interface{}{
+					"app":                       previewName,
+					"divergedev.com/preview-id": previewID,
+				},
+				"ports": []interface{}{
+					map[string]interface{}{
+						"port":       int64(cfg.Port),
+						"targetPort": int64(cfg.Port),
+					},
+				},
+			},
+		},
+	}
+
+	return []unstructured.Unstructured{deploy, svc}, nil
+}
+
+func isPreviewDeployment(dep *appsv1.Deployment) bool {
+	if dep == nil {
+		return false
+	}
+	return dep.Labels["divergedev.com/role"] == "preview" || dep.Labels["divergedev.com/environment"] != ""
+}
+
+func findBaselineDeployment(ctx context.Context, c client.Client, baselineNS, serviceName string) (*appsv1.Deployment, error) {
+	var dep appsv1.Deployment
+	err := c.Get(ctx, client.ObjectKey{Namespace: baselineNS, Name: serviceName}, &dep)
+	if err == nil {
+		if !isPreviewDeployment(&dep) {
+			return &dep, nil
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to get baseline deployment %s/%s: %w", baselineNS, serviceName, err)
+	}
+
+	var list appsv1.DeploymentList
+	if listErr := c.List(ctx, &list, client.InNamespace(baselineNS)); listErr != nil {
+		return nil, fmt.Errorf("failed to list deployments in baseline namespace %q: %w", baselineNS, listErr)
+	}
+
+	labelKeys := []string{"divergedev.com/service", "app.kubernetes.io/name", "app"}
+	for _, key := range labelKeys {
+		var matches []appsv1.Deployment
+		for i := range list.Items {
+			cand := &list.Items[i]
+			if isPreviewDeployment(cand) {
+				continue
+			}
+			if cand.Labels[key] == serviceName {
+				matches = append(matches, *cand)
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		sort.Slice(matches, func(i, j int) bool {
+			return matches[i].Name < matches[j].Name
+		})
+		if len(matches) > 1 {
+			names := make([]string, len(matches))
+			for i := range matches {
+				names[i] = matches[i].Name
+			}
+			return nil, fmt.Errorf("multiple baseline deployments matched %s=%q in namespace %q: %s",
+				key, serviceName, baselineNS, strings.Join(names, ", "))
+		}
+		return &matches[0], nil
+	}
+
+	return nil, fmt.Errorf("baseline deployment for service %q not found in namespace %q", serviceName, baselineNS)
+}
+
+func selectTargetContainer(containers []corev1.Container, serviceName string, port int32) *corev1.Container {
+	for i := range containers {
+		if containers[i].Name == serviceName {
+			return &containers[i]
+		}
+	}
+	if len(containers) == 1 {
+		return &containers[0]
+	}
+	if port > 0 {
+		for i := range containers {
+			for _, p := range containers[i].Ports {
+				if p.ContainerPort == port {
+					return &containers[i]
+				}
+			}
+		}
+	}
+	return &containers[0]
+}
+
+func upsertContainerEnvVar(envVars []corev1.EnvVar, entry corev1.EnvVar) []corev1.EnvVar {
+	for i := range envVars {
+		if envVars[i].Name == entry.Name {
+			envVars[i] = entry
+			return envVars
+		}
+	}
+	return append(envVars, entry)
+}
+
+func mergeCloneContainerEnv(
+	baseline []corev1.EnvVar,
+	env *v1alpha1.Environment,
+	cfg *v1alpha1.ServicePreviewConfig,
+	previewID, dbSecretName string,
+) []corev1.EnvVar {
+	out := append([]corev1.EnvVar(nil), baseline...)
+	out = upsertContainerEnvVar(out, corev1.EnvVar{
+		Name:  "APP_VERSION",
+		Value: previewID,
+	})
+	for _, e := range cfg.Env {
+		out = upsertContainerEnvVar(out, corev1.EnvVar{
+			Name:  e.Name,
+			Value: e.Value,
+		})
+	}
+	if dbSecretName != "" && cfg.DatabaseEnvKey != "" {
+		out = upsertContainerEnvVar(out, corev1.EnvVar{
+			Name: cfg.DatabaseEnvKey,
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: dbSecretName},
+					Key:                  "DATABASE_URL",
+				},
+			},
+		})
+	}
+	if env.Spec.Features != nil {
+		cmName := features.ConfigMapName(env.Name)
+		out = upsertContainerEnvVar(out, corev1.EnvVar{
+			Name:  "DIVERGE_FEATURE_CONFIGMAP",
+			Value: cmName,
+		})
+		out = upsertContainerEnvVar(out, corev1.EnvVar{
+			Name:  "FLAGD_FLAG_PATH",
+			Value: "/etc/diverge/flags/flags.json",
+		})
+	}
+	if len(env.Status.FeatureEnvVars) > 0 {
+		keys := make([]string, 0, len(env.Status.FeatureEnvVars))
+		for k := range env.Status.FeatureEnvVars {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = upsertContainerEnvVar(out, corev1.EnvVar{
+				Name:  k,
+				Value: env.Status.FeatureEnvVars[k],
+			})
+		}
+	}
+	if len(env.Status.AsyncEnvVars) > 0 {
+		keys := make([]string, 0, len(env.Status.AsyncEnvVars))
+		for k := range env.Status.AsyncEnvVars {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = upsertContainerEnvVar(out, corev1.EnvVar{
+				Name:  k,
+				Value: env.Status.AsyncEnvVars[k],
+			})
+		}
+	}
+	return out
+}
+
+func hasEnvFromSecret(envFrom []corev1.EnvFromSource, secretName string) bool {
+	for _, ef := range envFrom {
+		if ef.SecretRef != nil && ef.SecretRef.Name == secretName {
+			return true
+		}
+	}
+	return false
+}
+
+func upsertVolumeMount(c *corev1.Container, mount corev1.VolumeMount) {
+	for i := range c.VolumeMounts {
+		if c.VolumeMounts[i].Name == mount.Name {
+			c.VolumeMounts[i] = mount
+			return
+		}
+	}
+	c.VolumeMounts = append(c.VolumeMounts, mount)
+}
+
+func upsertConfigMapVolume(podSpec *corev1.PodSpec, volumeName, configMapName string) {
+	vol := corev1.Volume{
+		Name: volumeName,
+		VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
+			},
+		},
+	}
+	for i := range podSpec.Volumes {
+		if podSpec.Volumes[i].Name == volumeName {
+			podSpec.Volumes[i] = vol
+			return
+		}
+	}
+	podSpec.Volumes = append(podSpec.Volumes, vol)
+}
+
+func applyResourceOverride(dst *corev1.ResourceRequirements, override *v1alpha1.ResourceOverride) error {
+	setQty := func(list *corev1.ResourceList, key corev1.ResourceName, raw string) error {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil
+		}
+		q, err := resource.ParseQuantity(raw)
+		if err != nil {
+			return fmt.Errorf("%s %q: %w", key, raw, err)
+		}
+		if *list == nil {
+			*list = corev1.ResourceList{}
+		}
+		(*list)[key] = q
+		return nil
+	}
+	if err := setQty(&dst.Requests, corev1.ResourceCPU, override.CPURequest); err != nil {
+		return err
+	}
+	if err := setQty(&dst.Requests, corev1.ResourceMemory, override.MemoryRequest); err != nil {
+		return err
+	}
+	if err := setQty(&dst.Limits, corev1.ResourceCPU, override.CPULimit); err != nil {
+		return err
+	}
+	if err := setQty(&dst.Limits, corev1.ResourceMemory, override.MemoryLimit); err != nil {
+		return err
+	}
+	return nil
 }

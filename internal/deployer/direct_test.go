@@ -983,3 +983,77 @@ func TestDirectDeployer_Teardown_LeastPrivilegeOptionalKindForbiddenAndExactSecr
 	require.Error(t, errFetch)
 	assert.Contains(t, errFetch.Error(), "failed to fetch manifests for remote teardown")
 }
+
+func TestDirectDeployer_CloneBaseline_DeployStatusTeardownPreservesBaseline(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme()
+
+	baselineDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "directory-service",
+			Namespace: "directory-service",
+			Labels:    map[string]string{"app": "directory-service"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "directory-service"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "directory-service"}},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: "directory-service",
+					Containers: []corev1.Container{
+						{Name: "directory-service", Image: "harbor.example.com/apps/directory-service:v1"},
+					},
+				},
+			},
+		},
+	}
+	baselineSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "directory-service",
+			Namespace: "directory-service",
+			Labels:    map[string]string{"app": "directory-service"},
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "directory-service"},
+			Ports:    []corev1.ServicePort{{Port: 8080}},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baselineDep, baselineSvc).Build()
+	fetcher := &ServiceConfigFetcher{Client: c}
+	d := NewDirectDeployer(c, fetcher)
+
+	env := testEnv("mr-99", "diverge-previews", "same")
+	env.Spec.ServiceConfig = &v1alpha1.ServicePreviewConfig{
+		CloneBaseline: true,
+		ServiceName:   "directory-service",
+		Namespace:     "directory-service",
+		Port:          8080,
+		Image:         "harbor.example.com/previews/directory-service:abc123",
+	}
+
+	require.NoError(t, d.Deploy(ctx, env))
+
+	// Preview Deployment and Service live in cfg.Namespace with NO cross-namespace OwnerReference.
+	var gotDep appsv1.Deployment
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &gotDep))
+	assert.Empty(t, gotDep.OwnerReferences)
+	assert.Equal(t, "harbor.example.com/previews/directory-service:abc123", gotDep.Spec.Template.Spec.Containers[0].Image)
+
+	var gotSvc corev1.Service
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &gotSvc))
+	assert.Empty(t, gotSvc.OwnerReferences)
+
+	statuses, err := d.Status(ctx, env)
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	assert.Equal(t, "mr-99-directory-service", statuses[0].Name)
+	assert.Equal(t, "directory-service", statuses[0].Service)
+
+	// Teardown deletes ONLY preview objects and preserves baseline Deployment/Service.
+	require.NoError(t, d.Teardown(ctx, env))
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &appsv1.Deployment{})))
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &corev1.Service{})))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "directory-service", Namespace: "directory-service"}, &appsv1.Deployment{}))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "directory-service", Namespace: "directory-service"}, &corev1.Service{}))
+}

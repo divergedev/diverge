@@ -183,6 +183,7 @@ message ServicePreviewConfig {
   string endpoint = 12;
   ResourceOverride resources = 13;
   KEDASpec keda = 14;
+  bool clone_baseline = 15;
 }
 
 message EnvironmentSpec {

@@ -154,12 +154,18 @@ func (r *GatewayRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment
 		if cfg := env.Spec.ServiceConfig; cfg != nil && cfg.ServiceName != "" {
 			meshRouteName := fmt.Sprintf("%s-%s-mesh", env.Name, svc)
 			meshParentRef := "Service/" + cfg.ServiceName
+			meshNS := ns
+			if cfg.CloneBaseline {
+				if cloneNS := strings.TrimSpace(cfg.Namespace); cloneNS != "" {
+					meshNS = cloneNS
+				}
+			}
 			if protocol == "grpc" {
-				if err := r.reconcileGRPCRoute(ctx, env, meshRouteName, svc, ns, meshParentRef, headerKey, headerValue, backendPort); err != nil {
+				if err := r.reconcileGRPCRoute(ctx, env, meshRouteName, svc, meshNS, meshParentRef, headerKey, headerValue, backendPort); err != nil {
 					return err
 				}
 			} else {
-				if err := r.reconcileHTTPRoute(ctx, env, meshRouteName, svc, ns, meshParentRef, headerKey, headerValue, backendPort); err != nil {
+				if err := r.reconcileHTTPRoute(ctx, env, meshRouteName, svc, meshNS, meshParentRef, headerKey, headerValue, backendPort); err != nil {
 					return err
 				}
 			}
@@ -1013,41 +1019,51 @@ func (r *GatewayRouter) Teardown(ctx context.Context, env *v1alpha1.Environment)
 		addCertNS(gwNS)
 	}
 
-	// Delete HTTPRoutes
-	var httpRouteList unstructured.UnstructuredList
-	httpRouteList.SetAPIVersion("gateway.networking.k8s.io/v1")
-	httpRouteList.SetKind("HTTPRouteList")
-
-	if err := r.Client.List(ctx, &httpRouteList,
-		client.InNamespace(ns),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		return fmt.Errorf("failed to list HTTPRoutes for environment %s: %w", env.Name, err)
+	backendNS := r.backendNamespace(env, ns)
+	routeNamespaces := []string{ns}
+	if backendNS != "" && backendNS != ns && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
+		routeNamespaces = append(routeNamespaces, backendNS)
 	}
 
-	for i := range httpRouteList.Items {
-		addCertNS(extractParentRefNamespace(&httpRouteList.Items[i]))
-		if err := r.Client.Delete(ctx, &httpRouteList.Items[i]); err != nil {
-			if client.IgnoreNotFound(err) != nil {
-				return fmt.Errorf("failed to delete HTTPRoute %s: %w", httpRouteList.Items[i].GetName(), err)
-			}
+	// Delete HTTPRoutes
+	for _, routeNS := range routeNamespaces {
+		var httpRouteList unstructured.UnstructuredList
+		httpRouteList.SetAPIVersion("gateway.networking.k8s.io/v1")
+		httpRouteList.SetKind("HTTPRouteList")
+
+		if err := r.Client.List(ctx, &httpRouteList,
+			client.InNamespace(routeNS),
+			client.MatchingLabelsSelector{Selector: selector},
+		); err != nil {
+			return fmt.Errorf("failed to list HTTPRoutes for environment %s: %w", env.Name, err)
 		}
-		deleted++
+
+		for i := range httpRouteList.Items {
+			addCertNS(extractParentRefNamespace(&httpRouteList.Items[i]))
+			if err := r.Client.Delete(ctx, &httpRouteList.Items[i]); err != nil {
+				if client.IgnoreNotFound(err) != nil {
+					return fmt.Errorf("failed to delete HTTPRoute %s: %w", httpRouteList.Items[i].GetName(), err)
+				}
+			}
+			deleted++
+		}
 	}
 
 	// Delete GRPCRoutes
-	var grpcRouteList unstructured.UnstructuredList
-	grpcRouteList.SetAPIVersion("gateway.networking.k8s.io/v1")
-	grpcRouteList.SetKind("GRPCRouteList")
+	for _, routeNS := range routeNamespaces {
+		var grpcRouteList unstructured.UnstructuredList
+		grpcRouteList.SetAPIVersion("gateway.networking.k8s.io/v1")
+		grpcRouteList.SetKind("GRPCRouteList")
 
-	if err := r.Client.List(ctx, &grpcRouteList,
-		client.InNamespace(ns),
-		client.MatchingLabelsSelector{Selector: selector},
-	); err != nil {
-		if !meta.IsNoMatchError(err) {
+		if err := r.Client.List(ctx, &grpcRouteList,
+			client.InNamespace(routeNS),
+			client.MatchingLabelsSelector{Selector: selector},
+		); err != nil {
+			if meta.IsNoMatchError(err) {
+				break
+			}
 			return fmt.Errorf("listing GRPCRoutes: %w", err)
 		}
-	} else {
 		for i := range grpcRouteList.Items {
 			addCertNS(extractParentRefNamespace(&grpcRouteList.Items[i]))
 			if err := r.Client.Delete(ctx, &grpcRouteList.Items[i]); err != nil {
@@ -1059,12 +1075,10 @@ func (r *GatewayRouter) Teardown(ctx context.Context, env *v1alpha1.Environment)
 		}
 	}
 
-	// Delete ReferenceGrants in route namespace and preview namespace (if distinct)
+	// Delete ReferenceGrants in route namespace and backend namespace (if distinct)
 	grantNamespaces := []string{ns}
-	if env.Spec.Deploy.Namespace == "create" {
-		if previewNS := env.PreviewNamespace(); previewNS != "" && previewNS != ns {
-			grantNamespaces = append(grantNamespaces, previewNS)
-		}
+	if backendNS != "" && backendNS != ns {
+		grantNamespaces = append(grantNamespaces, backendNS)
 	}
 	for _, grantNS := range grantNamespaces {
 		var grantList unstructured.UnstructuredList
@@ -1268,6 +1282,11 @@ func (r *GatewayRouter) namespace(env *v1alpha1.Environment) string {
 
 // backendNamespace returns the namespace where the preview Service is deployed.
 func (r *GatewayRouter) backendNamespace(env *v1alpha1.Environment, routeNS string) string {
+	if env != nil && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
+		if cloneNS := strings.TrimSpace(env.Spec.ServiceConfig.Namespace); cloneNS != "" {
+			return cloneNS
+		}
+	}
 	if env.Spec.Deploy.Namespace == "create" {
 		return env.PreviewNamespace()
 	}

@@ -148,10 +148,7 @@ func (d *DirectDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) 
 		return fmt.Errorf("failed to resolve target cluster: %w", err)
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	logger.Info("Deploying manifests", "count", len(objects), "namespace", targetNS, "remoteCluster", isRemote)
 
@@ -307,10 +304,7 @@ func (d *DirectDeployer) Teardown(ctx context.Context, env *v1alpha1.Environment
 		return nil
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	deployedByKind, fetchErr := d.fetchedObjectsByKind(ctx, env, targetNS)
 	if isRemote && env.Spec.Deploy.Namespace != "create" && fetchErr != nil {
@@ -678,10 +672,7 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 		return nil, fmt.Errorf("failed to resolve target cluster for status: %w", err)
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	selector := labels.SelectorFromSet(map[string]string{
 		"divergedev.com/environment": env.Name,

@@ -70,9 +70,9 @@ func runLogs(app *App, cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	podNs := app.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		podNs = env.PreviewNamespace()
+	podNs := env.WorkloadNamespace()
+	if podNs == "" {
+		podNs = app.Namespace
 	}
 
 	pods, err := clientset.CoreV1().Pods(podNs).List(ctx, metav1.ListOptions{

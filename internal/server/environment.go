@@ -709,8 +709,8 @@ func (s *EnvironmentService) StreamLogs(ctx context.Context, req *connect.Reques
 	// Hook Jobs run on the hub in msg.Namespace (except PreviewGroup postdeploy Jobs on remote children).
 	// Apply PreviewNamespace() and spoke cluster lookup only where the target pods actually run.
 	if getErr := s.client.Get(ctx, client.ObjectKey{Name: msg.EnvironmentName, Namespace: msg.Namespace}, &envCRD); getErr == nil {
-		if msg.HookType == "" && envCRD.Spec.Deploy.Namespace == "create" {
-			podNamespace = envCRD.PreviewNamespace()
+		if msg.HookType == "" {
+			podNamespace = envCRD.WorkloadNamespace()
 		}
 		if (msg.HookType == "" || msg.HookType == "postdeploy") && multicluster.IsRemoteEnv(&envCRD) {
 			if msg.HookType == "postdeploy" && envCRD.Spec.Deploy.Namespace == "create" {

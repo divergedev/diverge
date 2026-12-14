@@ -220,3 +220,39 @@ func TestPreviewImage(t *testing.T) {
 		})
 	}
 }
+
+func TestParseDotDivergeConfig_CloneBaseline(t *testing.T) {
+	// editorconfig-checker-disable
+	cfg, err := ParseDotDivergeConfig([]byte(`
+apiVersion: divergedev.com/v1alpha1
+kind: ServicePreview
+metadata:
+  name: directory-service
+spec:
+  serviceName: directory-service
+  namespace: directory-service
+  port: 8080
+  cloneBaseline: true
+  image:
+    repository: harbor.example.com/previews/directory-service
+`))
+	// editorconfig-checker-enable
+	require.NoError(t, err)
+	assert.True(t, cfg.Spec.CloneBaseline)
+	spc := cfg.ToServicePreviewConfig("harbor.example.com/previews/directory-service:abc123def456")
+	assert.True(t, spc.CloneBaseline)
+	assert.Equal(t, "directory-service", spc.Namespace)
+
+	// editorconfig-checker-disable
+	_, err = ParseDotDivergeConfig([]byte(`
+apiVersion: divergedev.com/v1alpha1
+kind: ServicePreview
+metadata:
+  name: directory-service
+spec:
+  serviceName: directory-service
+  cloneBaseline: true
+`))
+	// editorconfig-checker-enable
+	require.ErrorContains(t, err, "spec.namespace is required when spec.cloneBaseline is true")
+}

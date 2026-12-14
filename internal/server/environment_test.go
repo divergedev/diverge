@@ -511,4 +511,41 @@ func TestStreamLogs_PreviewNamespaceAuthzHookRoutingAndFollowClient(t *testing.T
 	}
 	require.Error(t, err)
 	assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+
+	// 5. cloneBaseline resolves service pod namespace to spec.serviceConfig.namespace.
+	cloneEnv := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-clone", Namespace: "diverge-previews"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Source: v1alpha1.EnvironmentSource{Provider: "gitlab", Branch: "feat/clone"},
+			Deploy: v1alpha1.EnvironmentDeploy{Namespace: "same"},
+			ServiceConfig: &v1alpha1.ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "directory-service",
+				Port:          8080,
+			},
+		},
+	}
+	clonePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pr-clone-directory-service-abc",
+			Namespace: "directory-service",
+			Labels: map[string]string{
+				"divergedev.com/environment": "pr-clone",
+				"divergedev.com/service":     "directory-service",
+			},
+		},
+	}
+	require.NoError(t, hubClient.Create(ctx, cloneEnv))
+	require.NoError(t, hubClient.Create(ctx, clonePod))
+
+	currentUser.Store(&auth.UserInfo{Username: "dev"})
+	cloneStream, err := rpcClient.StreamLogs(ctx, connect.NewRequest(&pb.StreamLogsRequest{
+		EnvironmentName: "pr-clone",
+		Namespace:       "diverge-previews",
+	}))
+	require.NoError(t, err)
+	require.True(t, cloneStream.Receive(), "expected cloneBaseline pod log line, err=%v", cloneStream.Err())
+	assert.Equal(t, "pr-clone-directory-service-abc", cloneStream.Msg().PodName)
+	_ = cloneStream.Close()
 }
