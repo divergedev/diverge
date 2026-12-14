@@ -45,4 +45,7 @@ func TestMetricsRegistrationAndUsage(t *testing.T) {
 
 	SweeperReapedTotal.WithLabelValues("ttl_expired").Inc()
 	assert.Equal(t, float64(1), testutil.ToFloat64(SweeperReapedTotal.WithLabelValues("ttl_expired")))
+
+	SweeperExpiryWarningsTotal.WithLabelValues("ttl").Inc()
+	assert.Equal(t, float64(1), testutil.ToFloat64(SweeperExpiryWarningsTotal.WithLabelValues("ttl")))
 }

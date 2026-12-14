@@ -25,17 +25,22 @@ const (
 	defaultSweepInterval      = 15 * time.Minute
 	defaultSCMMaxReqPerSweep  = 30
 	notFoundConfirmationCount = 2
+
+	// AnnotationExpiryWarnedFor records the UTC RFC3339 deadline already warned about on an Environment.
+	AnnotationExpiryWarnedFor = "divergedev.com/expiry-warned-for"
 )
 
 // LifecycleSweeper is a leader-elected background runnable that serves as:
 //   - a backstop for Clocks 2, 3, and 4 (TTL/MaxLifetime, DeleteAfterHibernated, FailedTTL)
 //   - Clock 5: polling upstream GitLab/GitHub PR/MR states to reap orphaned Environments and PreviewGroups
-//   - stuck-terminating and hibernated-duration gauge publisher
+//   - pre-expiry MR/PR warning comments and stuck-terminating / hibernated-duration gauges
 type LifecycleSweeper struct {
 	Client                 client.Client
 	Recorder               *events.Recorder
 	ChangeChecker          notifier.SCMChangeChecker
+	CommentPoster          notifier.SCMCommentPoster
 	Interval               time.Duration
+	ExpiryWarningWindow    time.Duration
 	EnvLifecycle           EnvironmentLifecycleConfig
 	PGLifecycle            PreviewGroupLifecycleConfig
 	SCMMaxRequestsPerSweep int
@@ -307,7 +312,7 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 		}
 	}
 
-	// Pass 3: execute Environment deletions.
+	// Pass 3: execute Environment deletions and pre-expiry warnings.
 	for i := range envList.Items {
 		env := &envList.Items[i]
 		if !env.DeletionTimestamp.IsZero() || isPreviewGroupChildEnvironment(env) {
@@ -332,7 +337,9 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 			if s.Recorder != nil {
 				s.Recorder.Event(env, "Normal", "SweeperReaped", fmt.Sprintf("Reaped by lifecycle sweeper (%s)", reapReason))
 			}
+			continue
 		}
+		s.maybeWarnUpcomingExpiry(ctx, env, now)
 	}
 
 	// Pass 4: execute PreviewGroup deletions and member detachments.
@@ -446,6 +453,136 @@ func (s *LifecycleSweeper) backstopEnvironmentReason(env *divergeiov1alpha1.Envi
 		}
 	}
 	return ""
+}
+
+func (s *LifecycleSweeper) upcomingEnvironmentExpiry(env *divergeiov1alpha1.Environment, now time.Time) (deadline time.Time, reason string, renewable bool) {
+	created := effectiveCreatedTime(env.Status.CreatedAt, env.CreationTimestamp)
+	consider := func(candidate time.Time, candReason string, candRenewable bool) {
+		if candidate.IsZero() || !candidate.After(now) {
+			return
+		}
+		if deadline.IsZero() || candidate.Before(deadline) || (candidate.Equal(deadline) && !candRenewable && renewable) {
+			deadline = candidate
+			reason = candReason
+			renewable = candRenewable
+		}
+	}
+
+	if s.EnvLifecycle.MaxLifetime > 0 && created != nil {
+		consider(created.Add(s.EnvLifecycle.MaxLifetime), "max_lifetime", false)
+	} else if env.Status.MaxExpiresAt != nil && !env.Status.MaxExpiresAt.IsZero() {
+		consider(env.Status.MaxExpiresAt.Time, "max_lifetime", false)
+	}
+
+	var effectiveTTL time.Duration
+	if env.Spec.Lifecycle.TTL != nil && env.Spec.Lifecycle.TTL.Duration > 0 {
+		effectiveTTL = env.Spec.Lifecycle.TTL.Duration
+	} else if s.EnvLifecycle.DefaultTTL > 0 {
+		effectiveTTL = s.EnvLifecycle.DefaultTTL
+	}
+	if effectiveTTL > 0 && created != nil {
+		anchor := previewgroup.EffectiveTTLAnchor(created, env.Annotations)
+		consider(anchor.Add(effectiveTTL), "ttl", true)
+	} else if env.Spec.Lifecycle.TTL == nil && env.Status.ExpiresAt != nil && !env.Status.ExpiresAt.IsZero() {
+		consider(env.Status.ExpiresAt.Time, "ttl", true)
+	}
+
+	if env.Annotations[metrics.AnnotationHibernated] == "true" {
+		if s.EnvLifecycle.DeleteAfterHibernated > 0 {
+			hibStart := time.Time{}
+			if env.Status.HibernatedAt != nil && !env.Status.HibernatedAt.IsZero() {
+				hibStart = env.Status.HibernatedAt.Time
+			} else if raw := strings.TrimSpace(env.Annotations[metrics.AnnotationHibernatedAt]); raw != "" {
+				if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+					hibStart = parsed
+				}
+			}
+			if !hibStart.IsZero() {
+				consider(hibStart.Add(s.EnvLifecycle.DeleteAfterHibernated), "hibernated", true)
+			}
+		} else if env.Status.DeleteAfterHibernatedAt != nil && !env.Status.DeleteAfterHibernatedAt.IsZero() {
+			consider(env.Status.DeleteAfterHibernatedAt.Time, "hibernated", true)
+		}
+	}
+
+	return deadline, reason, renewable
+}
+
+func formatExpiryWarningComment(env *divergeiov1alpha1.Environment, deadline time.Time, remaining time.Duration, reason string, renewable bool) string {
+	rounded := remaining.Round(time.Minute)
+	if rounded < time.Minute {
+		rounded = time.Minute
+	}
+	reasonLabel := "scheduled TTL expiration"
+	switch reason {
+	case "max_lifetime":
+		reasonLabel = "maximum lifetime cap"
+	case "hibernated":
+		reasonLabel = "hibernated retention limit"
+	}
+
+	actionLine := "To extend it, comment `/diverge extend` on this change or click **Extend TTL** in the Diverge dashboard."
+	if !renewable {
+		actionLine = "This environment has reached its non-renewable maximum lifetime and cannot be extended further."
+	}
+
+	return fmt.Sprintf(
+		"⏳ Preview environment `%s/%s` will expire in ~%s (at `%s`) due to **%s**.\n\n%s",
+		env.Namespace,
+		env.Name,
+		rounded,
+		deadline.UTC().Format(time.RFC3339),
+		reasonLabel,
+		actionLine,
+	)
+}
+
+func (s *LifecycleSweeper) maybeWarnUpcomingExpiry(ctx context.Context, env *divergeiov1alpha1.Environment, now time.Time) {
+	if s.ExpiryWarningWindow <= 0 || s.CommentPoster == nil {
+		return
+	}
+	if !isKnownRemoteSCM(env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR) {
+		return
+	}
+	deadline, reason, renewable := s.upcomingEnvironmentExpiry(env, now)
+	if deadline.IsZero() {
+		return
+	}
+	remaining := deadline.Sub(now)
+	if remaining <= 0 || remaining > s.ExpiryWarningWindow {
+		return
+	}
+	deadlineKey := deadline.UTC().Format(time.RFC3339)
+	if env.Annotations[AnnotationExpiryWarnedFor] == deadlineKey {
+		return
+	}
+
+	logger := log.FromContext(ctx).WithName("lifecycle-sweeper")
+	body := formatExpiryWarningComment(env, deadline, remaining, reason, renewable)
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := s.CommentPoster.PostChangeComment(qCtx, env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR, body)
+	cancel()
+	if err != nil {
+		logger.V(1).Info("failed to post pre-expiry warning comment", "environment", env.Name, "namespace", env.Namespace, "reason", reason, "error", err)
+		return
+	}
+
+	orig := env.DeepCopy()
+	if env.Annotations == nil {
+		env.Annotations = make(map[string]string)
+	}
+	env.Annotations[AnnotationExpiryWarnedFor] = deadlineKey
+	if err := s.Client.Patch(ctx, env, client.MergeFrom(orig)); err != nil {
+		if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+			logger.Error(err, "failed to stamp expiry warning annotation", "environment", env.Name, "namespace", env.Namespace)
+		}
+		return
+	}
+
+	metrics.SweeperExpiryWarningsTotal.WithLabelValues(reason).Inc()
+	if s.Recorder != nil {
+		s.Recorder.Event(env, "Normal", "ExpiryWarningSent", fmt.Sprintf("Posted pre-expiry warning (%s deadline %s)", reason, deadlineKey))
+	}
 }
 
 func (s *LifecycleSweeper) backstopPreviewGroupReason(pg *divergeiov1alpha1.PreviewGroup, now time.Time) string {

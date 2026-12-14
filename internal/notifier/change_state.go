@@ -28,6 +28,11 @@ type SCMChangeChecker interface {
 	CheckChangeState(ctx context.Context, provider, project string, number int) (ChangeState, error)
 }
 
+// SCMCommentPoster posts lifecycle comments on an upstream SCM PR or MR.
+type SCMCommentPoster interface {
+	PostChangeComment(ctx context.Context, provider, project string, number int, body string) error
+}
+
 // CheckChangeState queries the GitLab Merge Requests API for the state of an MR.
 func (g *GitLabNotifier) CheckChangeState(ctx context.Context, provider, project string, number int) (ChangeState, error) {
 	if g == nil || !strings.EqualFold(strings.TrimSpace(provider), "gitlab") || strings.TrimSpace(project) == "" || number <= 0 {
@@ -80,6 +85,15 @@ func (g *GitLabNotifier) CheckChangeState(ctx context.Context, provider, project
 	default:
 		return ChangeStateUnknown, nil
 	}
+}
+
+// PostChangeComment posts a markdown comment on the specified GitLab merge request.
+func (g *GitLabNotifier) PostChangeComment(ctx context.Context, provider, project string, number int, body string) error {
+	if g == nil || !strings.EqualFold(strings.TrimSpace(provider), "gitlab") || strings.TrimSpace(project) == "" || number <= 0 {
+		return nil
+	}
+	_, err := g.PostComment(ctx, project, number, body)
+	return err
 }
 
 // CheckChangeState queries the GitHub Pull Requests API for the state of a PR.
@@ -143,6 +157,15 @@ func (g *GitHubNotifier) CheckChangeState(ctx context.Context, provider, project
 	}
 }
 
+// PostChangeComment posts a markdown comment on the specified GitHub pull request.
+func (g *GitHubNotifier) PostChangeComment(ctx context.Context, provider, project string, number int, body string) error {
+	if g == nil || !strings.EqualFold(strings.TrimSpace(provider), "github") || strings.TrimSpace(project) == "" || number <= 0 {
+		return nil
+	}
+	_, err := g.PostComment(ctx, project, number, body)
+	return err
+}
+
 // CompositeChangeChecker dispatches CheckChangeState calls by normalized provider name.
 type CompositeChangeChecker struct {
 	Checkers map[string]SCMChangeChecker
@@ -170,4 +193,20 @@ func (c *CompositeChangeChecker) CheckChangeState(ctx context.Context, provider,
 		return ChangeStateUnknown, nil
 	}
 	return checker.CheckChangeState(ctx, provider, project, number)
+}
+
+// PostChangeComment delegates to the registered provider when it implements SCMCommentPoster.
+func (c *CompositeChangeChecker) PostChangeComment(ctx context.Context, provider, project string, number int, body string) error {
+	if c == nil || len(c.Checkers) == 0 {
+		return nil
+	}
+	checker, ok := c.Checkers[strings.ToLower(strings.TrimSpace(provider))]
+	if !ok || checker == nil {
+		return nil
+	}
+	poster, ok := checker.(SCMCommentPoster)
+	if !ok || poster == nil {
+		return nil
+	}
+	return poster.PostChangeComment(ctx, provider, project, number, body)
 }

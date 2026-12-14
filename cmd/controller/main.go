@@ -146,6 +146,7 @@ func main() {
 		maxPreviewGroupServices      int
 		scmOrphanSweepInterval       time.Duration
 		scmSweepMaxRequests          int
+		expiryWarningWindow          time.Duration
 		agentTaskDefaultTTLAftFin    int
 		agentTaskDefaultMaxActive    int
 		agentTaskOptInPreview        bool
@@ -175,6 +176,7 @@ func main() {
 	flag.IntVar(&maxPreviewGroupServices, "max-preview-group-services", 0, "Maximum services allowed per PreviewGroup in validating webhook")
 	flag.DurationVar(&scmOrphanSweepInterval, "scm-orphan-sweep-interval", 0, "Interval for leader-elected lifecycle & SCM orphan sweeper (0 disables unless periodic backstop needed)")
 	flag.IntVar(&scmSweepMaxRequests, "scm-sweep-max-requests", 30, "Maximum SCM API requests per lifecycle sweep cycle")
+	flag.DurationVar(&expiryWarningWindow, "lifecycle-expiry-warning-window", 0, "Post a pre-expiry MR/PR warning comment when an Environment is within this duration of expiry (0 disables)")
 
 	flag.IntVar(&agentTaskDefaultTTLAftFin, "agenttask-default-ttl-after-finished", 0, "Default TTL in seconds after AgentTask finishes when spec.ttlSecondsAfterFinished is unset")
 	flag.IntVar(&agentTaskDefaultMaxActive, "agenttask-default-max-active", 0, "Default per-namespace max active AgentTasks when namespace annotation is unset")
@@ -524,11 +526,15 @@ func main() {
 	// +kubebuilder:scaffold:builder
 
 	if scmOrphanSweepInterval > 0 {
+		changeChecker := buildSCMChangeChecker(notifierProvider, notifierToken)
+		commentPoster, _ := changeChecker.(notifier.SCMCommentPoster)
 		sweeper := &controller.LifecycleSweeper{
 			Client:                 mgr.GetClient(),
 			Recorder:               events.NewRecorder(mgr.GetEventRecorder("diverge-sweeper")),
-			ChangeChecker:          buildSCMChangeChecker(notifierProvider, notifierToken),
+			ChangeChecker:          changeChecker,
+			CommentPoster:          commentPoster,
 			Interval:               scmOrphanSweepInterval,
+			ExpiryWarningWindow:    expiryWarningWindow,
 			EnvLifecycle:           envLifecycleCfg,
 			PGLifecycle:            pgLifecycleCfg,
 			SCMMaxRequestsPerSweep: scmSweepMaxRequests,

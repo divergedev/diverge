@@ -312,3 +312,192 @@ func TestLifecycleSweeper_ReviewFindings(t *testing.T) {
 		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-renewed-stale-status", Namespace: "default"}, &divergeiov1alpha1.Environment{}), "must recompute from live Spec.Lifecycle.TTL before deleting")
 	})
 }
+
+type stubCommentPoster struct {
+	calls []struct {
+		provider string
+		project  string
+		mr       int
+		body     string
+	}
+	err error
+}
+
+func (p *stubCommentPoster) PostChangeComment(_ context.Context, provider, project string, number int, body string) error {
+	p.calls = append(p.calls, struct {
+		provider string
+		project  string
+		mr       int
+		body     string
+	}{provider: provider, project: project, mr: number, body: body})
+	return p.err
+}
+
+func TestLifecycleSweeper_PreExpiryWarnings(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+
+	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("posts idempotent TTL warning within window and re-warns after renewal", func(t *testing.T) {
+		env := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-warn-ttl", Namespace: "diverge-previews"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 42},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-22*time.Hour - 30*time.Minute)},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env).Build()
+		poster := &stubCommentPoster{}
+		cur := baseNow
+		sweeper := &LifecycleSweeper{
+			Client:              c,
+			CommentPoster:       poster,
+			ExpiryWarningWindow: 2 * time.Hour,
+			Now:                 func() time.Time { return cur },
+		}
+
+		// Sweep 1: 1h30m before deadline -> warns once and stamps annotation.
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		require.Len(t, poster.calls, 1)
+		assert.Contains(t, poster.calls[0].body, "1h30m")
+		assert.Contains(t, poster.calls[0].body, "/diverge extend")
+
+		var got divergeiov1alpha1.Environment
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-warn-ttl", Namespace: "diverge-previews"}, &got))
+		firstDeadline := baseNow.Add(90 * time.Minute).UTC().Format(time.RFC3339)
+		assert.Equal(t, firstDeadline, got.Annotations[AnnotationExpiryWarnedFor])
+
+		// Sweep 2 (15m later): same deadline -> no duplicate comment.
+		cur = cur.Add(15 * time.Minute)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Len(t, poster.calls, 1)
+
+		// User renews TTL now, pushing expiry 24h out (outside 2h window).
+		renewedAt := cur
+		got.Annotations[previewgroup.AnnotationTTLRenewedAt] = renewedAt.UTC().Format(time.RFC3339)
+		require.NoError(t, c.Update(ctx, &got))
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Len(t, poster.calls, 1)
+
+		// Advance to 1h before the renewed deadline -> new warning posted for new deadline.
+		cur = renewedAt.Add(23 * time.Hour)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		require.Len(t, poster.calls, 2)
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-warn-ttl", Namespace: "diverge-previews"}, &got))
+		assert.Equal(t, renewedAt.Add(24*time.Hour).UTC().Format(time.RFC3339), got.Annotations[AnnotationExpiryWarnedFor])
+	})
+
+	t.Run("warns non-renewable max_lifetime and hibernated deadlines", func(t *testing.T) {
+		envMax := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "env-warn-max",
+				Namespace: "default",
+				Annotations: map[string]string{
+					previewgroup.AnnotationTTLRenewedAt: baseNow.Add(-20 * time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 7},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-167 * time.Hour)},
+			},
+		}
+		envHib := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "env-warn-hib",
+				Namespace: "default",
+				Annotations: map[string]string{
+					metrics.AnnotationHibernated:   "true",
+					metrics.AnnotationHibernatedAt: baseNow.Add(-71 * time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "github", Project: "acme/web", MR: 8},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-80 * time.Hour)},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envMax, envHib).Build()
+		poster := &stubCommentPoster{}
+		sweeper := &LifecycleSweeper{
+			Client:              c,
+			CommentPoster:       poster,
+			ExpiryWarningWindow: 2 * time.Hour,
+			EnvLifecycle: EnvironmentLifecycleConfig{
+				MaxLifetime:           168 * time.Hour,
+				DeleteAfterHibernated: 72 * time.Hour,
+			},
+			Now: func() time.Time { return baseNow },
+		}
+
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		require.Len(t, poster.calls, 2)
+		var bodies []string
+		for _, call := range poster.calls {
+			bodies = append(bodies, call.body)
+		}
+		joined := fmt.Sprintf("%v", bodies)
+		assert.Contains(t, joined, "non-renewable maximum lifetime")
+		assert.Contains(t, joined, "hibernated retention limit")
+	})
+
+	t.Run("skips outside window, when disabled, or when reaped in same sweep", func(t *testing.T) {
+		envFar := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-far", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 9},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-1 * time.Hour)},
+			},
+		}
+		envExpired := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-expired", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 10},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 2 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-3 * time.Hour)},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envFar, envExpired).Build()
+		poster := &stubCommentPoster{}
+
+		disabled := &LifecycleSweeper{
+			Client:              c,
+			CommentPoster:       poster,
+			ExpiryWarningWindow: 0,
+			Now:                 func() time.Time { return baseNow },
+		}
+		require.NoError(t, disabled.SweepOnce(ctx))
+		assert.Empty(t, poster.calls)
+
+		enabled := &LifecycleSweeper{
+			Client:              c,
+			CommentPoster:       poster,
+			ExpiryWarningWindow: 2 * time.Hour,
+			Now:                 func() time.Time { return baseNow },
+		}
+		require.NoError(t, enabled.SweepOnce(ctx))
+		assert.Empty(t, poster.calls)
+	})
+}

@@ -145,6 +145,8 @@ controller:
     scmOrphanSweepInterval: ""
     # -- Max SCM API requests per sweep cycle
     scmSweepMaxRequests: 30
+    # -- Post a pre-expiry MR/PR warning comment when an Environment is within this duration of expiry (e.g. "2h"; empty/0 disables)
+    expiryWarningWindow: ""
   agentTask:
     # -- Default TTL seconds after AgentTask finishes when spec.ttlSecondsAfterFinished is unset
     defaultTTLSecondsAfterFinished: 0

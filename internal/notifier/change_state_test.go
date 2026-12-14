@@ -132,3 +132,36 @@ func TestCompositeChangeChecker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ChangeStateUnknown, unknown)
 }
+
+func TestCompositeChangeChecker_PostChangeComment(t *testing.T) {
+	ctx := context.Background()
+	var (
+		gotMethod string
+		gotPath   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":42}`))
+	}))
+	defer srv.Close()
+
+	composite := NewCompositeChangeChecker(map[string]SCMChangeChecker{
+		"gitlab": NewGitLabNotifier(srv.URL, "gl-tok"),
+		"github": NewGitHubNotifier(srv.URL, "gh-tok"),
+	})
+
+	require.NoError(t, composite.PostChangeComment(ctx, "GitLab", "acme/api", 9, "expiring soon"))
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/api/v4/projects/acme%2Fapi/merge_requests/9/notes", gotPath)
+
+	gotPath = ""
+	require.NoError(t, composite.PostChangeComment(ctx, "GitHub", "acme/web", 17, "expiring soon"))
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/repos/acme/web/issues/17/comments", gotPath)
+
+	gotPath = ""
+	require.NoError(t, composite.PostChangeComment(ctx, "bitbucket", "acme/api", 9, "ignored"))
+	assert.Empty(t, gotPath)
+}
