@@ -318,18 +318,20 @@ type stubCommentPoster struct {
 		provider string
 		project  string
 		mr       int
+		marker   string
 		body     string
 	}
 	err error
 }
 
-func (p *stubCommentPoster) PostChangeComment(_ context.Context, provider, project string, number int, body string) error {
+func (p *stubCommentPoster) PostChangeComment(_ context.Context, provider, project string, number int, dedupeMarker, body string) error {
 	p.calls = append(p.calls, struct {
 		provider string
 		project  string
 		mr       int
+		marker   string
 		body     string
-	}{provider: provider, project: project, mr: number, body: body})
+	}{provider: provider, project: project, mr: number, marker: dedupeMarker, body: body})
 	return p.err
 }
 
@@ -364,15 +366,18 @@ func TestLifecycleSweeper_PreExpiryWarnings(t *testing.T) {
 			Now:                 func() time.Time { return cur },
 		}
 
-		// Sweep 1: 1h30m before deadline -> warns once and stamps annotation.
+		// Sweep 1: 1h30m before deadline -> warns once with /diverge extend-ttl and marker.
 		require.NoError(t, sweeper.SweepOnce(ctx))
 		require.Len(t, poster.calls, 1)
+		firstDeadline := baseNow.Add(90 * time.Minute).UTC().Format(time.RFC3339)
+		expectedMarker := "<!-- diverge-expiry-warning:diverge-previews/env-warn-ttl:" + firstDeadline + " -->"
+		assert.Equal(t, expectedMarker, poster.calls[0].marker)
 		assert.Contains(t, poster.calls[0].body, "1h30m")
-		assert.Contains(t, poster.calls[0].body, "/diverge extend")
+		assert.Contains(t, poster.calls[0].body, "/diverge extend-ttl")
+		assert.Contains(t, poster.calls[0].body, expectedMarker)
 
 		var got divergeiov1alpha1.Environment
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-warn-ttl", Namespace: "diverge-previews"}, &got))
-		firstDeadline := baseNow.Add(90 * time.Minute).UTC().Format(time.RFC3339)
 		assert.Equal(t, firstDeadline, got.Annotations[AnnotationExpiryWarnedFor])
 
 		// Sweep 2 (15m later): same deadline -> no duplicate comment.
@@ -395,7 +400,7 @@ func TestLifecycleSweeper_PreExpiryWarnings(t *testing.T) {
 		assert.Equal(t, renewedAt.Add(24*time.Hour).UTC().Format(time.RFC3339), got.Annotations[AnnotationExpiryWarnedFor])
 	})
 
-	t.Run("warns non-renewable max_lifetime and hibernated deadlines", func(t *testing.T) {
+	t.Run("warns non-renewable max_lifetime and wake-specific hibernated deadlines", func(t *testing.T) {
 		envMax := &divergeiov1alpha1.Environment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "env-warn-max",
@@ -445,13 +450,15 @@ func TestLifecycleSweeper_PreExpiryWarnings(t *testing.T) {
 
 		require.NoError(t, sweeper.SweepOnce(ctx))
 		require.Len(t, poster.calls, 2)
-		var bodies []string
+		byMR := map[int]string{}
 		for _, call := range poster.calls {
-			bodies = append(bodies, call.body)
+			byMR[call.mr] = call.body
 		}
-		joined := fmt.Sprintf("%v", bodies)
-		assert.Contains(t, joined, "non-renewable maximum lifetime")
-		assert.Contains(t, joined, "hibernated retention limit")
+		assert.Contains(t, byMR[7], "non-renewable maximum lifetime")
+		assert.NotContains(t, byMR[7], "/diverge extend-ttl")
+		assert.Contains(t, byMR[8], "hibernated retention limit")
+		assert.Contains(t, byMR[8], "clicking **Wake**")
+		assert.NotContains(t, byMR[8], "/diverge extend-ttl")
 	})
 
 	t.Run("skips outside window, when disabled, or when reaped in same sweep", func(t *testing.T) {
@@ -499,5 +506,118 @@ func TestLifecycleSweeper_PreExpiryWarnings(t *testing.T) {
 		}
 		require.NoError(t, enabled.SweepOnce(ctx))
 		assert.Empty(t, poster.calls)
+	})
+
+	t.Run("shares request budget fairly between SCM checks and warnings", func(t *testing.T) {
+		envs := make([]metav1.Object, 0)
+		_ = envs
+		objs := make([]*divergeiov1alpha1.Environment, 0, 5)
+		for i := 0; i < 4; i++ {
+			objs = append(objs, &divergeiov1alpha1.Environment{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("env-check-%d", i), Namespace: "default"},
+				Spec: divergeiov1alpha1.EnvironmentSpec{
+					Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 100 + i},
+					Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+						TTL: &metav1.Duration{Duration: 24 * time.Hour},
+					},
+				},
+				Status: divergeiov1alpha1.EnvironmentStatus{
+					CreatedAt: &metav1.Time{Time: baseNow.Add(-1 * time.Hour)},
+				},
+			})
+		}
+		envWarn := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-warn-budget", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 200},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-23 * time.Hour)},
+			},
+		}
+		objs = append(objs, envWarn)
+
+		cb := fake.NewClientBuilder().WithScheme(scheme)
+		for _, o := range objs {
+			cb = cb.WithObjects(o)
+		}
+		c := cb.Build()
+		checker := &stubSCMChecker{}
+		poster := &stubCommentPoster{}
+		sweeper := &LifecycleSweeper{
+			Client:                 c,
+			ChangeChecker:          checker,
+			CommentPoster:          poster,
+			ExpiryWarningWindow:    2 * time.Hour,
+			SCMMaxRequestsPerSweep: 4,
+			Now:                    func() time.Time { return baseNow },
+		}
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		// Budget 4 reserves 2 requests (Find+Post) for the eligible warning, so Pass 2 performs 2 checks and Pass 3 warns 1.
+		assert.Equal(t, 2, checker.calls)
+		assert.Len(t, poster.calls, 1)
+	})
+
+	t.Run("ErrNoCommentPoster does not stamp annotation or increment metric and stale clock is skipped", func(t *testing.T) {
+		envNoPoster := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-no-poster", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "github", Project: "acme/web", MR: 11},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-23 * time.Hour)},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envNoPoster).Build()
+		beforeMetric := testutil.ToFloat64(metrics.SweeperExpiryWarningsTotal.WithLabelValues("ttl"))
+		posterErr := &stubCommentPoster{err: notifier.ErrNoCommentPoster}
+		sweeper := &LifecycleSweeper{
+			Client:              c,
+			CommentPoster:       posterErr,
+			ExpiryWarningWindow: 2 * time.Hour,
+			Now:                 func() time.Time { return baseNow },
+		}
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		var got divergeiov1alpha1.Environment
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-no-poster", Namespace: "default"}, &got))
+		assert.Empty(t, got.Annotations[AnnotationExpiryWarnedFor])
+		assert.Equal(t, beforeMetric, testutil.ToFloat64(metrics.SweeperExpiryWarningsTotal.WithLabelValues("ttl")))
+
+		// Clock advancing past deadline between Pass 1 and Pass 3 suppresses stale warning.
+		tick := 0
+		envJustInTime := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-clock-skew", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/app", MR: 12},
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 24 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: baseNow.Add(-23*time.Hour - 58*time.Minute)},
+			},
+		}
+		c2 := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envJustInTime).Build()
+		posterOK := &stubCommentPoster{}
+		sweeperClock := &LifecycleSweeper{
+			Client:              c2,
+			CommentPoster:       posterOK,
+			ExpiryWarningWindow: 2 * time.Hour,
+			Now: func() time.Time {
+				tick++
+				if tick > 1 {
+					return baseNow.Add(5 * time.Minute)
+				}
+				return baseNow
+			},
+		}
+		require.NoError(t, sweeperClock.SweepOnce(ctx))
+		assert.Empty(t, posterOK.calls)
 	})
 }

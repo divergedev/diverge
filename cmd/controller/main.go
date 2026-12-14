@@ -525,9 +525,13 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
-	if scmOrphanSweepInterval > 0 {
-		changeChecker := buildSCMChangeChecker(notifierProvider, notifierToken)
-		commentPoster, _ := changeChecker.(notifier.SCMCommentPoster)
+	if scmOrphanSweepInterval > 0 || expiryWarningWindow > 0 {
+		allCheckers := buildSCMChangeChecker(notifierProvider, notifierToken)
+		var changeChecker notifier.SCMChangeChecker
+		if scmOrphanSweepInterval > 0 {
+			changeChecker = allCheckers
+		}
+		commentPoster, _ := allCheckers.(notifier.SCMCommentPoster)
 		sweeper := &controller.LifecycleSweeper{
 			Client:                 mgr.GetClient(),
 			Recorder:               events.NewRecorder(mgr.GetEventRecorder("diverge-sweeper")),
