@@ -2,8 +2,10 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"time"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/multicluster"
@@ -79,9 +80,11 @@ func (r *IstioRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment) 
 	}
 
 	policyName := fmt.Sprintf("diverge-dev-%s", env.Name)
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
+	targetNS := env.WorkloadNamespace()
+	isCrossNSClone := env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline && targetNS != env.Namespace
+	if isCrossNSClone {
+		sum := sha256.Sum256([]byte(env.Namespace))
+		policyName = fmt.Sprintf("diverge-dev-%s-%x", env.Name, sum[:4])
 	}
 
 	u := &unstructured.Unstructured{}
@@ -96,10 +99,14 @@ func (r *IstioRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment) 
 		})
 	}
 
-	u.SetLabels(map[string]string{
+	policyLabels := map[string]string{
 		"divergedev.com/managed-by":  "diverge",
 		"divergedev.com/environment": env.Name,
-	})
+	}
+	if isCrossNSClone {
+		policyLabels[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	u.SetLabels(policyLabels)
 
 	ipBlocks := []interface{}{}
 	if env.Spec.Routing.DevIP != "" {
@@ -143,13 +150,18 @@ func (r *IstioRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment) 
 		},
 	})
 
+	matchLabels := map[string]interface{}{
+		"divergedev.com/environment": env.Name,
+	}
+	if isCrossNSClone {
+		matchLabels[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+
 	spec := map[string]interface{}{
 		"action": "ALLOW",
 		"rules":  rules,
 		"selector": map[string]interface{}{
-			"matchLabels": map[string]interface{}{
-				"divergedev.com/environment": env.Name,
-			},
+			"matchLabels": matchLabels,
 		},
 	}
 
@@ -180,15 +192,17 @@ func (r *IstioRouter) Teardown(ctx context.Context, env *v1alpha1.Environment) e
 	defer cancel()
 	logger := log.FromContext(ctx).WithName("istio-router")
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
+	isCrossNSClone := env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline && targetNS != env.Namespace
 
-	selector := labels.SelectorFromSet(map[string]string{
+	selectorMap := map[string]string{
 		"divergedev.com/environment": env.Name,
 		"divergedev.com/managed-by":  "diverge",
-	})
+	}
+	if isCrossNSClone {
+		selectorMap[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	selector := labels.SelectorFromSet(selectorMap)
 
 	var policyList unstructured.UnstructuredList
 	policyList.SetAPIVersion("security.istio.io/v1")

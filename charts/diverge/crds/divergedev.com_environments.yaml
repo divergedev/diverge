@@ -427,6 +427,14 @@ spec:
                   When set, the controller deploys a single preview pod based on
                   this config rather than using ManifestFetcher.
                 properties:
+                  cloneBaseline:
+                    description: |-
+                      CloneBaseline runs the preview pod from a copy of the baseline Deployment's
+                      pod template (service account, volumes, envFrom, probes, resources) with
+                      only the image swapped and Env merged over it, in the baseline namespace,
+                      so the preview starts with the same identity and configuration as the
+                      service it shadows. Namespace is required when set.
+                    type: boolean
                   databaseEnvKey:
                     description: |-
                       DatabaseEnvKey is the environment variable name for the database connection URL.

@@ -146,3 +146,45 @@ func TestPreviewNamespaceDottedNames(t *testing.T) {
 func TestServiceConfigServiceName(t *testing.T) {
 	assert.Equal(t, "mr-42-payments-api", ServiceConfigServiceName("mr-42", "payments-api"))
 }
+
+func TestWorkloadNamespace(t *testing.T) {
+	var nilEnv *Environment
+	assert.Equal(t, "", nilEnv.WorkloadNamespace())
+
+	sameEnv := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-1", Namespace: "team-a"},
+	}
+	assert.Equal(t, "team-a", sameEnv.WorkloadNamespace())
+
+	createEnv := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-2", Namespace: "team-a"},
+		Spec: EnvironmentSpec{
+			Deploy: EnvironmentDeploy{Namespace: "create"},
+		},
+	}
+	assert.Equal(t, createEnv.PreviewNamespace(), createEnv.WorkloadNamespace())
+
+	cloneEnv := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-3", Namespace: "diverge-previews"},
+		Spec: EnvironmentSpec{
+			ServiceConfig: &ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     " directory-service ",
+			},
+		},
+	}
+	assert.Equal(t, "directory-service", cloneEnv.WorkloadNamespace())
+
+	cloneFallbackEnv := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-4", Namespace: "diverge-previews"},
+		Spec: EnvironmentSpec{
+			ServiceConfig: &ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "  ",
+			},
+		},
+	}
+	assert.Equal(t, "diverge-previews", cloneFallbackEnv.WorkloadNamespace())
+}

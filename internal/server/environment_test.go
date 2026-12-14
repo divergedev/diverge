@@ -511,4 +511,57 @@ func TestStreamLogs_PreviewNamespaceAuthzHookRoutingAndFollowClient(t *testing.T
 	}
 	require.Error(t, err)
 	assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+
+	// 5. cloneBaseline resolves service pod namespace to spec.serviceConfig.namespace.
+	cloneEnv := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-clone", Namespace: "diverge-previews"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Source: v1alpha1.EnvironmentSource{Provider: "gitlab", Branch: "feat/clone"},
+			Deploy: v1alpha1.EnvironmentDeploy{Namespace: "same"},
+			ServiceConfig: &v1alpha1.ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "directory-service",
+				Port:          8080,
+			},
+		},
+	}
+	clonePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pr-clone-directory-service-abc",
+			Namespace: "directory-service",
+			Labels: map[string]string{
+				"divergedev.com/environment":       "pr-clone",
+				v1alpha1.LabelEnvironmentNamespace: "diverge-previews",
+			},
+		},
+	}
+	otherOriginPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pr-clone-directory-service-other",
+			Namespace: "directory-service",
+			Labels: map[string]string{
+				"divergedev.com/environment":       "pr-clone",
+				v1alpha1.LabelEnvironmentNamespace: "team-other",
+			},
+		},
+	}
+	require.NoError(t, hubClient.Create(ctx, cloneEnv))
+	require.NoError(t, hubClient.Create(ctx, clonePod))
+	require.NoError(t, hubClient.Create(ctx, otherOriginPod))
+
+	currentUser.Store(&auth.UserInfo{Username: "dev"})
+	cloneStream, err := rpcClient.StreamLogs(ctx, connect.NewRequest(&pb.StreamLogsRequest{
+		EnvironmentName: "pr-clone",
+		Namespace:       "diverge-previews",
+		ServiceName:     "directory-service",
+	}))
+	require.NoError(t, err)
+	var gotPods []string
+	for cloneStream.Receive() {
+		gotPods = append(gotPods, cloneStream.Msg().PodName)
+	}
+	require.NoError(t, cloneStream.Err())
+	_ = cloneStream.Close()
+	assert.Equal(t, []string{"pr-clone-directory-service-abc"}, gotPods)
 }

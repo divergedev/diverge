@@ -226,3 +226,64 @@ func TestIstioRouter_Reconcile_IPv6AndSeparateNamespace(t *testing.T) {
 	assert.Contains(t, principals, "cluster.local/ns/base-ns/sa/*")
 	assert.Contains(t, principals, "cluster.local/ns/istio-system/sa/*")
 }
+
+func TestIstioRouter_CloneBaseline_MultiOriginIsolation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1alpha1.AddToScheme(scheme)
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{
+		{Group: "security.istio.io", Version: "v1"},
+	})
+	mapper.Add(schema.GroupVersionKind{Group: "security.istio.io", Version: "v1", Kind: "AuthorizationPolicy"}, meta.RESTScopeNamespace)
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if patch.Type() == types.ApplyPatchType {
+				return cl.Create(ctx, obj)
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	router := &IstioRouter{Client: c}
+
+	makeCloneEnv := func(originNS string) *v1alpha1.Environment {
+		return &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "pr-1", Namespace: originNS},
+			Spec: v1alpha1.EnvironmentSpec{
+				Deploy: v1alpha1.EnvironmentDeploy{Namespace: "same"},
+				ServiceConfig: &v1alpha1.ServicePreviewConfig{
+					CloneBaseline: true,
+					ServiceName:   "orders",
+					Namespace:     "shared-ns",
+					Port:          8080,
+				},
+			},
+		}
+	}
+
+	envA := makeCloneEnv("team-a")
+	envB := makeCloneEnv("team-b")
+	ctx := context.Background()
+
+	require.NoError(t, router.Reconcile(ctx, envA))
+	require.NoError(t, router.Reconcile(ctx, envB))
+
+	var policyList unstructured.UnstructuredList
+	policyList.SetAPIVersion("security.istio.io/v1")
+	policyList.SetKind("AuthorizationPolicyList")
+	require.NoError(t, c.List(ctx, &policyList, client.InNamespace("shared-ns")))
+	require.Len(t, policyList.Items, 2)
+
+	for _, pol := range policyList.Items {
+		matchLabels, _, _ := unstructured.NestedStringMap(pol.Object, "spec", "selector", "matchLabels")
+		assert.Equal(t, "pr-1", matchLabels["divergedev.com/environment"])
+		assert.Equal(t, pol.GetLabels()[v1alpha1.LabelEnvironmentNamespace], matchLabels[v1alpha1.LabelEnvironmentNamespace])
+		assert.NotEmpty(t, matchLabels[v1alpha1.LabelEnvironmentNamespace])
+	}
+
+	// Tearing down team-b/pr-1 leaves team-a/pr-1's policy intact.
+	require.NoError(t, router.Teardown(ctx, envB))
+	require.NoError(t, c.List(ctx, &policyList, client.InNamespace("shared-ns")))
+	require.Len(t, policyList.Items, 1)
+	assert.Equal(t, "team-a", policyList.Items[0].GetLabels()[v1alpha1.LabelEnvironmentNamespace])
+}

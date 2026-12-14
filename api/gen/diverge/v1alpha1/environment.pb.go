@@ -1543,6 +1543,7 @@ type ServicePreviewConfig struct {
 	Endpoint        string                 `protobuf:"bytes,12,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
 	Resources       *ResourceOverride      `protobuf:"bytes,13,opt,name=resources,proto3" json:"resources,omitempty"`
 	Keda            *KEDASpec              `protobuf:"bytes,14,opt,name=keda,proto3" json:"keda,omitempty"`
+	CloneBaseline   bool                   `protobuf:"varint,15,opt,name=clone_baseline,json=cloneBaseline,proto3" json:"clone_baseline,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1673,6 +1674,13 @@ func (x *ServicePreviewConfig) GetKeda() *KEDASpec {
 		return x.Keda
 	}
 	return nil
+}
+
+func (x *ServicePreviewConfig) GetCloneBaseline() bool {
+	if x != nil {
+		return x.CloneBaseline
+	}
+	return false
 }
 
 type EnvironmentSpec struct {
@@ -3632,7 +3640,7 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"cpuRequest\x12%\n" +
 	"\x0ememory_request\x18\x02 \x01(\tR\rmemoryRequest\x12\x1b\n" +
 	"\tcpu_limit\x18\x03 \x01(\tR\bcpuLimit\x12!\n" +
-	"\fmemory_limit\x18\x04 \x01(\tR\vmemoryLimit\"\x8c\x04\n" +
+	"\fmemory_limit\x18\x04 \x01(\tR\vmemoryLimit\"\xb3\x04\n" +
 	"\x14ServicePreviewConfig\x12!\n" +
 	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x12\n" +
@@ -3651,7 +3659,8 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"\bprotocol\x18\v \x01(\tR\bprotocol\x12\x1a\n" +
 	"\bendpoint\x18\f \x01(\tR\bendpoint\x12@\n" +
 	"\tresources\x18\r \x01(\v2\".diverge.v1alpha1.ResourceOverrideR\tresources\x12.\n" +
-	"\x04keda\x18\x0e \x01(\v2\x1a.diverge.v1alpha1.KEDASpecR\x04keda\"\x97\x04\n" +
+	"\x04keda\x18\x0e \x01(\v2\x1a.diverge.v1alpha1.KEDASpecR\x04keda\x12%\n" +
+	"\x0eclone_baseline\x18\x0f \x01(\bR\rcloneBaseline\"\x97\x04\n" +
 	"\x0fEnvironmentSpec\x12;\n" +
 	"\x06source\x18\x01 \x01(\v2#.diverge.v1alpha1.EnvironmentSourceR\x06source\x12;\n" +
 	"\x06deploy\x18\x02 \x01(\v2#.diverge.v1alpha1.EnvironmentDeployR\x06deploy\x12>\n" +

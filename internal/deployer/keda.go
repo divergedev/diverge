@@ -99,10 +99,7 @@ func (d *KEDADeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) er
 		return fmt.Errorf("failed to list HTTPScaledObjects: %w", err)
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	targetName := env.Name
 	targetPort := int64(80)
@@ -265,10 +262,7 @@ func (d *KEDADeployer) Teardown(ctx context.Context, env *v1alpha1.Environment) 
 	pinnedCtx := multicluster.WithTarget(ctx, target)
 	targetClient := target.Client
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	targetName := env.Name
 	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.ServiceName != "" {
@@ -312,10 +306,7 @@ func (d *KEDADeployer) Status(ctx context.Context, env *v1alpha1.Environment) ([
 		return nil, err
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	targetName := env.Name
 	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.ServiceName != "" {

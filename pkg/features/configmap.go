@@ -176,10 +176,7 @@ func (p *ConfigMapProvider) Provision(ctx context.Context, env *v1alpha1.Environ
 		return nil, fmt.Errorf("environment cannot be nil")
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	cmName := ConfigMapName(env.Name)
 
@@ -249,10 +246,7 @@ func (p *ConfigMapProvider) Teardown(ctx context.Context, env *v1alpha1.Environm
 		return nil
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	cmName := ConfigMapName(env.Name)
 	existing := &corev1.ConfigMap{}
@@ -277,10 +271,7 @@ func (p *ConfigMapProvider) Status(ctx context.Context, env *v1alpha1.Environmen
 		return &FeatureStatus{Ready: false, Message: "Environment is nil"}, nil
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	cmName := ConfigMapName(env.Name)
 	existing := &corev1.ConfigMap{}

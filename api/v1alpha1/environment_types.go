@@ -396,6 +396,13 @@ type TestStatus struct {
 // ServicePreviewConfig defines how preview pods are deployed for multi-repo services,
 // read from the .diverge.yaml file in the service repository.
 type ServicePreviewConfig struct {
+	// CloneBaseline runs the preview pod from a copy of the baseline Deployment's
+	// pod template (service account, volumes, envFrom, probes, resources) with
+	// only the image swapped and Env merged over it, in the baseline namespace,
+	// so the preview starts with the same identity and configuration as the
+	// service it shadows. Namespace is required when set.
+	// +optional
+	CloneBaseline bool `json:"cloneBaseline,omitempty"`
 	// ServiceName is the Kubernetes Service name to shadow.
 	ServiceName string `json:"serviceName"`
 	// Namespace is the namespace where the baseline service runs.
@@ -609,6 +616,29 @@ func (e *Environment) PreviewNamespace() string {
 	}
 	// Truncate and append hash
 	return raw[:63-9] + "-" + hash
+}
+
+// LabelEnvironmentNamespace records the originating Environment CR namespace on
+// resources deployed into a shared or baseline workload namespace.
+const LabelEnvironmentNamespace = "divergedev.com/environment-namespace"
+
+// WorkloadNamespace returns the namespace where preview workload Pods,
+// Deployments, and Services live. For cloneBaseline environments this is
+// spec.serviceConfig.namespace; for create-namespace environments it is
+// PreviewNamespace(); otherwise it is the Environment's own namespace.
+func (e *Environment) WorkloadNamespace() string {
+	if e == nil {
+		return ""
+	}
+	if e.Spec.ServiceConfig != nil && e.Spec.ServiceConfig.CloneBaseline {
+		if ns := strings.TrimSpace(e.Spec.ServiceConfig.Namespace); ns != "" {
+			return ns
+		}
+	}
+	if e.Spec.Deploy.Namespace == "create" {
+		return e.PreviewNamespace()
+	}
+	return e.Namespace
 }
 
 // ServiceConfigServiceName returns the Kubernetes Service (and Deployment) name

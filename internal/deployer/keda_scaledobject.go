@@ -29,10 +29,7 @@ func buildTemporalScaledObject(env *v1alpha1.Environment, kedaSpec *v1alpha1.KED
 		targetName = fmt.Sprintf("%s-%s", env.Name, env.Spec.ServiceConfig.ServiceName)
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	taskQueue := fmt.Sprintf("%s-%s", asyncRoute.Target, env.Name)
 	targetQueueSize := "5"
@@ -87,10 +84,7 @@ func buildKafkaScaledObject(env *v1alpha1.Environment, kedaSpec *v1alpha1.KEDASp
 		targetName = fmt.Sprintf("%s-%s", env.Name, env.Spec.ServiceConfig.ServiceName)
 	}
 
-	targetNS := env.Namespace
-	if env.Spec.Deploy.Namespace == "create" {
-		targetNS = env.PreviewNamespace()
-	}
+	targetNS := env.WorkloadNamespace()
 
 	consumerGroup := fmt.Sprintf("%s-%s", asyncRoute.Target, env.Name)
 	topic := fmt.Sprintf("%s-%s", asyncRoute.Target, env.Name)

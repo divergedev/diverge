@@ -1064,3 +1064,39 @@ func TestTunnelManager_PrometheusMetrics_UnrestrictedNSBucketsUnknownBeforeMatch
 	assert.Equal(t, float64(1), testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("unknown", "502")))
 	assert.Equal(t, float64(0), testutil.ToFloat64(tunnelRequestsTotal.WithLabelValues("arbitrary-ns-999", "502")))
 }
+
+func TestResolvePreview_CloneBaselineUsesConfigNamespace(t *testing.T) {
+	envs := []*divergev1alpha1.Environment{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "mr-99",
+				Namespace: "diverge-previews",
+			},
+			Spec: divergev1alpha1.EnvironmentSpec{
+				Deploy: divergev1alpha1.EnvironmentDeploy{Namespace: "same"},
+				Routing: divergev1alpha1.EnvironmentRouting{
+					HeaderKey:   "x-diverge-env",
+					HeaderValue: "mr-99",
+				},
+				ServiceConfig: &divergev1alpha1.ServicePreviewConfig{
+					CloneBaseline: true,
+					ServiceName:   "directory-service",
+					Namespace:     "directory-service",
+					Port:          8080,
+				},
+			},
+			Status: divergev1alpha1.EnvironmentStatus{Phase: divergev1alpha1.PhaseRunning},
+		},
+	}
+
+	_, _, resolveClient := setupResolverFixture(t, envs, nil, nil, nil)
+
+	resp, err := resolveClient.ResolvePreview(context.Background(), connect.NewRequest(&pb.ResolvePreviewRequest{
+		PreviewId: "mr-99",
+		Namespace: "diverge-previews",
+	}))
+	require.NoError(t, err)
+	require.Len(t, resp.Msg.Targets, 1)
+	assert.Equal(t, "directory-service", resp.Msg.Targets[0].Service)
+	assert.Equal(t, "http://mr-99-directory-service.directory-service.svc.cluster.local:8080", resp.Msg.Targets[0].UpstreamUrl)
+}

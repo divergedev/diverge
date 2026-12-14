@@ -29,6 +29,10 @@ type DotDivergeConfig struct {
 type DotDivergeSpec struct {
 	// Namespace is the target namespace for the preview environment.
 	Namespace string `yaml:"namespace"`
+	// CloneBaseline runs the preview pod from a copy of the baseline Deployment's
+	// pod template in spec.namespace, swapping only the container image and
+	// merging container.env over it.
+	CloneBaseline bool `yaml:"cloneBaseline"`
 	// ServiceName is the name of the service to deploy.
 	ServiceName string `yaml:"serviceName"`
 	// Port is the container port the service listens on.
@@ -93,6 +97,9 @@ func ParseDotDivergeConfig(data []byte) (*DotDivergeConfig, error) {
 	if cfg.Spec.ServiceName == "" {
 		return nil, fmt.Errorf(".diverge.yaml: spec.serviceName is required")
 	}
+	if cfg.Spec.CloneBaseline && strings.TrimSpace(cfg.Spec.Namespace) == "" {
+		return nil, fmt.Errorf(".diverge.yaml: spec.namespace is required when spec.cloneBaseline is true")
+	}
 	if cfg.Spec.Port == 0 {
 		cfg.Spec.Port = 8080 // default
 	}
@@ -146,13 +153,14 @@ func (c *DotDivergeConfig) PreviewImage(defaultRepository, tag string) string {
 // ToServicePreviewConfig converts a parsed .diverge.yaml into the CRD type.
 func (c *DotDivergeConfig) ToServicePreviewConfig(image string) *v1alpha1.ServicePreviewConfig {
 	cfg := &v1alpha1.ServicePreviewConfig{
-		ServiceName: c.Spec.ServiceName,
-		Namespace:   c.Spec.Namespace,
-		Port:        c.Spec.Port,
-		Image:       image,
-		ParentRef:   c.Spec.Routing.ParentRef,
-		HeaderKey:   c.Spec.Routing.HeaderKey,
-		WebSocket:   c.Spec.WebSocket,
+		CloneBaseline: c.Spec.CloneBaseline,
+		ServiceName:   c.Spec.ServiceName,
+		Namespace:     c.Spec.Namespace,
+		Port:          c.Spec.Port,
+		Image:         image,
+		ParentRef:     c.Spec.Routing.ParentRef,
+		HeaderKey:     c.Spec.Routing.HeaderKey,
+		WebSocket:     c.Spec.WebSocket,
 	}
 	for _, env := range c.Spec.Container.Env {
 		cfg.Env = append(cfg.Env, v1alpha1.EnvVar{Name: env.Name, Value: env.Value})

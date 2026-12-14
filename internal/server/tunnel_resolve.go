@@ -225,10 +225,7 @@ func (tm *TunnelManager) ResolvePreview(_ context.Context, req *connect.Request[
 						Owner:           owner,
 					}
 					if cfg.Port > 0 && strings.TrimSpace(cfg.Endpoint) == "" {
-						deployNS := env.Namespace
-						if env.Spec.Deploy.Namespace == "create" {
-							deployNS = env.PreviewNamespace()
-						}
+						deployNS := env.WorkloadNamespace()
 						k8sSvcName := divergeiov1alpha1.ServiceConfigServiceName(env.Name, svcName)
 						target.Port = cfg.Port
 						target.UpstreamUrl = fmt.Sprintf(

@@ -28,7 +28,7 @@ func init() {
 				manifestToken := os.Getenv("DIVERGE_MANIFEST_TOKEN")
 				fetcher = NewURLFetcher(manifestToken)
 			case "serviceconfig":
-				fetcher = &ServiceConfigFetcher{}
+				fetcher = &ServiceConfigFetcher{Client: deps.Client}
 			case "configmap", "":
 				fetcher = &ConfigMapFetcher{Client: deps.Client}
 			default:

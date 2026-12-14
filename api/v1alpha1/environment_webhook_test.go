@@ -532,4 +532,80 @@ func TestEnvironmentValidateUpdate_ClusterRefImmutability(t *testing.T) {
 	if _, err := v.ValidateCreate(ctx, tunnelAndEndpoint); err == nil {
 		t.Fatal("expected serviceConfig.tunnel combined with endpoint to be rejected")
 	}
+
+	// serviceConfig.cloneBaseline validation cases.
+	cloneValid := &Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-clone", Namespace: "diverge-previews"},
+		Spec: EnvironmentSpec{
+			Source: EnvironmentSource{Provider: "gitlab", Branch: "feat/clone"},
+			Deploy: EnvironmentDeploy{Namespace: "same"},
+			ServiceConfig: &ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "directory-service",
+				Port:          8080,
+				Image:         "harbor.example.com/previews/directory-service:abc123",
+			},
+		},
+	}
+	if _, err := v.ValidateCreate(ctx, cloneValid); err != nil {
+		t.Fatalf("expected valid cloneBaseline environment to pass, got: %v", err)
+	}
+
+	cloneMissingNS := cloneValid.DeepCopy()
+	cloneMissingNS.Spec.ServiceConfig.Namespace = ""
+	if _, err := v.ValidateCreate(ctx, cloneMissingNS); err == nil {
+		t.Fatal("expected cloneBaseline without namespace to be rejected")
+	}
+
+	cloneInvalidNS := cloneValid.DeepCopy()
+	cloneInvalidNS.Spec.ServiceConfig.Namespace = "Invalid_NS"
+	if _, err := v.ValidateCreate(ctx, cloneInvalidNS); err == nil {
+		t.Fatal("expected cloneBaseline with non-DNS-1123 namespace to be rejected")
+	}
+
+	cloneMissingSvc := cloneValid.DeepCopy()
+	cloneMissingSvc.Spec.ServiceConfig.ServiceName = ""
+	if _, err := v.ValidateCreate(ctx, cloneMissingSvc); err == nil {
+		t.Fatal("expected cloneBaseline without serviceName to be rejected")
+	}
+
+	cloneWithTunnel := cloneValid.DeepCopy()
+	cloneWithTunnel.Spec.ServiceConfig.Tunnel = true
+	if _, err := v.ValidateCreate(ctx, cloneWithTunnel); err == nil {
+		t.Fatal("expected cloneBaseline with tunnel to be rejected")
+	}
+
+	cloneWithEndpoint := cloneValid.DeepCopy()
+	cloneWithEndpoint.Spec.ServiceConfig.Endpoint = "100.64.1.2:8080"
+	if _, err := v.ValidateCreate(ctx, cloneWithEndpoint); err == nil {
+		t.Fatal("expected cloneBaseline with endpoint to be rejected")
+	}
+
+	cloneWithCreateNS := cloneValid.DeepCopy()
+	cloneWithCreateNS.Spec.Deploy.Namespace = "create"
+	if _, err := v.ValidateCreate(ctx, cloneWithCreateNS); err == nil {
+		t.Fatal("expected cloneBaseline with deploy.namespace=create to be rejected")
+	}
+
+	cloneBlockedNS := cloneValid.DeepCopy()
+	cloneBlockedNS.Spec.ServiceConfig.Namespace = "kube-system"
+	if _, err := v.ValidateCreate(ctx, cloneBlockedNS); err == nil {
+		t.Fatal("expected cloneBaseline targeting blocked namespace kube-system to be rejected")
+	}
+
+	// Workload namespace becomes immutable once provisioned.
+	provisioned := cloneValid.DeepCopy()
+	provisioned.Status.Phase = PhaseRunning
+	sameNSUpdate := provisioned.DeepCopy()
+	sameNSUpdate.Spec.ServiceConfig.Image = "harbor.example.com/previews/directory-service:def456"
+	if _, err := v.ValidateUpdate(ctx, provisioned, sameNSUpdate); err != nil {
+		t.Fatalf("expected update keeping effective workload namespace to pass, got: %v", err)
+	}
+
+	changedNSUpdate := provisioned.DeepCopy()
+	changedNSUpdate.Spec.ServiceConfig.Namespace = "other-service"
+	if _, err := v.ValidateUpdate(ctx, provisioned, changedNSUpdate); err == nil {
+		t.Fatal("expected ValidateUpdate changing effective workload namespace after provisioning to be rejected")
+	}
 }
