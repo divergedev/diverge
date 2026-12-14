@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
@@ -598,4 +599,54 @@ func TestGitHubWebhookIssueCommentWithCommenterFeedback(t *testing.T) {
 		t.Fatalf("Expected 1 feedback comment posted, got %d", len(commenter.postedComments))
 	}
 	assert.Contains(t, commenter.postedComments[0], "No active agent task found")
+}
+
+func TestGitHubWebhook_AdmissionPolicyOptIn(t *testing.T) {
+	fakeK8s := newTestClient()
+	handler := &GitHubWebhookHandler{
+		Client:                fakeK8s,
+		Config:                WebhookConfig{SecretToken: "secret"},
+		DefaultNS:             "default",
+		DefaultTTL:            24 * time.Hour,
+		DefaultHibernateAfter: 30 * time.Minute,
+		Policy: WebhookAdmissionPolicy{
+			MRMode:               MRModeOptIn,
+			RequireLabel:         "diverge:preview",
+			IgnoreDrafts:         true,
+			IgnoreBranchPrefixes: []string{"converge/"},
+		},
+	}
+
+	postPR := func(body string) *httptest.ResponseRecorder {
+		req, _ := http.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+		req.Header.Set("X-Hub-Signature-256", generateSignature("secret", body))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Draft PR without label -> skipped
+	rr := postPR(`{"action": "opened", "pull_request": {"number": 5, "draft": true, "head": {"ref": "converge/x", "sha": "abc123"}, "user": {"id": 1, "login": "bot"}}, "repository": {"full_name": "team/repo"}}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+
+	var envList divergeiov1alpha1.EnvironmentList
+	_ = fakeK8s.List(context.Background(), &envList)
+	assert.Empty(t, envList.Items)
+
+	// Non-draft PR with label -> created with defaults & provenance
+	rr = postPR(`{"action": "opened", "pull_request": {"number": 6, "draft": false, "labels": [{"name": "diverge:preview"}], "head": {"ref": "feat/ok", "sha": "def456"}, "user": {"id": 2, "login": "alice"}}, "repository": {"full_name": "team/repo"}}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+
+	var created divergeiov1alpha1.Environment
+	envName := previewEnvName("pr", "team/repo", 6)
+	if err := fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &created); err != nil {
+		t.Fatalf("expected Environment %s to be created: %v", envName, err)
+	}
+	assert.Equal(t, "webhook", created.Labels[LabelCreatedBy])
+	assert.Equal(t, "mr", created.Labels[LabelSourceType])
+	if assert.NotNil(t, created.Spec.Lifecycle.TTL) {
+		assert.Equal(t, 24*time.Hour, created.Spec.Lifecycle.TTL.Duration)
+	}
+	assert.Equal(t, "30m0s", created.Annotations[annotationHibernateAfter])
 }

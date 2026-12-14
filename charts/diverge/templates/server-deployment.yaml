@@ -76,6 +76,15 @@ spec:
             - --session-max-age={{ .Values.server.auth.session.maxAge }}s
             {{- end }}
             {{- end }}
+            {{- if and .Values.server.auth.tokenReview (not (kindIs "invalid" .Values.server.auth.tokenReview.enabled)) (not .Values.server.auth.tokenReview.enabled) }}
+            - --disable-token-review=true
+            {{- end }}
+            {{- if .Values.server.maxEnvironmentTTL }}
+            - --max-environment-ttl={{ .Values.server.maxEnvironmentTTL }}
+            {{- end }}
+            {{- if and .Values.server.rbac .Values.server.rbac.crdVerbs }}
+            - --allowed-crd-verbs={{ join "," .Values.server.rbac.crdVerbs }}
+            {{- end }}
             {{- if and (not .Values.server.rbac.clusterWidePodAccess) .Values.server.rbac.targetNamespaces }}
             - --tunnel-namespaces={{ join "," .Values.server.rbac.targetNamespaces }}
             {{- end }}
@@ -85,6 +94,9 @@ spec:
             {{- end }}
             {{- if not (kindIs "invalid" .createPerTunnelServices) }}
             - --tunnel-create-services={{ .createPerTunnelServices }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .legacyEnvSAR) }}
+            - --tunnel-legacy-env-sar={{ .legacyEnvSAR }}
             {{- end }}
             {{- if .sharedPreviewOwners }}
             - --shared-preview-owners={{ join "," .sharedPreviewOwners }}

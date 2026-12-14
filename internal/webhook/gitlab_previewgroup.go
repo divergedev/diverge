@@ -25,6 +25,8 @@ type GitLabPreviewGroupWebhookHandler struct {
 	Client        client.Client
 	Config        WebhookConfig
 	ConfigFetcher ConfigFetcher
+	Policy        WebhookAdmissionPolicy
+	DefaultTTL    time.Duration
 }
 
 func (h *GitLabPreviewGroupWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,9 +117,33 @@ func (h *GitLabPreviewGroupWebhookHandler) resolveSingleMRPreviewGroupName(ctx c
 }
 
 func (h *GitLabPreviewGroupWebhookHandler) reconcilePreviewGroup(ctx context.Context, payload *GitLabMRPayload) error {
+	if payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == "" {
+		return nil
+	}
 	pgName, err := h.resolveSingleMRPreviewGroupName(ctx, payload.Project.PathWithNamespace, payload.ObjectAttributes.IID)
 	if err != nil {
 		return err
+	}
+
+	var existingPG v1alpha1.PreviewGroup
+	pgGetErr := h.Client.Get(ctx, client.ObjectKey{Name: pgName}, &existingPG)
+	if pgGetErr != nil && !apierrors.IsNotFound(pgGetErr) {
+		return pgGetErr
+	}
+	pgExists := pgGetErr == nil
+	userID, labels := gitlabMRIdentityAndLabels(payload)
+	if allow, reason := h.Policy.EvaluateMR(MRMetadata{
+		Title:    payload.ObjectAttributes.Title,
+		Branch:   payload.ObjectAttributes.SourceBranch,
+		Draft:    payload.ObjectAttributes.Draft || payload.ObjectAttributes.WorkInProgress,
+		UserID:   userID,
+		Username: payload.User.Username,
+		Labels:   labels,
+		Exists:   pgExists,
+	}); !allow {
+		log.FromContext(ctx).WithName("gitlab-previewgroup-webhook").Info("Skipping GitLab MR PreviewGroup creation per webhook admission policy",
+			"reason", reason, "project", payload.Project.PathWithNamespace, "mr", payload.ObjectAttributes.IID)
+		return nil
 	}
 
 	if h.ConfigFetcher == nil {
@@ -179,6 +205,10 @@ func (h *GitLabPreviewGroupWebhookHandler) reconcilePreviewGroup(ctx context.Con
 				pg.Spec.Lifecycle = &v1alpha1.PreviewGroupLifecycle{
 					TTL: &metav1.Duration{Duration: d},
 				}
+			}
+		} else if h.DefaultTTL > 0 && (pg.Spec.Lifecycle == nil || pg.Spec.Lifecycle.TTL == nil) {
+			pg.Spec.Lifecycle = &v1alpha1.PreviewGroupLifecycle{
+				TTL: &metav1.Duration{Duration: h.DefaultTTL},
 			}
 		}
 

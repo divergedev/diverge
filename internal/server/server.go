@@ -3,6 +3,7 @@ package server
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"connectrpc.com/connect"
 	"connectrpc.com/otelconnect"
@@ -18,19 +19,21 @@ import (
 
 // ServeMuxConfig holds all dependencies for the ConnectRPC server mux.
 type ServeMuxConfig struct {
-	Client           client.Client
-	K8sClient        kubernetes.Interface
-	ClusterClients   multicluster.Resolver
-	InformerMgr      *streaming.InformerManager
-	LogStreamer      *streaming.LogStreamer
-	StreamLimiter    *StreamLimiter
-	Logger           *slog.Logger
-	AuditLogger      *AuditLogger
-	Version          string
-	DashboardEnabled bool
-	MacaroonVerifier *pkgauth.MacaroonProvider
-	TokenStore       pkgauth.TokenStore
-	TunnelConfig     *TunnelManagerConfig
+	Client            client.Client
+	K8sClient         kubernetes.Interface
+	ClusterClients    multicluster.Resolver
+	InformerMgr       *streaming.InformerManager
+	LogStreamer       *streaming.LogStreamer
+	StreamLimiter     *StreamLimiter
+	Logger            *slog.Logger
+	AuditLogger       *AuditLogger
+	Version           string
+	DashboardEnabled  bool
+	MacaroonVerifier  *pkgauth.MacaroonProvider
+	TokenStore        pkgauth.TokenStore
+	TunnelConfig      *TunnelManagerConfig
+	AllowedCRDVerbs   CRDVerbPolicy
+	MaxEnvironmentTTL time.Duration
 }
 
 // NewServeMux creates the ConnectRPC service mux with all handlers registered.
@@ -61,15 +64,20 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	interceptors := connect.WithInterceptors(interceptorList...)
 
 	envService := NewEnvironmentService(cfg.Client, cfg.K8sClient, cfg.InformerMgr, cfg.LogStreamer, cfg.StreamLimiter, cfg.Logger, cfg.AuditLogger)
-	if cfg.ClusterClients != nil {
-		if es, ok := envService.(*EnvironmentService); ok {
+	if es, ok := envService.(*EnvironmentService); ok {
+		if cfg.ClusterClients != nil {
 			es.clusterClients = cfg.ClusterClients
 		}
+		es.allowedCRDVerbs = cfg.AllowedCRDVerbs
+		es.maxEnvironmentTTL = cfg.MaxEnvironmentTTL
 	}
 	envPath, envHandler := divergev1alpha1connect.NewEnvironmentServiceHandler(envService, interceptors)
 	mux.Handle(envPath, envHandler)
 
 	pgService := NewPreviewGroupService(cfg.Client, cfg.K8sClient, cfg.InformerMgr, cfg.StreamLimiter, cfg.Logger, cfg.AuditLogger)
+	if pgs, ok := pgService.(*PreviewGroupService); ok {
+		pgs.allowedCRDVerbs = cfg.AllowedCRDVerbs
+	}
 	pgPath, pgHandler := divergev1alpha1connect.NewPreviewGroupServiceHandler(pgService, interceptors)
 	mux.Handle(pgPath, pgHandler)
 
@@ -110,6 +118,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	// See NewTunnelProxyServer() for the dedicated proxy listener.
 
 	taskService := NewAgentTaskService(cfg.Client, cfg.K8sClient, cfg.LogStreamer, cfg.StreamLimiter, cfg.Logger, cfg.AuditLogger)
+	taskService.allowedCRDVerbs = cfg.AllowedCRDVerbs
 	taskPath, taskHandler := divergev1alpha1connect.NewAgentTaskServiceHandler(taskService, interceptors)
 	mux.Handle(taskPath, taskHandler)
 
@@ -117,6 +126,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	mux.Handle("/api/v1/agenttask/meter", meterHandler)
 
 	verifyReplayHandler := NewVerifyReplayHandler(cfg.Client, cfg.K8sClient, cfg.Logger, cfg.AuditLogger)
+	verifyReplayHandler.allowedCRDVerbs = cfg.AllowedCRDVerbs
 	mux.HandleFunc("/api/v1/environments/verify", verifyReplayHandler.HandleVerify)
 	mux.HandleFunc("/api/v1/environments/replay", verifyReplayHandler.HandleReplay)
 

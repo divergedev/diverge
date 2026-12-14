@@ -78,6 +78,12 @@ message PreviewGroupStatus {
   repeated Condition conditions = 7;
   int64 comment_id = 8;
   google.protobuf.Timestamp lease_renewed_at = 9;
+  google.protobuf.Timestamp max_expires_at = 10;
+  google.protobuf.Timestamp hibernate_at = 11;
+  google.protobuf.Timestamp hibernated_at = 12;
+  google.protobuf.Timestamp delete_after_hibernated_at = 13;
+  google.protobuf.Timestamp last_activity_at = 14;
+  google.protobuf.Timestamp phase_changed_at = 15;
 }
 
 message PreviewGroup {

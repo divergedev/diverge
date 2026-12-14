@@ -36,4 +36,13 @@ func TestMetricsRegistrationAndUsage(t *testing.T) {
 	DeployDuration.WithLabelValues("helm").Observe(2.0)
 	RoutingReconcileDuration.WithLabelValues("ingress").Observe(0.5)
 	WebhookProcessDuration.WithLabelValues("github", "push").Observe(0.2)
+
+	EnvironmentTerminatingSeconds.WithLabelValues("env-1", "default").Set(120)
+	assert.Equal(t, float64(120), testutil.ToFloat64(EnvironmentTerminatingSeconds.WithLabelValues("env-1", "default")))
+
+	EnvironmentHibernatedSeconds.WithLabelValues("env-1", "default").Set(3600)
+	assert.Equal(t, float64(3600), testutil.ToFloat64(EnvironmentHibernatedSeconds.WithLabelValues("env-1", "default")))
+
+	SweeperReapedTotal.WithLabelValues("ttl_expired").Inc()
+	assert.Equal(t, float64(1), testutil.ToFloat64(SweeperReapedTotal.WithLabelValues("ttl_expired")))
 }

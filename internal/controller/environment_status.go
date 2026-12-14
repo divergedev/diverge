@@ -51,6 +51,13 @@ func validateEnvVarMapping(mapping map[string]string) error {
 // H3: Use Status().Patch() instead of Update() to avoid 409 conflicts.
 // statusBase must be a DeepCopy captured before any mutations to env.
 func (r *EnvironmentReconciler) updateStatusWithRequeue(ctx context.Context, env *divergeiov1alpha1.Environment, statusBase *divergeiov1alpha1.Environment, err error, requeueAfter time.Duration) (ctrl.Result, error) {
+	now := time.Now()
+	if env != nil && statusBase != nil {
+		recordEnvironmentPhaseChange(env, statusBase.Status.Phase, now)
+	}
+	if requeueAfter == 0 && env != nil && env.Status.Phase == divergeiov1alpha1.PhaseFailed && !isPreviewGroupChildEnvironment(env) {
+		requeueAfter = r.failedTTLRequeue(env, now)
+	}
 	patch := client.MergeFrom(statusBase)
 	if updateErr := r.Status().Patch(ctx, env, patch); updateErr != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to update status: %w", updateErr)

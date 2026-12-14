@@ -353,6 +353,30 @@ type PreviewGroupStatus struct {
 	// ExpiresAt is when the preview group will expire (from TTL).
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
+	// MaxExpiresAt is the non-renewable hard lifetime ceiling anchored to CreatedAt.
+	// +optional
+	MaxExpiresAt *metav1.Time `json:"maxExpiresAt,omitempty"`
+
+	// HibernateAt is the computed timestamp when the group will hibernate if idle.
+	// +optional
+	HibernateAt *metav1.Time `json:"hibernateAt,omitempty"`
+
+	// HibernatedAt is when the group entered hibernation.
+	// +optional
+	HibernatedAt *metav1.Time `json:"hibernatedAt,omitempty"`
+
+	// DeleteAfterHibernatedAt is when a continuously hibernated group will be deleted.
+	// +optional
+	DeleteAfterHibernatedAt *metav1.Time `json:"deleteAfterHibernatedAt,omitempty"`
+
+	// LastActivityAt records the latest traffic, push, or TTL renewal timestamp.
+	// +optional
+	LastActivityAt *metav1.Time `json:"lastActivityAt,omitempty"`
+
+	// PhaseChangedAt records when Status.Phase last transitioned.
+	// +optional
+	PhaseChangedAt *metav1.Time `json:"phaseChangedAt,omitempty"`
+
 	// Conditions represent the latest available observations of the
 	// PreviewGroup's state. Includes "Ready" and "Degraded" conditions.
 	// +optional

@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -95,4 +97,106 @@ func TestPreviewGroupLifecycle_FullCycle(t *testing.T) {
 
 	// 9. Verify mock notifier received PostGroupTeardown call
 	assert.NotEmpty(t, notifier.teardownCalls)
+}
+
+func TestPreviewGroupLifecycle_HardeningCapsAndLocalLease(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("MaxLifetime clamps ExpiresAt and DefaultTTL applies when nil", func(t *testing.T) {
+		pg := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "pg-clamped",
+				Finalizers: []string{previewGroupFinalizer},
+				Annotations: map[string]string{
+					"divergedev.com/ttl-renewed-at": now.Add(-1 * time.Hour).Format(time.RFC3339),
+				},
+			},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Lifecycle: &divergeiov1alpha1.PreviewGroupLifecycle{
+					TTL: &metav1.Duration{Duration: 48 * time.Hour},
+				},
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{
+					{Name: "web", Image: "web:latest"},
+				},
+			},
+			Status: divergeiov1alpha1.PreviewGroupStatus{
+				CreatedAt: &metav1.Time{Time: now.Add(-10 * time.Hour)},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pg)
+		r.Lifecycle = PreviewGroupLifecycleConfig{
+			DefaultTTL:  24 * time.Hour,
+			MaxLifetime: 24 * time.Hour,
+		}
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-clamped"}})
+		require.NoError(t, err)
+		assert.InDelta(t, (14 * time.Hour).Seconds(), res.RequeueAfter.Seconds(), 15)
+
+		var got divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-clamped"}, &got))
+		require.NotNil(t, got.Status.MaxExpiresAt)
+		require.NotNil(t, got.Status.ExpiresAt)
+		assert.Equal(t, got.Status.MaxExpiresAt.Time, got.Status.ExpiresAt.Time)
+	})
+
+	t.Run("UnstartedLocalLeaseTTL reaps local group without LeaseRenewedAt", func(t *testing.T) {
+		pg := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "pg-local-unstarted",
+				Finalizers: []string{previewGroupFinalizer},
+			},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "local"},
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{
+					{Name: "web", Image: "web:latest"},
+				},
+			},
+			Status: divergeiov1alpha1.PreviewGroupStatus{
+				CreatedAt: &metav1.Time{Time: now.Add(-30 * time.Minute)},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pg)
+		r.Lifecycle = PreviewGroupLifecycleConfig{
+			UnstartedLocalLeaseTTL: 15 * time.Minute,
+		}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-local-unstarted"}})
+		require.NoError(t, err)
+
+		var got divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-local-unstarted"}, &got))
+		assert.False(t, got.DeletionTimestamp.IsZero(), "unstarted local group should be marked for deletion")
+	})
+
+	t.Run("MaxPreviewGroups rejects excess group without creating children", func(t *testing.T) {
+		pgExisting := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-existing", Finalizers: []string{previewGroupFinalizer}},
+			Status:     divergeiov1alpha1.PreviewGroupStatus{Phase: divergeiov1alpha1.PreviewGroupPhaseRunning},
+		}
+		pgNew := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-excess", Finalizers: []string{previewGroupFinalizer}},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "api", Image: "api:latest"}},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pgExisting, pgNew)
+		r.Lifecycle = PreviewGroupLifecycleConfig{
+			MaxPreviewGroups: 1,
+			FailedTTL:        2 * time.Hour,
+		}
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-excess"}})
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Hour, res.RequeueAfter)
+
+		var got divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-excess"}, &got))
+		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, got.Status.Phase)
+		cond := meta.FindStatusCondition(got.Status.Conditions, "Ready")
+		require.NotNil(t, cond)
+		assert.Equal(t, "MaxPreviewGroupsExceeded", cond.Reason)
+
+		var envList divergeiov1alpha1.EnvironmentList
+		require.NoError(t, c.List(ctx, &envList))
+		assert.Empty(t, envList.Items)
+	})
 }

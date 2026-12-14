@@ -37,3 +37,11 @@ groups:
           severity: warning
         annotations:
           summary: "Total preview environment hourly cost exceeds $5/hr"
+      - alert: DivergeEnvironmentStuckTerminating
+        expr: diverge_environment_terminating_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Environment {{ $labels.environment }} in {{ $labels.namespace }} is stuck terminating"
+          description: "Environment {{ $labels.environment }} in {{ $labels.namespace }} has been in Terminating state for more than 10 minutes."

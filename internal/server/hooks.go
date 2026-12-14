@@ -115,6 +115,9 @@ func (s *EnvironmentService) RetryHook(ctx context.Context, req *connect.Request
 	}
 
 	// Authorize both the job deletion and the environment annotation mutation.
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeRetryHook(ctx, s.k8sClient, s.auditLogger, namespace); err != nil {
 		return nil, err
 	}

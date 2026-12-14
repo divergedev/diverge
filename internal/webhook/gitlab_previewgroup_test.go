@@ -64,17 +64,7 @@ func TestGitLabPreviewGroupWebhookHandler_ServeHTTP(t *testing.T) {
 			secretToken: "secret",
 			payload: GitLabMRPayload{
 				ObjectKind: "merge_request",
-				ObjectAttributes: struct {
-					ID           int    `json:"id"`
-					IID          int    `json:"iid"`
-					TargetBranch string `json:"target_branch"`
-					SourceBranch string `json:"source_branch"`
-					State        string `json:"state"`
-					Action       string `json:"action"`
-					LastCommit   struct {
-						ID string `json:"id"`
-					} `json:"last_commit"`
-				}{
+				ObjectAttributes: GitLabMRObjectAttributes{
 					IID:          42,
 					Action:       "open",
 					SourceBranch: "feature-branch",
@@ -134,17 +124,7 @@ services:
 			secretToken: "secret",
 			payload: GitLabMRPayload{
 				ObjectKind: "merge_request",
-				ObjectAttributes: struct {
-					ID           int    `json:"id"`
-					IID          int    `json:"iid"`
-					TargetBranch string `json:"target_branch"`
-					SourceBranch string `json:"source_branch"`
-					State        string `json:"state"`
-					Action       string `json:"action"`
-					LastCommit   struct {
-						ID string `json:"id"`
-					} `json:"last_commit"`
-				}{
+				ObjectAttributes: GitLabMRObjectAttributes{
 					IID:    42,
 					Action: "close",
 				},

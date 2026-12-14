@@ -535,18 +535,24 @@ func (x *PreviewGroupServiceStatus) GetTargetCluster() string {
 }
 
 type PreviewGroupStatus struct {
-	state              protoimpl.MessageState       `protogen:"open.v1"`
-	Phase              string                       `protobuf:"bytes,1,opt,name=phase,proto3" json:"phase,omitempty"`
-	ServiceCount       int32                        `protobuf:"varint,2,opt,name=service_count,json=serviceCount,proto3" json:"service_count,omitempty"`
-	Services           []*PreviewGroupServiceStatus `protobuf:"bytes,3,rep,name=services,proto3" json:"services,omitempty"`
-	ObservedGeneration int64                        `protobuf:"varint,4,opt,name=observed_generation,json=observedGeneration,proto3" json:"observed_generation,omitempty"`
-	CreatedAt          *timestamppb.Timestamp       `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	ExpiresAt          *timestamppb.Timestamp       `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	Conditions         []*Condition                 `protobuf:"bytes,7,rep,name=conditions,proto3" json:"conditions,omitempty"`
-	CommentId          int64                        `protobuf:"varint,8,opt,name=comment_id,json=commentId,proto3" json:"comment_id,omitempty"`
-	LeaseRenewedAt     *timestamppb.Timestamp       `protobuf:"bytes,9,opt,name=lease_renewed_at,json=leaseRenewedAt,proto3" json:"lease_renewed_at,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state                   protoimpl.MessageState       `protogen:"open.v1"`
+	Phase                   string                       `protobuf:"bytes,1,opt,name=phase,proto3" json:"phase,omitempty"`
+	ServiceCount            int32                        `protobuf:"varint,2,opt,name=service_count,json=serviceCount,proto3" json:"service_count,omitempty"`
+	Services                []*PreviewGroupServiceStatus `protobuf:"bytes,3,rep,name=services,proto3" json:"services,omitempty"`
+	ObservedGeneration      int64                        `protobuf:"varint,4,opt,name=observed_generation,json=observedGeneration,proto3" json:"observed_generation,omitempty"`
+	CreatedAt               *timestamppb.Timestamp       `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	ExpiresAt               *timestamppb.Timestamp       `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Conditions              []*Condition                 `protobuf:"bytes,7,rep,name=conditions,proto3" json:"conditions,omitempty"`
+	CommentId               int64                        `protobuf:"varint,8,opt,name=comment_id,json=commentId,proto3" json:"comment_id,omitempty"`
+	LeaseRenewedAt          *timestamppb.Timestamp       `protobuf:"bytes,9,opt,name=lease_renewed_at,json=leaseRenewedAt,proto3" json:"lease_renewed_at,omitempty"`
+	MaxExpiresAt            *timestamppb.Timestamp       `protobuf:"bytes,10,opt,name=max_expires_at,json=maxExpiresAt,proto3" json:"max_expires_at,omitempty"`
+	HibernateAt             *timestamppb.Timestamp       `protobuf:"bytes,11,opt,name=hibernate_at,json=hibernateAt,proto3" json:"hibernate_at,omitempty"`
+	HibernatedAt            *timestamppb.Timestamp       `protobuf:"bytes,12,opt,name=hibernated_at,json=hibernatedAt,proto3" json:"hibernated_at,omitempty"`
+	DeleteAfterHibernatedAt *timestamppb.Timestamp       `protobuf:"bytes,13,opt,name=delete_after_hibernated_at,json=deleteAfterHibernatedAt,proto3" json:"delete_after_hibernated_at,omitempty"`
+	LastActivityAt          *timestamppb.Timestamp       `protobuf:"bytes,14,opt,name=last_activity_at,json=lastActivityAt,proto3" json:"last_activity_at,omitempty"`
+	PhaseChangedAt          *timestamppb.Timestamp       `protobuf:"bytes,15,opt,name=phase_changed_at,json=phaseChangedAt,proto3" json:"phase_changed_at,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *PreviewGroupStatus) Reset() {
@@ -638,6 +644,48 @@ func (x *PreviewGroupStatus) GetCommentId() int64 {
 func (x *PreviewGroupStatus) GetLeaseRenewedAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.LeaseRenewedAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetMaxExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.MaxExpiresAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetHibernateAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HibernateAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetHibernatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HibernatedAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetDeleteAfterHibernatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.DeleteAfterHibernatedAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetLastActivityAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastActivityAt
+	}
+	return nil
+}
+
+func (x *PreviewGroupStatus) GetPhaseChangedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PhaseChangedAt
 	}
 	return nil
 }
@@ -1433,7 +1481,7 @@ const file_diverge_v1alpha1_previewgroup_proto_rawDesc = "" +
 	"\x10last_log_snippet\x18\b \x01(\tR\x0elastLogSnippet\x12)\n" +
 	"\x10changed_services\x18\t \x03(\tR\x0fchangedServices\x12%\n" +
 	"\x0etarget_cluster\x18\n" +
-	" \x01(\tR\rtargetCluster\"\xe1\x03\n" +
+	" \x01(\tR\rtargetCluster\"\x88\a\n" +
 	"\x12PreviewGroupStatus\x12\x14\n" +
 	"\x05phase\x18\x01 \x01(\tR\x05phase\x12#\n" +
 	"\rservice_count\x18\x02 \x01(\x05R\fserviceCount\x12G\n" +
@@ -1448,7 +1496,14 @@ const file_diverge_v1alpha1_previewgroup_proto_rawDesc = "" +
 	"conditions\x12\x1d\n" +
 	"\n" +
 	"comment_id\x18\b \x01(\x03R\tcommentId\x12D\n" +
-	"\x10lease_renewed_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x0eleaseRenewedAt\"\xae\x04\n" +
+	"\x10lease_renewed_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x0eleaseRenewedAt\x12@\n" +
+	"\x0emax_expires_at\x18\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\fmaxExpiresAt\x12=\n" +
+	"\fhibernate_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\vhibernateAt\x12?\n" +
+	"\rhibernated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\fhibernatedAt\x12W\n" +
+	"\x1adelete_after_hibernated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\x17deleteAfterHibernatedAt\x12D\n" +
+	"\x10last_activity_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\x0elastActivityAt\x12D\n" +
+	"\x10phase_changed_at\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampR\x0ephaseChangedAt\"\xae\x04\n" +
 	"\fPreviewGroup\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x126\n" +
@@ -1582,38 +1637,44 @@ var file_diverge_v1alpha1_previewgroup_proto_depIdxs = []int32{
 	30, // 16: diverge.v1alpha1.PreviewGroupStatus.expires_at:type_name -> google.protobuf.Timestamp
 	31, // 17: diverge.v1alpha1.PreviewGroupStatus.conditions:type_name -> diverge.v1alpha1.Condition
 	30, // 18: diverge.v1alpha1.PreviewGroupStatus.lease_renewed_at:type_name -> google.protobuf.Timestamp
-	3,  // 19: diverge.v1alpha1.PreviewGroup.spec:type_name -> diverge.v1alpha1.PreviewGroupSpec
-	5,  // 20: diverge.v1alpha1.PreviewGroup.status:type_name -> diverge.v1alpha1.PreviewGroupStatus
-	30, // 21: diverge.v1alpha1.PreviewGroup.created_at:type_name -> google.protobuf.Timestamp
-	19, // 22: diverge.v1alpha1.PreviewGroup.labels:type_name -> diverge.v1alpha1.PreviewGroup.LabelsEntry
-	20, // 23: diverge.v1alpha1.PreviewGroup.annotations:type_name -> diverge.v1alpha1.PreviewGroup.AnnotationsEntry
-	6,  // 24: diverge.v1alpha1.CreatePreviewGroupRequest.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	6,  // 25: diverge.v1alpha1.CreatePreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	6,  // 26: diverge.v1alpha1.GetPreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	6,  // 27: diverge.v1alpha1.ListPreviewGroupsResponse.preview_groups:type_name -> diverge.v1alpha1.PreviewGroup
-	6,  // 28: diverge.v1alpha1.UpdatePreviewGroupRequest.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	32, // 29: diverge.v1alpha1.UpdatePreviewGroupRequest.update_mask:type_name -> google.protobuf.FieldMask
-	6,  // 30: diverge.v1alpha1.UpdatePreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	33, // 31: diverge.v1alpha1.WatchPreviewGroupsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
-	6,  // 32: diverge.v1alpha1.WatchPreviewGroupsResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
-	30, // 33: diverge.v1alpha1.WatchPreviewGroupsResponse.timestamp:type_name -> google.protobuf.Timestamp
-	7,  // 34: diverge.v1alpha1.PreviewGroupService.CreatePreviewGroup:input_type -> diverge.v1alpha1.CreatePreviewGroupRequest
-	9,  // 35: diverge.v1alpha1.PreviewGroupService.GetPreviewGroup:input_type -> diverge.v1alpha1.GetPreviewGroupRequest
-	11, // 36: diverge.v1alpha1.PreviewGroupService.ListPreviewGroups:input_type -> diverge.v1alpha1.ListPreviewGroupsRequest
-	13, // 37: diverge.v1alpha1.PreviewGroupService.UpdatePreviewGroup:input_type -> diverge.v1alpha1.UpdatePreviewGroupRequest
-	15, // 38: diverge.v1alpha1.PreviewGroupService.DeletePreviewGroup:input_type -> diverge.v1alpha1.DeletePreviewGroupRequest
-	17, // 39: diverge.v1alpha1.PreviewGroupService.WatchPreviewGroups:input_type -> diverge.v1alpha1.WatchPreviewGroupsRequest
-	8,  // 40: diverge.v1alpha1.PreviewGroupService.CreatePreviewGroup:output_type -> diverge.v1alpha1.CreatePreviewGroupResponse
-	10, // 41: diverge.v1alpha1.PreviewGroupService.GetPreviewGroup:output_type -> diverge.v1alpha1.GetPreviewGroupResponse
-	12, // 42: diverge.v1alpha1.PreviewGroupService.ListPreviewGroups:output_type -> diverge.v1alpha1.ListPreviewGroupsResponse
-	14, // 43: diverge.v1alpha1.PreviewGroupService.UpdatePreviewGroup:output_type -> diverge.v1alpha1.UpdatePreviewGroupResponse
-	16, // 44: diverge.v1alpha1.PreviewGroupService.DeletePreviewGroup:output_type -> diverge.v1alpha1.DeletePreviewGroupResponse
-	18, // 45: diverge.v1alpha1.PreviewGroupService.WatchPreviewGroups:output_type -> diverge.v1alpha1.WatchPreviewGroupsResponse
-	40, // [40:46] is the sub-list for method output_type
-	34, // [34:40] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	30, // 19: diverge.v1alpha1.PreviewGroupStatus.max_expires_at:type_name -> google.protobuf.Timestamp
+	30, // 20: diverge.v1alpha1.PreviewGroupStatus.hibernate_at:type_name -> google.protobuf.Timestamp
+	30, // 21: diverge.v1alpha1.PreviewGroupStatus.hibernated_at:type_name -> google.protobuf.Timestamp
+	30, // 22: diverge.v1alpha1.PreviewGroupStatus.delete_after_hibernated_at:type_name -> google.protobuf.Timestamp
+	30, // 23: diverge.v1alpha1.PreviewGroupStatus.last_activity_at:type_name -> google.protobuf.Timestamp
+	30, // 24: diverge.v1alpha1.PreviewGroupStatus.phase_changed_at:type_name -> google.protobuf.Timestamp
+	3,  // 25: diverge.v1alpha1.PreviewGroup.spec:type_name -> diverge.v1alpha1.PreviewGroupSpec
+	5,  // 26: diverge.v1alpha1.PreviewGroup.status:type_name -> diverge.v1alpha1.PreviewGroupStatus
+	30, // 27: diverge.v1alpha1.PreviewGroup.created_at:type_name -> google.protobuf.Timestamp
+	19, // 28: diverge.v1alpha1.PreviewGroup.labels:type_name -> diverge.v1alpha1.PreviewGroup.LabelsEntry
+	20, // 29: diverge.v1alpha1.PreviewGroup.annotations:type_name -> diverge.v1alpha1.PreviewGroup.AnnotationsEntry
+	6,  // 30: diverge.v1alpha1.CreatePreviewGroupRequest.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	6,  // 31: diverge.v1alpha1.CreatePreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	6,  // 32: diverge.v1alpha1.GetPreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	6,  // 33: diverge.v1alpha1.ListPreviewGroupsResponse.preview_groups:type_name -> diverge.v1alpha1.PreviewGroup
+	6,  // 34: diverge.v1alpha1.UpdatePreviewGroupRequest.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	32, // 35: diverge.v1alpha1.UpdatePreviewGroupRequest.update_mask:type_name -> google.protobuf.FieldMask
+	6,  // 36: diverge.v1alpha1.UpdatePreviewGroupResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	33, // 37: diverge.v1alpha1.WatchPreviewGroupsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
+	6,  // 38: diverge.v1alpha1.WatchPreviewGroupsResponse.preview_group:type_name -> diverge.v1alpha1.PreviewGroup
+	30, // 39: diverge.v1alpha1.WatchPreviewGroupsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	7,  // 40: diverge.v1alpha1.PreviewGroupService.CreatePreviewGroup:input_type -> diverge.v1alpha1.CreatePreviewGroupRequest
+	9,  // 41: diverge.v1alpha1.PreviewGroupService.GetPreviewGroup:input_type -> diverge.v1alpha1.GetPreviewGroupRequest
+	11, // 42: diverge.v1alpha1.PreviewGroupService.ListPreviewGroups:input_type -> diverge.v1alpha1.ListPreviewGroupsRequest
+	13, // 43: diverge.v1alpha1.PreviewGroupService.UpdatePreviewGroup:input_type -> diverge.v1alpha1.UpdatePreviewGroupRequest
+	15, // 44: diverge.v1alpha1.PreviewGroupService.DeletePreviewGroup:input_type -> diverge.v1alpha1.DeletePreviewGroupRequest
+	17, // 45: diverge.v1alpha1.PreviewGroupService.WatchPreviewGroups:input_type -> diverge.v1alpha1.WatchPreviewGroupsRequest
+	8,  // 46: diverge.v1alpha1.PreviewGroupService.CreatePreviewGroup:output_type -> diverge.v1alpha1.CreatePreviewGroupResponse
+	10, // 47: diverge.v1alpha1.PreviewGroupService.GetPreviewGroup:output_type -> diverge.v1alpha1.GetPreviewGroupResponse
+	12, // 48: diverge.v1alpha1.PreviewGroupService.ListPreviewGroups:output_type -> diverge.v1alpha1.ListPreviewGroupsResponse
+	14, // 49: diverge.v1alpha1.PreviewGroupService.UpdatePreviewGroup:output_type -> diverge.v1alpha1.UpdatePreviewGroupResponse
+	16, // 50: diverge.v1alpha1.PreviewGroupService.DeletePreviewGroup:output_type -> diverge.v1alpha1.DeletePreviewGroupResponse
+	18, // 51: diverge.v1alpha1.PreviewGroupService.WatchPreviewGroups:output_type -> diverge.v1alpha1.WatchPreviewGroupsResponse
+	46, // [46:52] is the sub-list for method output_type
+	40, // [40:46] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_diverge_v1alpha1_previewgroup_proto_init() }

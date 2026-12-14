@@ -461,6 +461,8 @@ func executePreviewCommand(ctx context.Context, c client.Client, ns, repoURL, br
 			MR:       prNumber,
 			Branch:   branch,
 		}
+		defTTL, defHib := DefaultLifecycleFromContext(ctx)
+		ApplyDefaultLifecycle(env, defTTL, defHib, "slash-command", "mr")
 		return nil
 	})
 	if err != nil {
@@ -1596,6 +1598,38 @@ func WebhookProviderFromContext(ctx context.Context) string {
 		return v
 	}
 	return ""
+}
+
+type defaultLifecycleCtxKey struct{}
+
+type defaultLifecycleCfg struct {
+	ttl            time.Duration
+	hibernateAfter time.Duration
+}
+
+// WithDefaultLifecycle attaches default TTL and hibernate-after durations to ctx for slash commands.
+func WithDefaultLifecycle(ctx context.Context, defaultTTL, defaultHibernateAfter time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if defaultTTL <= 0 && defaultHibernateAfter <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, defaultLifecycleCtxKey{}, defaultLifecycleCfg{
+		ttl:            defaultTTL,
+		hibernateAfter: defaultHibernateAfter,
+	})
+}
+
+// DefaultLifecycleFromContext retrieves any default lifecycle durations attached to ctx.
+func DefaultLifecycleFromContext(ctx context.Context) (time.Duration, time.Duration) {
+	if ctx == nil {
+		return 0, 0
+	}
+	if cfg, ok := ctx.Value(defaultLifecycleCtxKey{}).(defaultLifecycleCfg); ok {
+		return cfg.ttl, cfg.hibernateAfter
+	}
+	return 0, 0
 }
 
 func resolveRequestProvider(ctx context.Context, repoURL string) string {

@@ -789,6 +789,11 @@ spec:
                 description: CreatedAt is when the preview group was first created.
                 format: date-time
                 type: string
+              deleteAfterHibernatedAt:
+                description: DeleteAfterHibernatedAt is when a continuously hibernated
+                  group will be deleted.
+                format: date-time
+                type: string
               discoveredIngressPaths:
                 description: |-
                   DiscoveredIngressPaths contains the resolved ingress routing paths
@@ -829,9 +834,28 @@ spec:
                   GraphSource describes where the topology graph was discovered from
                   (e.g. "gateway-api+prometheus+static").
                 type: string
+              hibernateAt:
+                description: HibernateAt is the computed timestamp when the group
+                  will hibernate if idle.
+                format: date-time
+                type: string
+              hibernatedAt:
+                description: HibernatedAt is when the group entered hibernation.
+                format: date-time
+                type: string
+              lastActivityAt:
+                description: LastActivityAt records the latest traffic, push, or TTL
+                  renewal timestamp.
+                format: date-time
+                type: string
               leaseRenewedAt:
                 description: LeaseRenewedAt is the last time the owning CLI heartbeat
                   renewed the lease.
+                format: date-time
+                type: string
+              maxExpiresAt:
+                description: MaxExpiresAt is the non-renewable hard lifetime ceiling
+                  anchored to CreatedAt.
                 format: date-time
                 type: string
               observedGeneration:
@@ -849,6 +873,10 @@ spec:
                 - Failed
                 - Terminating
                 - Abandoned
+                type: string
+              phaseChangedAt:
+                description: PhaseChangedAt records when Status.Phase last transitioned.
+                format: date-time
                 type: string
               serviceCount:
                 description: ServiceCount is the total number of services in the group.

@@ -122,6 +122,65 @@ func main() {
 	flag.Int64Var(&kedaMaxReplicas, "keda-max-replicas", 3, "Maximum replicas for KEDA scaling")
 	flag.Int64Var(&kedaCooldown, "keda-cooldown", 300, "Cooldown period in seconds for KEDA scaling")
 
+	var (
+		webhookMRModeRaw             string
+		webhookRequireLabel          string
+		webhookIgnoreDrafts          bool
+		webhookIgnoreAuthorsRaw      string
+		webhookAllowedMRUsersRaw     string
+		webhookIgnoreBranchPrefixes  string
+		webhookIgnoreMetadataUpdates bool
+		webhookDefaultTTL            time.Duration
+		webhookDefaultHibernateAfter time.Duration
+		defaultEnvTTL                time.Duration
+		maxEnvLifetime               time.Duration
+		maxEnvTTL                    time.Duration
+		defaultHibernateAfter        time.Duration
+		deleteAfterHibernated        time.Duration
+		failedEnvTTL                 time.Duration
+		defaultMaxActiveEnvs         int
+		defaultMaxTotalEnvs          int
+		defaultQuotaExceedPolicy     string
+		unstartedLocalLeaseTTL       time.Duration
+		maxPreviewGroups             int
+		maxPreviewGroupServices      int
+		scmOrphanSweepInterval       time.Duration
+		scmSweepMaxRequests          int
+		agentTaskDefaultTTLAftFin    int
+		agentTaskDefaultMaxActive    int
+		agentTaskOptInPreview        bool
+		agentTaskAllowEnvMutations   bool
+	)
+	flag.StringVar(&webhookMRModeRaw, "webhook-mr-mode", "auto", "Webhook MR/PR creation policy (auto|non-draft|opt-in)")
+	flag.StringVar(&webhookRequireLabel, "webhook-require-label", "", "Require this label on PR/MR to create previews via webhooks")
+	flag.BoolVar(&webhookIgnoreDrafts, "webhook-ignore-drafts", false, "Ignore draft/WIP PR/MR events in webhooks")
+	flag.StringVar(&webhookIgnoreAuthorsRaw, "webhook-ignore-authors", "", "Comma-separated PR/MR authors blocked from webhook auto-preview creation")
+	flag.StringVar(&webhookAllowedMRUsersRaw, "webhook-allowed-mr-users", "", "Comma-separated PR/MR authors allowed for webhook auto-preview creation")
+	flag.StringVar(&webhookIgnoreBranchPrefixes, "webhook-ignore-branch-prefixes", "", "Comma-separated source branch prefixes ignored by webhooks")
+	flag.BoolVar(&webhookIgnoreMetadataUpdates, "webhook-ignore-metadata-updates", true, "Ignore GitLab MR update webhooks without code commits (oldrev empty)")
+	flag.DurationVar(&webhookDefaultTTL, "webhook-default-ttl", 0, "Default TTL applied to webhook-created Environments/PreviewGroups when unset")
+	flag.DurationVar(&webhookDefaultHibernateAfter, "webhook-default-hibernate-after", 0, "Default idle hibernation annotation applied to webhook-created Environments when unset")
+
+	flag.DurationVar(&defaultEnvTTL, "default-environment-ttl", 0, "Default TTL enforced for Environments and PreviewGroups when spec TTL is unset")
+	flag.DurationVar(&maxEnvLifetime, "max-environment-lifetime", 0, "Hard non-renewable maximum lifetime from CreatedAt for Environments and PreviewGroups")
+	flag.DurationVar(&maxEnvTTL, "max-environment-ttl", 0, "Maximum Spec.Lifecycle.TTL accepted by Environment and PreviewGroup validating webhooks")
+	flag.DurationVar(&defaultHibernateAfter, "default-hibernate-after", 0, "Default idle hibernation duration for Running Environments")
+	flag.DurationVar(&deleteAfterHibernated, "delete-after-hibernated", 0, "Delete hibernated Environments after remaining hibernated for this duration")
+	flag.DurationVar(&failedEnvTTL, "failed-environment-ttl", 0, "Delete Failed Environments and PreviewGroups after remaining failed for this duration")
+	flag.IntVar(&defaultMaxActiveEnvs, "default-max-active-environments", 0, "Default per-namespace max active Environments when namespace annotation is unset")
+	flag.IntVar(&defaultMaxTotalEnvs, "default-max-total-environments", 0, "Default per-namespace max total Environments when namespace annotation is unset")
+	flag.StringVar(&defaultQuotaExceedPolicy, "default-quota-exceed-policy", "", "Default quota exceed policy (hibernate-oldest|reject) when namespace annotation is unset")
+	flag.DurationVar(&unstartedLocalLeaseTTL, "unstarted-local-lease-ttl", 0, "Reap local PreviewGroups whose initial lease was never renewed after this duration")
+	flag.IntVar(&maxPreviewGroups, "max-preview-groups", 0, "Cluster-wide maximum number of active PreviewGroups")
+	flag.IntVar(&maxPreviewGroupServices, "max-preview-group-services", 0, "Maximum services allowed per PreviewGroup in validating webhook")
+	flag.DurationVar(&scmOrphanSweepInterval, "scm-orphan-sweep-interval", 0, "Interval for leader-elected lifecycle & SCM orphan sweeper (0 disables unless periodic backstop needed)")
+	flag.IntVar(&scmSweepMaxRequests, "scm-sweep-max-requests", 30, "Maximum SCM API requests per lifecycle sweep cycle")
+
+	flag.IntVar(&agentTaskDefaultTTLAftFin, "agenttask-default-ttl-after-finished", 0, "Default TTL in seconds after AgentTask finishes when spec.ttlSecondsAfterFinished is unset")
+	flag.IntVar(&agentTaskDefaultMaxActive, "agenttask-default-max-active", 0, "Default per-namespace max active AgentTasks when namespace annotation is unset")
+	flag.BoolVar(&agentTaskOptInPreview, "agenttask-opt-in-preview", false, "Only create linked preview Environments for AgentTasks with explicit spec.preview.enabled=true")
+	flag.BoolVar(&agentTaskAllowEnvMutations, "agenttask-macaroon-allow-env-mutations", true, "Include environment/PreviewGroup mutation tools in default AgentTask macaroon tokens")
+
 	opts := zap.Options{
 		Development: true,
 	}
@@ -157,6 +216,11 @@ func main() {
 		setupLog.Error(fmt.Errorf("--keda-cooldown must be >= 0, got %d", kedaCooldown), "invalid flag")
 		os.Exit(1)
 	}
+	webhookMRMode, err := webhook.ParseMRWebhookMode(webhookMRModeRaw)
+	if err != nil {
+		setupLog.Error(err, "invalid --webhook-mr-mode flag")
+		os.Exit(1)
+	}
 
 	// Version fallback for go install users
 	if version == "dev" {
@@ -174,11 +238,32 @@ func main() {
 	if envAllowed, ok := os.LookupEnv("DIVERGE_GITLAB_ALLOWED_USERS"); ok {
 		gitlabAllowedUsersRaw = envAllowed
 	}
-	var gitlabAllowedUsers []string
-	for _, u := range strings.Split(gitlabAllowedUsersRaw, ",") {
-		if trimmed := strings.TrimSpace(u); trimmed != "" {
-			gitlabAllowedUsers = append(gitlabAllowedUsers, trimmed)
-		}
+	gitlabAllowedUsers := parseCSVList(gitlabAllowedUsersRaw)
+	webhookPolicy := webhook.WebhookAdmissionPolicy{
+		MRMode:                webhookMRMode,
+		RequireLabel:          strings.TrimSpace(webhookRequireLabel),
+		IgnoreDrafts:          webhookIgnoreDrafts,
+		AllowedMRUsers:        parseCSVList(webhookAllowedMRUsersRaw),
+		BlockedMRUsers:        parseCSVList(webhookIgnoreAuthorsRaw),
+		IgnoreBranchPrefixes:  parseCSVList(webhookIgnoreBranchPrefixes),
+		IgnoreMetadataUpdates: webhookIgnoreMetadataUpdates,
+	}
+	envLifecycleCfg := controller.EnvironmentLifecycleConfig{
+		DefaultTTL:                   defaultEnvTTL,
+		MaxLifetime:                  maxEnvLifetime,
+		DefaultHibernateAfter:        defaultHibernateAfter,
+		DeleteAfterHibernated:        deleteAfterHibernated,
+		FailedTTL:                    failedEnvTTL,
+		DefaultMaxActiveEnvironments: defaultMaxActiveEnvs,
+		DefaultMaxTotalEnvironments:  defaultMaxTotalEnvs,
+		DefaultQuotaExceedPolicy:     strings.TrimSpace(defaultQuotaExceedPolicy),
+	}
+	pgLifecycleCfg := controller.PreviewGroupLifecycleConfig{
+		DefaultTTL:             defaultEnvTTL,
+		MaxLifetime:            maxEnvLifetime,
+		UnstartedLocalLeaseTTL: unstartedLocalLeaseTTL,
+		FailedTTL:              failedEnvTTL,
+		MaxPreviewGroups:       maxPreviewGroups,
 	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
@@ -364,6 +449,7 @@ func main() {
 			BudgetAlerter:       finops.NewBudgetAlertDispatcher("", nil),
 			ClusterClients:      clusterMgr,
 			TunnelServerService: tunnelServerSvc,
+			Lifecycle:           envLifecycleCfg,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "Environment")
 			os.Exit(1)
@@ -388,6 +474,7 @@ func main() {
 			DatabaseProvider: dbProviderImpl,
 			ClusterClients:   clusterMgr,
 			EnableGAMMA:      enableGAMMA,
+			Lifecycle:        pgLifecycleCfg,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "PreviewGroup")
 			os.Exit(1)
@@ -414,14 +501,18 @@ func main() {
 		}
 		taskNotifier := resolveAgentTaskNotifier(notifierProvider, notifierToken, mgr.GetClient())
 		if err = (&controller.AgentTaskReconciler{
-			Client:          mgr.GetClient(),
-			Scheme:          mgr.GetScheme(),
-			Recorder:        events.NewRecorder(mgr.GetEventRecorder("diverge-agenttask")),
-			SandboxRegistry: pkgsandbox.Providers,
-			TokenMinter:     pkgauth.NewMacaroonProvider(macaroonKey),
-			Notifier:        taskNotifier,
-			FeatureGate:     &controller.StaticFeatureGate{Enabled: true},
-			DefaultProvider: sandboxProvider,
+			Client:                             mgr.GetClient(),
+			Scheme:                             mgr.GetScheme(),
+			Recorder:                           events.NewRecorder(mgr.GetEventRecorder("diverge-agenttask")),
+			SandboxRegistry:                    pkgsandbox.Providers,
+			TokenMinter:                        pkgauth.NewMacaroonProvider(macaroonKey),
+			Notifier:                           taskNotifier,
+			FeatureGate:                        &controller.StaticFeatureGate{Enabled: true},
+			DefaultProvider:                    sandboxProvider,
+			DefaultTTLSecondsAfterFinished:     int32(agentTaskDefaultTTLAftFin),
+			DefaultMaxActiveTasks:              agentTaskDefaultMaxActive,
+			OptInPreviewOnly:                   agentTaskOptInPreview,
+			DisableDefaultMacaroonEnvMutations: !agentTaskAllowEnvMutations,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "AgentTask")
 			os.Exit(1)
@@ -431,15 +522,36 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	if scmOrphanSweepInterval > 0 {
+		sweeper := &controller.LifecycleSweeper{
+			Client:                 mgr.GetClient(),
+			Recorder:               events.NewRecorder(mgr.GetEventRecorder("diverge-sweeper")),
+			ChangeChecker:          buildSCMChangeChecker(notifierProvider, notifierToken),
+			Interval:               scmOrphanSweepInterval,
+			EnvLifecycle:           envLifecycleCfg,
+			PGLifecycle:            pgLifecycleCfg,
+			SCMMaxRequestsPerSweep: scmSweepMaxRequests,
+		}
+		if err := mgr.Add(sweeper); err != nil {
+			setupLog.Error(err, "unable to register lifecycle sweeper")
+			os.Exit(1)
+		}
+	}
+
 	if webhookPort > 0 {
 		if enableEnvironments {
-			if err = divergeiov1alpha1.SetupEnvironmentWebhookWithManager(mgr); err != nil {
+			if err = divergeiov1alpha1.SetupEnvironmentWebhookWithOptions(mgr, divergeiov1alpha1.EnvironmentValidationOptions{
+				MaxTTL: maxEnvTTL,
+			}); err != nil {
 				setupLog.Error(err, "unable to create webhook", "webhook", "Environment")
 				os.Exit(1)
 			}
 		}
 		if enablePreviewGroups {
-			if err = divergeiov1alpha1.SetupPreviewGroupWebhookWithManager(mgr); err != nil {
+			if err = divergeiov1alpha1.SetupPreviewGroupWebhookWithOptions(mgr, divergeiov1alpha1.PreviewGroupValidationOptions{
+				MaxTTL:      maxEnvTTL,
+				MaxServices: maxPreviewGroupServices,
+			}); err != nil {
 				setupLog.Error(err, "unable to create webhook", "webhook", "PreviewGroup")
 				os.Exit(1)
 			}
@@ -468,14 +580,17 @@ func main() {
 			setupLog.Info("WARNING: GitLab MR slash commands are disabled because no allowed user IDs are configured; set --gitlab-allowed-users or DIVERGE_GITLAB_ALLOWED_USERS")
 		}
 		mgr.GetWebhookServer().Register("/gitlab-webhook", &webhook.GitLabWebhookHandler{
-			Client:               mgr.GetClient(),
-			Config:               webhookConfig,
-			ConfigFetcher:        glConfigFetcher,
-			Commenter:            glCommenter,
-			AllowedUsers:         gitlabAllowedUsers,
-			DefaultNS:            defaultNamespace,
-			SkipWithoutConfig:    skipWithoutConfig,
-			DisablePreviewGroups: !enablePreviewGroups,
+			Client:                mgr.GetClient(),
+			Config:                webhookConfig,
+			ConfigFetcher:         glConfigFetcher,
+			Commenter:             glCommenter,
+			AllowedUsers:          gitlabAllowedUsers,
+			DefaultNS:             defaultNamespace,
+			SkipWithoutConfig:     skipWithoutConfig,
+			DisablePreviewGroups:  !enablePreviewGroups,
+			Policy:                webhookPolicy,
+			DefaultTTL:            webhookDefaultTTL,
+			DefaultHibernateAfter: webhookDefaultHibernateAfter,
 		})
 
 		if enablePreviewGroups && notifierProvider == "gitlab" && notifierToken != "" {
@@ -483,6 +598,8 @@ func main() {
 				Client:        mgr.GetClient(),
 				Config:        webhookConfig,
 				ConfigFetcher: glConfigFetcher,
+				Policy:        webhookPolicy,
+				DefaultTTL:    webhookDefaultTTL,
 			})
 		}
 
@@ -501,13 +618,16 @@ func main() {
 			setupLog.Info("WARNING: direct serviceconfig deployer requires .diverge.yaml, but no Git provider token is configured; set --notifier-provider (gitlab|github) and DIVERGE_NOTIFIER_TOKEN so webhooks can fetch .diverge.yaml")
 		}
 		mgr.GetWebhookServer().Register("/github-webhook", &webhook.GitHubWebhookHandler{
-			Client:               mgr.GetClient(),
-			Config:               webhookConfig,
-			ConfigFetcher:        ghConfigFetcher,
-			Commenter:            ghCommenter,
-			DefaultNS:            defaultNamespace,
-			SkipWithoutConfig:    skipWithoutConfig,
-			DisablePreviewGroups: !enablePreviewGroups,
+			Client:                mgr.GetClient(),
+			Config:                webhookConfig,
+			ConfigFetcher:         ghConfigFetcher,
+			Commenter:             ghCommenter,
+			DefaultNS:             defaultNamespace,
+			SkipWithoutConfig:     skipWithoutConfig,
+			DisablePreviewGroups:  !enablePreviewGroups,
+			Policy:                webhookPolicy,
+			DefaultTTL:            webhookDefaultTTL,
+			DefaultHibernateAfter: webhookDefaultHibernateAfter,
 		})
 	} else {
 		setupLog.Info("Webhook server disabled via --webhook-port<=0")
@@ -555,4 +675,55 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseCSVList(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func buildSCMChangeChecker(provider, explicitToken string) notifier.SCMChangeChecker {
+	checkers := make(map[string]notifier.SCMChangeChecker)
+	glToken := firstNonEmpty(
+		func() string {
+			if strings.EqualFold(strings.TrimSpace(provider), "gitlab") {
+				return explicitToken
+			}
+			return ""
+		}(),
+		os.Getenv("DIVERGE_GITLAB_TOKEN"),
+		os.Getenv("GITLAB_TOKEN"),
+	)
+	if glToken == "" && strings.EqualFold(strings.TrimSpace(provider), "gitlab") {
+		glToken = strings.TrimSpace(os.Getenv("DIVERGE_NOTIFIER_TOKEN"))
+	}
+	if glToken != "" {
+		checkers["gitlab"] = notifier.NewGitLabNotifier(notifier.ResolveGitLabBaseURL(), glToken)
+	}
+
+	ghToken := firstNonEmpty(
+		func() string {
+			if strings.EqualFold(strings.TrimSpace(provider), "github") {
+				return explicitToken
+			}
+			return ""
+		}(),
+		os.Getenv("GITHUB_TOKEN"),
+	)
+	if ghToken == "" && strings.EqualFold(strings.TrimSpace(provider), "github") {
+		ghToken = strings.TrimSpace(os.Getenv("DIVERGE_NOTIFIER_TOKEN"))
+	}
+	if ghToken != "" {
+		checkers["github"] = notifier.NewGitHubNotifier(notifier.ResolveGitHubBaseURL(), ghToken)
+	}
+
+	if len(checkers) == 0 {
+		return nil
+	}
+	return notifier.NewCompositeChangeChecker(checkers)
 }

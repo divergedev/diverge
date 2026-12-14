@@ -63,3 +63,22 @@ func TestAgentTaskNotifierWiring(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+func TestParseCSVListAndBuildSCMChangeChecker(t *testing.T) {
+	assert.Equal(t, []string{"converge/", "renovate/"}, parseCSVList(" converge/ , , renovate/ "))
+	assert.Nil(t, parseCSVList("   "))
+
+	t.Setenv("DIVERGE_NOTIFIER_TOKEN", "")
+	t.Setenv("DIVERGE_GITLAB_TOKEN", "")
+	t.Setenv("GITLAB_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	assert.Nil(t, buildSCMChangeChecker("noop", ""))
+
+	t.Setenv("GITLAB_TOKEN", "gl-tok")
+	t.Setenv("GITHUB_TOKEN", "gh-tok")
+	checker := buildSCMChangeChecker("gitlab", "")
+	composite, ok := checker.(*notifier.CompositeChangeChecker)
+	require.True(t, ok)
+	assert.Contains(t, composite.Checkers, "gitlab")
+	assert.Contains(t, composite.Checkers, "github")
+}

@@ -90,6 +90,10 @@ func main() {
 		tunnelProxyServiceAddr      string
 		tunnelSharedPreviewOwners   string
 		resolverPort                int
+		allowedCRDVerbs             string
+		tunnelLegacyEnvSAR          bool
+		disableTokenReview          bool
+		maxEnvironmentTTL           time.Duration
 	)
 
 	flag.StringVar(&addr, "addr", ":8443", "Main server listen address")
@@ -134,6 +138,10 @@ func main() {
 	flag.StringVar(&tunnelProxyServiceAddr, "tunnel-proxy-service-addr", "", "Cluster-internal host:port of the tunnel proxy service returned to ConnectRPC callers (or DIVERGE_TUNNEL_PROXY_SERVICE_ADDR)")
 	flag.StringVar(&tunnelSharedPreviewOwners, "shared-preview-owners", "", "Comma-separated owner usernames onto whose disjoint multi-service previews other users may attach unforced")
 	flag.IntVar(&resolverPort, "resolver-port", 0, "Dedicated port for PreviewResolverService (0 = share :8081 tunnel proxy port; or DIVERGE_RESOLVER_PORT)")
+	flag.StringVar(&allowedCRDVerbs, "allowed-crd-verbs", "", "Optional comma-separated allowlist of Kubernetes CRD verbs served via ConnectRPC/HTTP (empty = all; or DIVERGE_ALLOWED_CRD_VERBS)")
+	flag.BoolVar(&tunnelLegacyEnvSAR, "tunnel-legacy-env-sar", true, "Fall back to divergedev.com/environments SAR when divergedev.com/tunnels is denied (or DIVERGE_TUNNEL_LEGACY_ENV_SAR)")
+	flag.BoolVar(&disableTokenReview, "disable-token-review", false, "Disable Kubernetes TokenReview bearer authentication (requires OIDC or Macaroon auth; or DIVERGE_DISABLE_TOKEN_REVIEW)")
+	flag.DurationVar(&maxEnvironmentTTL, "max-environment-ttl", 0, "Maximum cumulative Environment lifetime enforced on ExtendTTL (0 = unlimited; or DIVERGE_MAX_ENVIRONMENT_TTL)")
 	flag.Parse()
 
 	explicitFlags := make(map[string]bool)
@@ -191,6 +199,30 @@ func main() {
 			}
 		}
 	}
+	if !explicitFlags["allowed-crd-verbs"] && allowedCRDVerbs == "" {
+		allowedCRDVerbs = os.Getenv("DIVERGE_ALLOWED_CRD_VERBS")
+	}
+	if !explicitFlags["tunnel-legacy-env-sar"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_TUNNEL_LEGACY_ENV_SAR")); v != "" {
+			tunnelLegacyEnvSAR = !strings.EqualFold(v, "false") && v != "0"
+		}
+	}
+	if !explicitFlags["disable-token-review"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_DISABLE_TOKEN_REVIEW")); v != "" {
+			disableTokenReview = strings.EqualFold(v, "true") || v == "1"
+		}
+	}
+	var maxEnvTTLEnvErr error
+	if !explicitFlags["max-environment-ttl"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_MAX_ENVIRONMENT_TTL")); v != "" {
+			parsed, parseErr := time.ParseDuration(v)
+			if parseErr != nil {
+				maxEnvTTLEnvErr = fmt.Errorf("invalid DIVERGE_MAX_ENVIRONMENT_TTL %q: %w", v, parseErr)
+			} else {
+				maxEnvironmentTTL = parsed
+			}
+		}
+	}
 
 	// Structured logger
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -219,6 +251,19 @@ func main() {
 
 	if resolverPortEnvErr != nil {
 		logger.Error("invalid resolver port", "error", resolverPortEnvErr)
+		os.Exit(1)
+	}
+	if maxEnvTTLEnvErr != nil {
+		logger.Error("invalid max environment ttl", "error", maxEnvTTLEnvErr)
+		os.Exit(1)
+	}
+	if maxEnvironmentTTL < 0 {
+		logger.Error("invalid max-environment-ttl: must be non-negative", "max_environment_ttl", maxEnvironmentTTL)
+		os.Exit(1)
+	}
+	crdVerbPolicy, err := server.ParseAllowedCRDVerbs(allowedCRDVerbs)
+	if err != nil {
+		logger.Error("invalid allowed-crd-verbs", "error", err)
 		os.Exit(1)
 	}
 	if err := validateResolverPort(resolverPort, addr, metricsAddr); err != nil {
@@ -304,7 +349,6 @@ func main() {
 	}
 
 	// Build composite auth provider
-	var authProvider auth.AuthProvider
 	exemptPrefixes := buildExemptPrefixes(dashboardEnabled, oidcIssuerURL != "")
 
 	// Resolve OIDC client secret from env if not set via flag
@@ -404,18 +448,10 @@ func main() {
 		logger.Info("OIDC SSO disabled (no --oidc-issuer-url)")
 	}
 
-	if oidcProvider != nil || macaroonAuthProvider != nil {
-		composite := auth.NewCompositeProvider(logger)
-		if oidcProvider != nil {
-			composite.Add("oidc", oidcProvider)
-		}
-		if macaroonAuthProvider != nil {
-			composite.Add("macaroon", macaroonAuthProvider)
-		}
-		composite.Add("tokenreview", tokenReviewProvider)
-		authProvider = composite
-	} else {
-		authProvider = tokenReviewProvider
+	authProvider, err := buildAuthProvider(logger, oidcProvider, macaroonAuthProvider, tokenReviewProvider, disableTokenReview)
+	if err != nil {
+		logger.Error("invalid authentication configuration", "error", err)
+		os.Exit(1)
 	}
 
 	loginURL := ""
@@ -447,18 +483,20 @@ func main() {
 
 	// Build the ConnectRPC mux
 	mux, tunnelMgr := server.NewServeMux(server.ServeMuxConfig{
-		Client:           crClient,
-		K8sClient:        k8sClient,
-		ClusterClients:   multicluster.NewManager(crClient, k8sClient, cfg, scheme),
-		InformerMgr:      informerMgr,
-		LogStreamer:      logStreamer,
-		StreamLimiter:    streamLimiter,
-		Logger:           logger,
-		AuditLogger:      auditLogger,
-		Version:          version,
-		DashboardEnabled: dashboardEnabled,
-		MacaroonVerifier: macaroonProvider,
-		TokenStore:       tokenStore,
+		Client:            crClient,
+		K8sClient:         k8sClient,
+		ClusterClients:    multicluster.NewManager(crClient, k8sClient, cfg, scheme),
+		InformerMgr:       informerMgr,
+		LogStreamer:       logStreamer,
+		StreamLimiter:     streamLimiter,
+		Logger:            logger,
+		AuditLogger:       auditLogger,
+		Version:           version,
+		DashboardEnabled:  dashboardEnabled,
+		MacaroonVerifier:  macaroonProvider,
+		TokenStore:        tokenStore,
+		AllowedCRDVerbs:   crdVerbPolicy,
+		MaxEnvironmentTTL: maxEnvironmentTTL,
 		TunnelConfig: &server.TunnelManagerConfig{
 			AllowedNamespaces:       parsedTunnelNamespaces,
 			DefaultNamespace:        defaultTunnelNamespace,
@@ -468,6 +506,7 @@ func main() {
 			DedicatedResolverPort:   resolverPort > 0,
 			ProxyServiceAddr:        tunnelProxyServiceAddr,
 			SharedPreviewOwners:     parsedSharedOwners,
+			LegacyEnvSAR:            &tunnelLegacyEnvSAR,
 		},
 	})
 
@@ -783,4 +822,30 @@ func validateResolverPort(resolverPort int, addr, metricsAddr string) error {
 		}
 	}
 	return nil
+}
+
+func buildAuthProvider(
+	logger *slog.Logger,
+	oidcProvider *auth.OIDCProvider,
+	macaroonAuthProvider *auth.MacaroonAuthProvider,
+	tokenReviewProvider auth.AuthProvider,
+	disableTokenReview bool,
+) (auth.AuthProvider, error) {
+	if disableTokenReview && oidcProvider == nil && macaroonAuthProvider == nil {
+		return nil, fmt.Errorf("--disable-token-review requires at least OIDC (--oidc-issuer-url) or Macaroon auth to be configured")
+	}
+	if oidcProvider != nil || macaroonAuthProvider != nil {
+		composite := auth.NewCompositeProvider(logger)
+		if oidcProvider != nil {
+			composite.Add("oidc", oidcProvider)
+		}
+		if macaroonAuthProvider != nil {
+			composite.Add("macaroon", macaroonAuthProvider)
+		}
+		if !disableTokenReview && tokenReviewProvider != nil {
+			composite.Add("tokenreview", tokenReviewProvider)
+		}
+		return composite, nil
+	}
+	return tokenReviewProvider, nil
 }

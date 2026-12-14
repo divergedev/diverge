@@ -1896,29 +1896,35 @@ func (*ServiceStatus) Descriptor() ([]byte, []int) {
 }
 
 type EnvironmentStatus struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	Phase              string                 `protobuf:"bytes,1,opt,name=phase,proto3" json:"phase,omitempty"`
-	Url                string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
-	Services           []string               `protobuf:"bytes,3,rep,name=services,proto3" json:"services,omitempty"`
-	DatabaseStatus     string                 `protobuf:"bytes,4,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
-	CreatedAt          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	ExpiresAt          *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	ObservedGeneration int64                  `protobuf:"varint,7,opt,name=observed_generation,json=observedGeneration,proto3" json:"observed_generation,omitempty"`
-	Conditions         []*Condition           `protobuf:"bytes,8,rep,name=conditions,proto3" json:"conditions,omitempty"`
-	CommitSha          string                 `protobuf:"bytes,9,opt,name=commit_sha,json=commitSha,proto3" json:"commit_sha,omitempty"`
-	CommentId          int32                  `protobuf:"varint,10,opt,name=comment_id,json=commentId,proto3" json:"comment_id,omitempty"`
-	CommitStatusUrl    string                 `protobuf:"bytes,11,opt,name=commit_status_url,json=commitStatusUrl,proto3" json:"commit_status_url,omitempty"`
-	TestStatus         *TestStatus            `protobuf:"bytes,12,opt,name=test_status,json=testStatus,proto3" json:"test_status,omitempty"`
-	MigrationStatus    string                 `protobuf:"bytes,13,opt,name=migration_status,json=migrationStatus,proto3" json:"migration_status,omitempty"`
-	MigrationMessage   string                 `protobuf:"bytes,14,opt,name=migration_message,json=migrationMessage,proto3" json:"migration_message,omitempty"`
-	PostDeployStatus   string                 `protobuf:"bytes,15,opt,name=post_deploy_status,json=postDeployStatus,proto3" json:"post_deploy_status,omitempty"`
-	FeatureConfigMap   string                 `protobuf:"bytes,16,opt,name=feature_config_map,json=featureConfigMap,proto3" json:"feature_config_map,omitempty"`
-	FeatureEnvVars     map[string]string      `protobuf:"bytes,17,rep,name=feature_env_vars,json=featureEnvVars,proto3" json:"feature_env_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	AsyncEnvVars       map[string]string      `protobuf:"bytes,18,rep,name=async_env_vars,json=asyncEnvVars,proto3" json:"async_env_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	DatabaseProvider   string                 `protobuf:"bytes,19,opt,name=database_provider,json=databaseProvider,proto3" json:"database_provider,omitempty"`
-	TargetCluster      string                 `protobuf:"bytes,20,opt,name=target_cluster,json=targetCluster,proto3" json:"target_cluster,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	Phase                   string                 `protobuf:"bytes,1,opt,name=phase,proto3" json:"phase,omitempty"`
+	Url                     string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	Services                []string               `protobuf:"bytes,3,rep,name=services,proto3" json:"services,omitempty"`
+	DatabaseStatus          string                 `protobuf:"bytes,4,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
+	CreatedAt               *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	ExpiresAt               *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	ObservedGeneration      int64                  `protobuf:"varint,7,opt,name=observed_generation,json=observedGeneration,proto3" json:"observed_generation,omitempty"`
+	Conditions              []*Condition           `protobuf:"bytes,8,rep,name=conditions,proto3" json:"conditions,omitempty"`
+	CommitSha               string                 `protobuf:"bytes,9,opt,name=commit_sha,json=commitSha,proto3" json:"commit_sha,omitempty"`
+	CommentId               int32                  `protobuf:"varint,10,opt,name=comment_id,json=commentId,proto3" json:"comment_id,omitempty"`
+	CommitStatusUrl         string                 `protobuf:"bytes,11,opt,name=commit_status_url,json=commitStatusUrl,proto3" json:"commit_status_url,omitempty"`
+	TestStatus              *TestStatus            `protobuf:"bytes,12,opt,name=test_status,json=testStatus,proto3" json:"test_status,omitempty"`
+	MigrationStatus         string                 `protobuf:"bytes,13,opt,name=migration_status,json=migrationStatus,proto3" json:"migration_status,omitempty"`
+	MigrationMessage        string                 `protobuf:"bytes,14,opt,name=migration_message,json=migrationMessage,proto3" json:"migration_message,omitempty"`
+	PostDeployStatus        string                 `protobuf:"bytes,15,opt,name=post_deploy_status,json=postDeployStatus,proto3" json:"post_deploy_status,omitempty"`
+	FeatureConfigMap        string                 `protobuf:"bytes,16,opt,name=feature_config_map,json=featureConfigMap,proto3" json:"feature_config_map,omitempty"`
+	FeatureEnvVars          map[string]string      `protobuf:"bytes,17,rep,name=feature_env_vars,json=featureEnvVars,proto3" json:"feature_env_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	AsyncEnvVars            map[string]string      `protobuf:"bytes,18,rep,name=async_env_vars,json=asyncEnvVars,proto3" json:"async_env_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	DatabaseProvider        string                 `protobuf:"bytes,19,opt,name=database_provider,json=databaseProvider,proto3" json:"database_provider,omitempty"`
+	TargetCluster           string                 `protobuf:"bytes,20,opt,name=target_cluster,json=targetCluster,proto3" json:"target_cluster,omitempty"`
+	MaxExpiresAt            *timestamppb.Timestamp `protobuf:"bytes,21,opt,name=max_expires_at,json=maxExpiresAt,proto3" json:"max_expires_at,omitempty"`
+	HibernateAt             *timestamppb.Timestamp `protobuf:"bytes,22,opt,name=hibernate_at,json=hibernateAt,proto3" json:"hibernate_at,omitempty"`
+	HibernatedAt            *timestamppb.Timestamp `protobuf:"bytes,23,opt,name=hibernated_at,json=hibernatedAt,proto3" json:"hibernated_at,omitempty"`
+	DeleteAfterHibernatedAt *timestamppb.Timestamp `protobuf:"bytes,24,opt,name=delete_after_hibernated_at,json=deleteAfterHibernatedAt,proto3" json:"delete_after_hibernated_at,omitempty"`
+	LastActivityAt          *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=last_activity_at,json=lastActivityAt,proto3" json:"last_activity_at,omitempty"`
+	PhaseChangedAt          *timestamppb.Timestamp `protobuf:"bytes,26,opt,name=phase_changed_at,json=phaseChangedAt,proto3" json:"phase_changed_at,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *EnvironmentStatus) Reset() {
@@ -2089,6 +2095,48 @@ func (x *EnvironmentStatus) GetTargetCluster() string {
 		return x.TargetCluster
 	}
 	return ""
+}
+
+func (x *EnvironmentStatus) GetMaxExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.MaxExpiresAt
+	}
+	return nil
+}
+
+func (x *EnvironmentStatus) GetHibernateAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HibernateAt
+	}
+	return nil
+}
+
+func (x *EnvironmentStatus) GetHibernatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HibernatedAt
+	}
+	return nil
+}
+
+func (x *EnvironmentStatus) GetDeleteAfterHibernatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.DeleteAfterHibernatedAt
+	}
+	return nil
+}
+
+func (x *EnvironmentStatus) GetLastActivityAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastActivityAt
+	}
+	return nil
+}
+
+func (x *EnvironmentStatus) GetPhaseChangedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PhaseChangedAt
+	}
+	return nil
 }
 
 type Environment struct {
@@ -3620,7 +3668,7 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"\x14last_transition_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x12lastTransitionTime\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x12\x18\n" +
 	"\amessage\x18\x06 \x01(\tR\amessage\"\x0f\n" +
-	"\rServiceStatus\"\xd9\b\n" +
+	"\rServiceStatus\"\x80\f\n" +
 	"\x11EnvironmentStatus\x12\x14\n" +
 	"\x05phase\x18\x01 \x01(\tR\x05phase\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12\x1a\n" +
@@ -3649,7 +3697,13 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"\x10feature_env_vars\x18\x11 \x03(\v27.diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntryR\x0efeatureEnvVars\x12[\n" +
 	"\x0easync_env_vars\x18\x12 \x03(\v25.diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntryR\fasyncEnvVars\x12+\n" +
 	"\x11database_provider\x18\x13 \x01(\tR\x10databaseProvider\x12%\n" +
-	"\x0etarget_cluster\x18\x14 \x01(\tR\rtargetCluster\x1aA\n" +
+	"\x0etarget_cluster\x18\x14 \x01(\tR\rtargetCluster\x12@\n" +
+	"\x0emax_expires_at\x18\x15 \x01(\v2\x1a.google.protobuf.TimestampR\fmaxExpiresAt\x12=\n" +
+	"\fhibernate_at\x18\x16 \x01(\v2\x1a.google.protobuf.TimestampR\vhibernateAt\x12?\n" +
+	"\rhibernated_at\x18\x17 \x01(\v2\x1a.google.protobuf.TimestampR\fhibernatedAt\x12W\n" +
+	"\x1adelete_after_hibernated_at\x18\x18 \x01(\v2\x1a.google.protobuf.TimestampR\x17deleteAfterHibernatedAt\x12D\n" +
+	"\x10last_activity_at\x18\x19 \x01(\v2\x1a.google.protobuf.TimestampR\x0elastActivityAt\x12D\n" +
+	"\x10phase_changed_at\x18\x1a \x01(\v2\x1a.google.protobuf.TimestampR\x0ephaseChangedAt\x1aA\n" +
 	"\x13FeatureEnvVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +
@@ -3888,54 +3942,60 @@ var file_diverge_v1alpha1_environment_proto_depIdxs = []int32{
 	18, // 34: diverge.v1alpha1.EnvironmentStatus.test_status:type_name -> diverge.v1alpha1.TestStatus
 	51, // 35: diverge.v1alpha1.EnvironmentStatus.feature_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntry
 	52, // 36: diverge.v1alpha1.EnvironmentStatus.async_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntry
-	22, // 37: diverge.v1alpha1.Environment.spec:type_name -> diverge.v1alpha1.EnvironmentSpec
-	25, // 38: diverge.v1alpha1.Environment.status:type_name -> diverge.v1alpha1.EnvironmentStatus
-	56, // 39: diverge.v1alpha1.Environment.created_at:type_name -> google.protobuf.Timestamp
-	53, // 40: diverge.v1alpha1.Environment.labels:type_name -> diverge.v1alpha1.Environment.LabelsEntry
-	54, // 41: diverge.v1alpha1.Environment.annotations:type_name -> diverge.v1alpha1.Environment.AnnotationsEntry
-	26, // 42: diverge.v1alpha1.CreateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
-	26, // 43: diverge.v1alpha1.CreateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
-	26, // 44: diverge.v1alpha1.GetEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
-	26, // 45: diverge.v1alpha1.ListEnvironmentsResponse.environments:type_name -> diverge.v1alpha1.Environment
-	26, // 46: diverge.v1alpha1.UpdateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
-	57, // 47: diverge.v1alpha1.UpdateEnvironmentRequest.update_mask:type_name -> google.protobuf.FieldMask
-	26, // 48: diverge.v1alpha1.UpdateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
-	55, // 49: diverge.v1alpha1.ExtendTTLRequest.extend_by:type_name -> google.protobuf.Duration
-	26, // 50: diverge.v1alpha1.ExtendTTLResponse.environment:type_name -> diverge.v1alpha1.Environment
-	58, // 51: diverge.v1alpha1.WatchEnvironmentsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
-	26, // 52: diverge.v1alpha1.WatchEnvironmentsResponse.environment:type_name -> diverge.v1alpha1.Environment
-	56, // 53: diverge.v1alpha1.WatchEnvironmentsResponse.timestamp:type_name -> google.protobuf.Timestamp
-	56, // 54: diverge.v1alpha1.StreamLogsRequest.since_time:type_name -> google.protobuf.Timestamp
-	56, // 55: diverge.v1alpha1.StreamLogsResponse.timestamp:type_name -> google.protobuf.Timestamp
-	56, // 56: diverge.v1alpha1.HookJob.created_at:type_name -> google.protobuf.Timestamp
-	56, // 57: diverge.v1alpha1.HookJob.completed_at:type_name -> google.protobuf.Timestamp
-	43, // 58: diverge.v1alpha1.ListHookJobsResponse.jobs:type_name -> diverge.v1alpha1.HookJob
-	43, // 59: diverge.v1alpha1.RetryHookResponse.job:type_name -> diverge.v1alpha1.HookJob
-	27, // 60: diverge.v1alpha1.EnvironmentService.CreateEnvironment:input_type -> diverge.v1alpha1.CreateEnvironmentRequest
-	29, // 61: diverge.v1alpha1.EnvironmentService.GetEnvironment:input_type -> diverge.v1alpha1.GetEnvironmentRequest
-	31, // 62: diverge.v1alpha1.EnvironmentService.ListEnvironments:input_type -> diverge.v1alpha1.ListEnvironmentsRequest
-	33, // 63: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:input_type -> diverge.v1alpha1.UpdateEnvironmentRequest
-	35, // 64: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:input_type -> diverge.v1alpha1.DeleteEnvironmentRequest
-	37, // 65: diverge.v1alpha1.EnvironmentService.ExtendTTL:input_type -> diverge.v1alpha1.ExtendTTLRequest
-	39, // 66: diverge.v1alpha1.EnvironmentService.WatchEnvironments:input_type -> diverge.v1alpha1.WatchEnvironmentsRequest
-	41, // 67: diverge.v1alpha1.EnvironmentService.StreamLogs:input_type -> diverge.v1alpha1.StreamLogsRequest
-	44, // 68: diverge.v1alpha1.EnvironmentService.ListHookJobs:input_type -> diverge.v1alpha1.ListHookJobsRequest
-	46, // 69: diverge.v1alpha1.EnvironmentService.RetryHook:input_type -> diverge.v1alpha1.RetryHookRequest
-	28, // 70: diverge.v1alpha1.EnvironmentService.CreateEnvironment:output_type -> diverge.v1alpha1.CreateEnvironmentResponse
-	30, // 71: diverge.v1alpha1.EnvironmentService.GetEnvironment:output_type -> diverge.v1alpha1.GetEnvironmentResponse
-	32, // 72: diverge.v1alpha1.EnvironmentService.ListEnvironments:output_type -> diverge.v1alpha1.ListEnvironmentsResponse
-	34, // 73: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:output_type -> diverge.v1alpha1.UpdateEnvironmentResponse
-	36, // 74: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:output_type -> diverge.v1alpha1.DeleteEnvironmentResponse
-	38, // 75: diverge.v1alpha1.EnvironmentService.ExtendTTL:output_type -> diverge.v1alpha1.ExtendTTLResponse
-	40, // 76: diverge.v1alpha1.EnvironmentService.WatchEnvironments:output_type -> diverge.v1alpha1.WatchEnvironmentsResponse
-	42, // 77: diverge.v1alpha1.EnvironmentService.StreamLogs:output_type -> diverge.v1alpha1.StreamLogsResponse
-	45, // 78: diverge.v1alpha1.EnvironmentService.ListHookJobs:output_type -> diverge.v1alpha1.ListHookJobsResponse
-	47, // 79: diverge.v1alpha1.EnvironmentService.RetryHook:output_type -> diverge.v1alpha1.RetryHookResponse
-	70, // [70:80] is the sub-list for method output_type
-	60, // [60:70] is the sub-list for method input_type
-	60, // [60:60] is the sub-list for extension type_name
-	60, // [60:60] is the sub-list for extension extendee
-	0,  // [0:60] is the sub-list for field type_name
+	56, // 37: diverge.v1alpha1.EnvironmentStatus.max_expires_at:type_name -> google.protobuf.Timestamp
+	56, // 38: diverge.v1alpha1.EnvironmentStatus.hibernate_at:type_name -> google.protobuf.Timestamp
+	56, // 39: diverge.v1alpha1.EnvironmentStatus.hibernated_at:type_name -> google.protobuf.Timestamp
+	56, // 40: diverge.v1alpha1.EnvironmentStatus.delete_after_hibernated_at:type_name -> google.protobuf.Timestamp
+	56, // 41: diverge.v1alpha1.EnvironmentStatus.last_activity_at:type_name -> google.protobuf.Timestamp
+	56, // 42: diverge.v1alpha1.EnvironmentStatus.phase_changed_at:type_name -> google.protobuf.Timestamp
+	22, // 43: diverge.v1alpha1.Environment.spec:type_name -> diverge.v1alpha1.EnvironmentSpec
+	25, // 44: diverge.v1alpha1.Environment.status:type_name -> diverge.v1alpha1.EnvironmentStatus
+	56, // 45: diverge.v1alpha1.Environment.created_at:type_name -> google.protobuf.Timestamp
+	53, // 46: diverge.v1alpha1.Environment.labels:type_name -> diverge.v1alpha1.Environment.LabelsEntry
+	54, // 47: diverge.v1alpha1.Environment.annotations:type_name -> diverge.v1alpha1.Environment.AnnotationsEntry
+	26, // 48: diverge.v1alpha1.CreateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
+	26, // 49: diverge.v1alpha1.CreateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
+	26, // 50: diverge.v1alpha1.GetEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
+	26, // 51: diverge.v1alpha1.ListEnvironmentsResponse.environments:type_name -> diverge.v1alpha1.Environment
+	26, // 52: diverge.v1alpha1.UpdateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
+	57, // 53: diverge.v1alpha1.UpdateEnvironmentRequest.update_mask:type_name -> google.protobuf.FieldMask
+	26, // 54: diverge.v1alpha1.UpdateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
+	55, // 55: diverge.v1alpha1.ExtendTTLRequest.extend_by:type_name -> google.protobuf.Duration
+	26, // 56: diverge.v1alpha1.ExtendTTLResponse.environment:type_name -> diverge.v1alpha1.Environment
+	58, // 57: diverge.v1alpha1.WatchEnvironmentsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
+	26, // 58: diverge.v1alpha1.WatchEnvironmentsResponse.environment:type_name -> diverge.v1alpha1.Environment
+	56, // 59: diverge.v1alpha1.WatchEnvironmentsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	56, // 60: diverge.v1alpha1.StreamLogsRequest.since_time:type_name -> google.protobuf.Timestamp
+	56, // 61: diverge.v1alpha1.StreamLogsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	56, // 62: diverge.v1alpha1.HookJob.created_at:type_name -> google.protobuf.Timestamp
+	56, // 63: diverge.v1alpha1.HookJob.completed_at:type_name -> google.protobuf.Timestamp
+	43, // 64: diverge.v1alpha1.ListHookJobsResponse.jobs:type_name -> diverge.v1alpha1.HookJob
+	43, // 65: diverge.v1alpha1.RetryHookResponse.job:type_name -> diverge.v1alpha1.HookJob
+	27, // 66: diverge.v1alpha1.EnvironmentService.CreateEnvironment:input_type -> diverge.v1alpha1.CreateEnvironmentRequest
+	29, // 67: diverge.v1alpha1.EnvironmentService.GetEnvironment:input_type -> diverge.v1alpha1.GetEnvironmentRequest
+	31, // 68: diverge.v1alpha1.EnvironmentService.ListEnvironments:input_type -> diverge.v1alpha1.ListEnvironmentsRequest
+	33, // 69: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:input_type -> diverge.v1alpha1.UpdateEnvironmentRequest
+	35, // 70: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:input_type -> diverge.v1alpha1.DeleteEnvironmentRequest
+	37, // 71: diverge.v1alpha1.EnvironmentService.ExtendTTL:input_type -> diverge.v1alpha1.ExtendTTLRequest
+	39, // 72: diverge.v1alpha1.EnvironmentService.WatchEnvironments:input_type -> diverge.v1alpha1.WatchEnvironmentsRequest
+	41, // 73: diverge.v1alpha1.EnvironmentService.StreamLogs:input_type -> diverge.v1alpha1.StreamLogsRequest
+	44, // 74: diverge.v1alpha1.EnvironmentService.ListHookJobs:input_type -> diverge.v1alpha1.ListHookJobsRequest
+	46, // 75: diverge.v1alpha1.EnvironmentService.RetryHook:input_type -> diverge.v1alpha1.RetryHookRequest
+	28, // 76: diverge.v1alpha1.EnvironmentService.CreateEnvironment:output_type -> diverge.v1alpha1.CreateEnvironmentResponse
+	30, // 77: diverge.v1alpha1.EnvironmentService.GetEnvironment:output_type -> diverge.v1alpha1.GetEnvironmentResponse
+	32, // 78: diverge.v1alpha1.EnvironmentService.ListEnvironments:output_type -> diverge.v1alpha1.ListEnvironmentsResponse
+	34, // 79: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:output_type -> diverge.v1alpha1.UpdateEnvironmentResponse
+	36, // 80: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:output_type -> diverge.v1alpha1.DeleteEnvironmentResponse
+	38, // 81: diverge.v1alpha1.EnvironmentService.ExtendTTL:output_type -> diverge.v1alpha1.ExtendTTLResponse
+	40, // 82: diverge.v1alpha1.EnvironmentService.WatchEnvironments:output_type -> diverge.v1alpha1.WatchEnvironmentsResponse
+	42, // 83: diverge.v1alpha1.EnvironmentService.StreamLogs:output_type -> diverge.v1alpha1.StreamLogsResponse
+	45, // 84: diverge.v1alpha1.EnvironmentService.ListHookJobs:output_type -> diverge.v1alpha1.ListHookJobsResponse
+	47, // 85: diverge.v1alpha1.EnvironmentService.RetryHook:output_type -> diverge.v1alpha1.RetryHookResponse
+	76, // [76:86] is the sub-list for method output_type
+	66, // [66:76] is the sub-list for method input_type
+	66, // [66:66] is the sub-list for extension type_name
+	66, // [66:66] is the sub-list for extension extendee
+	0,  // [0:66] is the sub-list for field type_name
 }
 
 func init() { file_diverge_v1alpha1_environment_proto_init() }

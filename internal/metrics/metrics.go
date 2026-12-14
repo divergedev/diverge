@@ -144,6 +144,33 @@ var (
 		},
 		[]string{"provider", "action"},
 	)
+
+	// EnvironmentTerminatingSeconds tracks how long an environment has been stuck in Terminating phase.
+	EnvironmentTerminatingSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "diverge_environment_terminating_seconds",
+			Help: "Seconds an environment has been in Terminating phase",
+		},
+		[]string{"environment", "namespace"},
+	)
+
+	// EnvironmentHibernatedSeconds tracks how long an environment has been hibernated.
+	EnvironmentHibernatedSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "diverge_environment_hibernated_seconds",
+			Help: "Seconds an environment has been hibernated",
+		},
+		[]string{"environment", "namespace"},
+	)
+
+	// SweeperReapedTotal counts resources reaped or detached by the background lifecycle sweeper.
+	SweeperReapedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "diverge_sweeper_reaped_total",
+			Help: "Resources reaped or detached by the lifecycle sweeper",
+		},
+		[]string{"reason"},
+	)
 )
 
 func init() {
@@ -162,5 +189,8 @@ func init() {
 		DeployDuration,
 		RoutingReconcileDuration,
 		WebhookProcessDuration,
+		EnvironmentTerminatingSeconds,
+		EnvironmentHibernatedSeconds,
+		SweeperReapedTotal,
 	)
 }

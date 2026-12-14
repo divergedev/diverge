@@ -134,4 +134,69 @@ func TestExtendTTL(t *testing.T) {
 		assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
 		assert.Contains(t, err.Error(), "environment is being deleted")
 	})
+
+	t.Run("Cumulative max lifetime enforced", func(t *testing.T) {
+		_, cMax, k8sMax, logMax := buildEnvTestSetup()
+		svcMax := NewEnvironmentService(cMax, k8sMax, nil, nil, NewStreamLimiter(250, 20), logMax, NewAuditLogger(logMax))
+		svcMax.(*EnvironmentService).maxEnvironmentTTL = 48 * time.Hour
+
+		created := time.Now().Add(-40 * time.Hour)
+		cappedEnv := &v1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "capped-env",
+				Namespace: "default",
+			},
+			Spec: v1alpha1.EnvironmentSpec{
+				Lifecycle: v1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 42 * time.Hour},
+				},
+			},
+			Status: v1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: created},
+				ExpiresAt: &metav1.Time{Time: created.Add(42 * time.Hour)},
+			},
+		}
+		require.NoError(t, cMax.Create(ctx, cappedEnv))
+
+		// Extending by 10h would reach 52h > 48h cap -> rejected
+		_, err := svcMax.ExtendTTL(ctx, connect.NewRequest(&pb.ExtendTTLRequest{
+			Name:      "capped-env",
+			Namespace: "default",
+			ExtendBy:  durationpb.New(10 * time.Hour),
+		}))
+		require.Error(t, err)
+		assert.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		assert.Contains(t, err.Error(), "max environment lifetime")
+
+		// Extending by 4h stays at 46h <= 48h -> allowed
+		_, err = svcMax.ExtendTTL(ctx, connect.NewRequest(&pb.ExtendTTLRequest{
+			Name:      "capped-env",
+			Namespace: "default",
+			ExtendBy:  durationpb.New(4 * time.Hour),
+		}))
+		require.NoError(t, err)
+	})
+
+	t.Run("Read-only CRDVerbPolicy denies ExtendTTL and CreateEnvironment", func(t *testing.T) {
+		_, cRO, k8sRO, logRO := buildEnvTestSetup()
+		svcRO := NewEnvironmentService(cRO, k8sRO, nil, nil, NewStreamLimiter(250, 20), logRO, NewAuditLogger(logRO))
+		roPolicy, err := ParseAllowedCRDVerbs("get,list,watch")
+		require.NoError(t, err)
+		svcRO.(*EnvironmentService).allowedCRDVerbs = roPolicy
+
+		_, err = svcRO.CreateEnvironment(ctx, connect.NewRequest(&pb.CreateEnvironmentRequest{
+			Namespace:   "default",
+			Environment: &pb.Environment{Name: "ro-env", Namespace: "default"},
+		}))
+		require.Error(t, err)
+		assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+
+		_, err = svcRO.ExtendTTL(ctx, connect.NewRequest(&pb.ExtendTTLRequest{
+			Name:      "test-env",
+			Namespace: "default",
+			ExtendBy:  durationpb.New(1 * time.Hour),
+		}))
+		require.Error(t, err)
+		assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	})
 }

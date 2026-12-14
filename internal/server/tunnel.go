@@ -74,6 +74,7 @@ type TunnelManagerConfig struct {
 	SharedPreviewOwners     []string
 	SARRecheckInterval      time.Duration
 	MaxTunnelLifetime       time.Duration
+	LegacyEnvSAR            *bool
 }
 
 type TunnelManager struct {
@@ -102,6 +103,7 @@ type TunnelManager struct {
 	sharedPreviewOwners     map[string]bool
 	sarRecheckInterval      time.Duration
 	maxTunnelLifetime       time.Duration
+	legacyEnvSAR            bool
 
 	shuttingDown atomic.Bool
 	activeWg     sync.WaitGroup
@@ -175,6 +177,10 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 	if cfg.CreatePerTunnelServices != nil {
 		createServices = *cfg.CreatePerTunnelServices
 	}
+	legacyEnvSAR := true
+	if cfg.LegacyEnvSAR != nil {
+		legacyEnvSAR = *cfg.LegacyEnvSAR
+	}
 
 	allowedNS := make(map[string]bool, len(cfg.AllowedNamespaces))
 	for _, ns := range cfg.AllowedNamespaces {
@@ -222,6 +228,7 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 		sharedPreviewOwners:     sharedOwners,
 		sarRecheckInterval:      sarInterval,
 		maxTunnelLifetime:       maxLifetime,
+		legacyEnvSAR:            legacyEnvSAR,
 	}
 	if cfg.Directory != nil {
 		tm.directory = cfg.Directory
@@ -480,7 +487,7 @@ func (tm *TunnelManager) Tunnel(ctx context.Context, stream *connect.BidiStream[
 	}
 
 	// 2. RBAC check
-	if err := AuthorizeAction(admitCtx, tm.k8sClient, tm.auditLogger, "create", namespace, "environments"); err != nil {
+	if err := AuthorizeTunnelAction(admitCtx, tm.k8sClient, tm.auditLogger, tm.logger, "create", namespace, tm.legacyEnvSAR); err != nil {
 		return err
 	}
 
@@ -539,13 +546,7 @@ func (tm *TunnelManager) Tunnel(ctx context.Context, stream *connect.BidiStream[
 		MetadataJSON:     metadataJSON,
 		Force:            effectiveReg.Force,
 		CheckCrossUserForce: func(_ string) error {
-			if err := AuthorizeAction(admitCtx, tm.k8sClient, tm.auditLogger, "update", namespace, "environments"); err != nil {
-				return err
-			}
-			if err := AuthorizeAction(admitCtx, tm.k8sClient, tm.auditLogger, "delete", namespace, "environments"); err != nil {
-				return err
-			}
-			return nil
+			return AuthorizeTunnelAction(admitCtx, tm.k8sClient, tm.auditLogger, tm.logger, "delete", namespace, tm.legacyEnvSAR)
 		},
 	})
 	if err != nil {
@@ -755,7 +756,7 @@ func (tm *TunnelManager) startTunnelLifetimeAndMaintenance(
 					tCancel()
 					return
 				}
-				if sarErr := AuthorizeAction(checkCtx, tm.k8sClient, tm.auditLogger, "create", at.namespace, "environments"); sarErr != nil && tCtx.Err() == nil {
+				if sarErr := AuthorizeTunnelAction(checkCtx, tm.k8sClient, tm.auditLogger, tm.logger, "create", at.namespace, tm.legacyEnvSAR); sarErr != nil && tCtx.Err() == nil {
 					tm.logger.Warn("tunnel SAR re-check failed, closing", "preview-id", at.previewID, "user", at.owner, "err", sarErr)
 					at.sendCloseFn(pb.CloseCode_CLOSE_CODE_AUTH_EXPIRED, "authorization revoked")
 					tCancel()
@@ -1296,10 +1297,7 @@ func (tm *TunnelManager) validatePreviewOwnership(ctx context.Context, reg *pb.T
 			continue
 		}
 		if reg.Force {
-			if err := AuthorizeAction(ctx, tm.k8sClient, tm.auditLogger, "update", namespace, "environments"); err != nil {
-				return err
-			}
-			if err := AuthorizeAction(ctx, tm.k8sClient, tm.auditLogger, "delete", namespace, "environments"); err != nil {
+			if err := AuthorizeTunnelAction(ctx, tm.k8sClient, tm.auditLogger, tm.logger, "delete", namespace, tm.legacyEnvSAR); err != nil {
 				return err
 			}
 			continue

@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -14,23 +15,36 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// PreviewGroupValidationOptions configures optional admission bounds for PreviewGroup resources.
+type PreviewGroupValidationOptions struct {
+	MaxTTL      time.Duration
+	MaxServices int
+}
+
 // SetupPreviewGroupWebhookWithManager registers the validating webhook.
 func SetupPreviewGroupWebhookWithManager(mgr ctrl.Manager) error {
+	return SetupPreviewGroupWebhookWithOptions(mgr, PreviewGroupValidationOptions{})
+}
+
+// SetupPreviewGroupWebhookWithOptions registers the validating webhook with optional bounds.
+func SetupPreviewGroupWebhookWithOptions(mgr ctrl.Manager, opts PreviewGroupValidationOptions) error {
 	return ctrl.NewWebhookManagedBy(mgr, &PreviewGroup{}).
-		WithValidator(&previewGroupValidator{}).
+		WithValidator(&previewGroupValidator{opts: opts}).
 		Complete()
 }
 
 // +kubebuilder:webhook:path=/validate-divergedev-com-v1alpha1-previewgroup,mutating=false,failurePolicy=fail,sideEffects=None,groups=divergedev.com,resources=previewgroups,verbs=create;update,versions=v1alpha1,name=vpreviewgroup.divergedev.com,admissionReviewVersions=v1
 
 // previewGroupValidator validates PreviewGroup resources.
-type previewGroupValidator struct{}
+type previewGroupValidator struct {
+	opts PreviewGroupValidationOptions
+}
 
 var _ admission.Validator[*PreviewGroup] = &previewGroupValidator{}
 
 // ValidateCreate validates a new PreviewGroup.
 func (v *previewGroupValidator) ValidateCreate(_ context.Context, pg *PreviewGroup) (admission.Warnings, error) {
-	return nil, validatePreviewGroup(pg).ToAggregate()
+	return nil, ValidatePreviewGroupWithOptions(pg, v.opts).ToAggregate()
 }
 
 // ValidateUpdate validates an updated PreviewGroup.
@@ -38,7 +52,31 @@ func (v *previewGroupValidator) ValidateUpdate(_ context.Context, oldPG *Preview
 	if newPG != nil && newPG.DeletionTimestamp != nil {
 		return nil, validatePreviewGroupClusterRefImmutability(oldPG, newPG).ToAggregate()
 	}
-	return nil, ValidatePreviewGroupUpdate(oldPG, newPG).ToAggregate()
+	errs := append(ValidatePreviewGroupWithOptions(newPG, v.opts), validatePreviewGroupClusterRefImmutability(oldPG, newPG)...)
+	return nil, errs.ToAggregate()
+}
+
+// ValidatePreviewGroupWithOptions performs structural and optional TTL/service-count validation on a PreviewGroup.
+func ValidatePreviewGroupWithOptions(pg *PreviewGroup, opts PreviewGroupValidationOptions) field.ErrorList {
+	allErrs := validatePreviewGroup(pg)
+	if pg == nil {
+		return allErrs
+	}
+	if opts.MaxTTL > 0 && pg.Spec.Lifecycle != nil && pg.Spec.Lifecycle.TTL != nil && pg.Spec.Lifecycle.TTL.Duration > opts.MaxTTL {
+		allErrs = append(allErrs, field.Invalid(
+			field.NewPath("spec", "lifecycle", "ttl"),
+			pg.Spec.Lifecycle.TTL.Duration.String(),
+			fmt.Sprintf("must not exceed max preview group TTL (%s)", opts.MaxTTL),
+		))
+	}
+	if opts.MaxServices > 0 && len(pg.Spec.Services) > opts.MaxServices {
+		allErrs = append(allErrs, field.TooMany(
+			field.NewPath("spec", "services"),
+			len(pg.Spec.Services),
+			opts.MaxServices,
+		))
+	}
+	return allErrs
 }
 
 // EffectivePreviewGroupClusterRef resolves the effective ClusterTargetRef for a service within a PreviewGroup,
