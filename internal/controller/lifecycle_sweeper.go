@@ -3,11 +3,14 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -40,6 +43,19 @@ type LifecycleSweeper struct {
 
 	mu             sync.Mutex
 	notFoundCounts map[string]int
+	lastCheckedAt  map[string]time.Time
+}
+
+type scmTarget struct {
+	key      string
+	provider string
+	project  string
+	mr       int
+}
+
+type scmSweepDecision struct {
+	shouldReap bool
+	reason     string
 }
 
 // NeedLeaderElection ensures only the active controller leader runs sweeps.
@@ -100,6 +116,39 @@ func isKnownRemoteSCM(provider, project string, mr int) bool {
 	}
 }
 
+func cleanupOnMergeEnabled(pg *divergeiov1alpha1.PreviewGroup) bool {
+	if pg == nil || pg.Spec.Lifecycle == nil {
+		return true
+	}
+	return pg.Spec.Lifecycle.CleanupOnMerge
+}
+
+func effectiveCreatedTime(createdAt *metav1.Time, creationTS metav1.Time) *metav1.Time {
+	if createdAt != nil && !createdAt.IsZero() {
+		return createdAt
+	}
+	if !creationTS.IsZero() {
+		return &creationTS
+	}
+	return nil
+}
+
+func objectDeletePreconditions(uid types.UID, rv string) []client.DeleteOption {
+	if uid == "" && rv == "" {
+		return nil
+	}
+	precond := &metav1.Preconditions{}
+	if uid != "" {
+		u := uid
+		precond.UID = &u
+	}
+	if rv != "" {
+		r := rv
+		precond.ResourceVersion = &r
+	}
+	return []client.DeleteOption{&client.DeleteOptions{Preconditions: precond}}
+}
+
 // SweepOnce executes one full sweep across Environments and PreviewGroups.
 func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 	if s == nil || s.Client == nil {
@@ -112,66 +161,31 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 	if maxReqs <= 0 {
 		maxReqs = defaultSCMMaxReqPerSweep
 	}
-	reqsUsed := 0
-	sweepCache := make(map[string]notifier.ChangeState)
 
-	checkSCM := func(provider, project string, mr int) (bool, string) {
-		if s.ChangeChecker == nil || !isKnownRemoteSCM(provider, project, mr) {
-			return false, ""
-		}
-		key := scmKey(provider, project, mr)
-		state, cached := sweepCache[key]
-		if !cached {
-			if reqsUsed >= maxReqs {
-				return false, ""
-			}
-			reqsUsed++
-			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			st, err := s.ChangeChecker.CheckChangeState(qCtx, provider, project, mr)
-			cancel()
-			if err != nil {
-				logger.V(1).Info("SCM change state check failed (failing open)", "provider", provider, "project", project, "mr", mr, "error", err)
-				sweepCache[key] = notifier.ChangeStateUnknown
-				return false, ""
-			}
-			state = st
-			sweepCache[key] = st
-		}
-
-		s.mu.Lock()
-		if s.notFoundCounts == nil {
-			s.notFoundCounts = make(map[string]int)
-		}
-		switch state {
-		case notifier.ChangeStateMerged, notifier.ChangeStateClosed:
-			delete(s.notFoundCounts, key)
-			s.mu.Unlock()
-			return true, "scm_" + string(state)
-		case notifier.ChangeStateNotFound:
-			s.notFoundCounts[key]++
-			count := s.notFoundCounts[key]
-			if count >= notFoundConfirmationCount {
-				delete(s.notFoundCounts, key)
-				s.mu.Unlock()
-				return true, "scm_not_found"
-			}
-			s.mu.Unlock()
-			return false, ""
-		case notifier.ChangeStateOpen:
-			delete(s.notFoundCounts, key)
-			s.mu.Unlock()
-			return false, ""
-		default:
-			s.mu.Unlock()
-			return false, ""
-		}
-	}
-
-	// 1. Sweep Environments
 	var envList divergeiov1alpha1.EnvironmentList
 	if err := s.Client.List(ctx, &envList); err != nil {
 		return fmt.Errorf("sweep list environments: %w", err)
 	}
+	var pgList divergeiov1alpha1.PreviewGroupList
+	if err := s.Client.List(ctx, &pgList); err != nil {
+		return fmt.Errorf("sweep list previewgroups: %w", err)
+	}
+
+	envBackstopReasons := make([]string, len(envList.Items))
+	pgBackstopReasons := make([]string, len(pgList.Items))
+	candidateMap := make(map[string]scmTarget)
+
+	addCandidate := func(provider, project string, mr int) {
+		if s.ChangeChecker == nil || !isKnownRemoteSCM(provider, project, mr) {
+			return
+		}
+		k := scmKey(provider, project, mr)
+		if _, exists := candidateMap[k]; !exists {
+			candidateMap[k] = scmTarget{key: k, provider: provider, project: project, mr: mr}
+		}
+	}
+
+	// Pass 1: publish gauges, compute backstop reasons, and collect candidate SCM keys across both kinds.
 	for i := range envList.Items {
 		env := &envList.Items[i]
 		if !env.DeletionTimestamp.IsZero() {
@@ -195,20 +209,122 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 				metrics.EnvironmentHibernatedSeconds.WithLabelValues(env.Name, env.Namespace).Set(now.Sub(hibStart).Seconds())
 			}
 		}
-
 		if isPreviewGroupChildEnvironment(env) {
 			continue
 		}
+		reason := s.backstopEnvironmentReason(env, now)
+		envBackstopReasons[i] = reason
+		if reason == "" {
+			addCandidate(env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR)
+		}
+	}
 
-		reapReason := s.backstopEnvironmentReason(env, now)
-		if reapReason == "" {
-			if shouldReap, reason := checkSCM(env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR); shouldReap {
-				reapReason = reason
+	pgMembers := make([][]previewgroup.MemberRecord, len(pgList.Items))
+	for i := range pgList.Items {
+		pg := &pgList.Items[i]
+		if !pg.DeletionTimestamp.IsZero() {
+			continue
+		}
+		reason := s.backstopPreviewGroupReason(pg, now)
+		pgBackstopReasons[i] = reason
+		if reason != "" {
+			continue
+		}
+		members := previewgroup.ParseMembers(pg)
+		pgMembers[i] = members
+		for _, m := range members {
+			addCandidate(m.Provider, m.Project, m.MR)
+		}
+		if len(members) == 0 && cleanupOnMergeEnabled(pg) {
+			addCandidate(pg.Spec.Source.Provider, pg.Spec.Source.Project, pg.Spec.Source.MR)
+		}
+	}
+
+	// Pass 2: rotate SCM checks fairly across sweeps using oldest lastCheckedAt first,
+	// querying and updating 404 confirmation state at most once per unique key per sweep.
+	scmDecisions := make(map[string]scmSweepDecision, len(candidateMap))
+	if len(candidateMap) > 0 && s.ChangeChecker != nil {
+		candidates := make([]scmTarget, 0, len(candidateMap))
+		for _, target := range candidateMap {
+			candidates = append(candidates, target)
+		}
+
+		s.mu.Lock()
+		lastCheckedSnapshot := make(map[string]time.Time, len(candidates))
+		for _, c := range candidates {
+			lastCheckedSnapshot[c.key] = s.lastCheckedAt[c.key]
+		}
+		s.mu.Unlock()
+
+		sort.Slice(candidates, func(i, j int) bool {
+			ti := lastCheckedSnapshot[candidates[i].key]
+			tj := lastCheckedSnapshot[candidates[j].key]
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return candidates[i].key < candidates[j].key
+		})
+
+		limit := len(candidates)
+		if limit > maxReqs {
+			limit = maxReqs
+		}
+		for _, target := range candidates[:limit] {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			st, err := s.ChangeChecker.CheckChangeState(qCtx, target.provider, target.project, target.mr)
+			cancel()
+
+			s.mu.Lock()
+			if s.lastCheckedAt == nil {
+				s.lastCheckedAt = make(map[string]time.Time)
+			}
+			s.lastCheckedAt[target.key] = now
+			if s.notFoundCounts == nil {
+				s.notFoundCounts = make(map[string]int)
+			}
+			if err != nil {
+				logger.V(1).Info("SCM change state check failed (failing open)", "provider", target.provider, "project", target.project, "mr", target.mr, "error", err)
+				s.mu.Unlock()
+				continue
+			}
+
+			var dec scmSweepDecision
+			switch st {
+			case notifier.ChangeStateMerged, notifier.ChangeStateClosed:
+				delete(s.notFoundCounts, target.key)
+				dec = scmSweepDecision{shouldReap: true, reason: "scm_" + string(st)}
+			case notifier.ChangeStateNotFound:
+				s.notFoundCounts[target.key]++
+				if s.notFoundCounts[target.key] >= notFoundConfirmationCount {
+					delete(s.notFoundCounts, target.key)
+					dec = scmSweepDecision{shouldReap: true, reason: "scm_not_found"}
+				}
+			case notifier.ChangeStateOpen:
+				delete(s.notFoundCounts, target.key)
+			}
+			s.mu.Unlock()
+			scmDecisions[target.key] = dec
+		}
+	}
+
+	// Pass 3: execute Environment deletions.
+	for i := range envList.Items {
+		env := &envList.Items[i]
+		if !env.DeletionTimestamp.IsZero() || isPreviewGroupChildEnvironment(env) {
+			continue
+		}
+		reapReason := envBackstopReasons[i]
+		if reapReason == "" && isKnownRemoteSCM(env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR) {
+			if dec, ok := scmDecisions[scmKey(env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR)]; ok && dec.shouldReap {
+				reapReason = dec.reason
 				_, _ = previewgroup.DetachMemberByPR(ctx, s.Client, env.Spec.Source.Provider, env.Spec.Source.Project, env.Spec.Source.MR, env.Namespace+"/"+env.Name)
 			}
 		}
 		if reapReason != "" {
-			if err := s.Client.Delete(ctx, env); err != nil && !apierrors.IsNotFound(err) {
+			if err := s.Client.Delete(ctx, env, objectDeletePreconditions(env.UID, env.ResourceVersion)...); err != nil {
+				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+					continue
+				}
 				logger.Error(err, "failed to delete environment during sweep", "environment", env.Name, "namespace", env.Namespace, "reason", reapReason)
 				continue
 			}
@@ -219,20 +335,18 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 		}
 	}
 
-	// 2. Sweep PreviewGroups
-	var pgList divergeiov1alpha1.PreviewGroupList
-	if err := s.Client.List(ctx, &pgList); err != nil {
-		return fmt.Errorf("sweep list previewgroups: %w", err)
-	}
+	// Pass 4: execute PreviewGroup deletions and member detachments.
 	for i := range pgList.Items {
 		pg := &pgList.Items[i]
 		if !pg.DeletionTimestamp.IsZero() {
 			continue
 		}
-
-		reapReason := s.backstopPreviewGroupReason(pg, now)
+		reapReason := pgBackstopReasons[i]
 		if reapReason != "" {
-			if err := s.Client.Delete(ctx, pg); err != nil && !apierrors.IsNotFound(err) {
+			if err := s.Client.Delete(ctx, pg, objectDeletePreconditions(pg.UID, pg.ResourceVersion)...); err != nil {
+				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+					continue
+				}
 				logger.Error(err, "failed to delete previewgroup during sweep", "previewgroup", pg.Name, "reason", reapReason)
 				continue
 			}
@@ -240,35 +354,41 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 			continue
 		}
 
-		// Clock 5 for composed members and/or primary PreviewGroup PR/MR source
-		members := previewgroup.ParseMembers(pg)
+		members := pgMembers[i]
 		for _, m := range members {
-			if shouldDetach, reason := checkSCM(m.Provider, m.Project, m.MR); shouldDetach {
-				envRef := ""
-				if m.EnvironmentNamespace != "" && m.EnvironmentName != "" {
-					envRef = m.EnvironmentNamespace + "/" + m.EnvironmentName
-				}
-				results, err := previewgroup.DetachMemberByPR(ctx, s.Client, m.Provider, m.Project, m.MR, envRef)
-				if err != nil {
-					logger.Error(err, "failed to detach closed/merged member from PreviewGroup", "previewgroup", pg.Name, "provider", m.Provider, "project", m.Project, "mr", m.MR)
-					continue
-				}
-				for _, res := range results {
-					if len(res.RemovedServices) > 0 || res.DeletedGroup {
-						metrics.SweeperReapedTotal.WithLabelValues(reason).Inc()
-					}
+			if !isKnownRemoteSCM(m.Provider, m.Project, m.MR) {
+				continue
+			}
+			dec, ok := scmDecisions[scmKey(m.Provider, m.Project, m.MR)]
+			if !ok || !dec.shouldReap {
+				continue
+			}
+			envRef := ""
+			if m.EnvironmentNamespace != "" && m.EnvironmentName != "" {
+				envRef = m.EnvironmentNamespace + "/" + m.EnvironmentName
+			}
+			results, err := previewgroup.DetachMemberByPR(ctx, s.Client, m.Provider, m.Project, m.MR, envRef)
+			if err != nil {
+				logger.Error(err, "failed to detach closed/merged member from PreviewGroup", "previewgroup", pg.Name, "provider", m.Provider, "project", m.Project, "mr", m.MR)
+				continue
+			}
+			for _, res := range results {
+				if len(res.RemovedServices) > 0 || res.DeletedGroup {
+					metrics.SweeperReapedTotal.WithLabelValues(dec.reason).Inc()
 				}
 			}
 		}
 
-		// Refresh check: if group had no composed members and uses a direct PR/MR source, check it directly.
-		if len(members) == 0 && isKnownRemoteSCM(pg.Spec.Source.Provider, pg.Spec.Source.Project, pg.Spec.Source.MR) {
-			if shouldReap, reason := checkSCM(pg.Spec.Source.Provider, pg.Spec.Source.Project, pg.Spec.Source.MR); shouldReap {
-				if err := s.Client.Delete(ctx, pg); err != nil && !apierrors.IsNotFound(err) {
-					logger.Error(err, "failed to delete orphaned PreviewGroup during sweep", "previewgroup", pg.Name, "reason", reason)
+		if len(members) == 0 && cleanupOnMergeEnabled(pg) && isKnownRemoteSCM(pg.Spec.Source.Provider, pg.Spec.Source.Project, pg.Spec.Source.MR) {
+			if dec, ok := scmDecisions[scmKey(pg.Spec.Source.Provider, pg.Spec.Source.Project, pg.Spec.Source.MR)]; ok && dec.shouldReap {
+				if err := s.Client.Delete(ctx, pg, objectDeletePreconditions(pg.UID, pg.ResourceVersion)...); err != nil {
+					if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+						continue
+					}
+					logger.Error(err, "failed to delete orphaned PreviewGroup during sweep", "previewgroup", pg.Name, "reason", dec.reason)
 					continue
 				}
-				metrics.SweeperReapedTotal.WithLabelValues(reason).Inc()
+				metrics.SweeperReapedTotal.WithLabelValues(dec.reason).Inc()
 			}
 		}
 	}
@@ -277,23 +397,30 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 }
 
 func (s *LifecycleSweeper) backstopEnvironmentReason(env *divergeiov1alpha1.Environment, now time.Time) string {
-	// Clock 3: ExpiresAt / MaxExpiresAt / DefaultTTL / MaxLifetime
-	if env.Status.ExpiresAt != nil && !env.Status.ExpiresAt.IsZero() && now.After(env.Status.ExpiresAt.Time) {
-		return "ttl_expired"
+	created := effectiveCreatedTime(env.Status.CreatedAt, env.CreationTimestamp)
+	var effectiveTTL time.Duration
+	if env.Spec.Lifecycle.TTL != nil && env.Spec.Lifecycle.TTL.Duration > 0 {
+		effectiveTTL = env.Spec.Lifecycle.TTL.Duration
+	} else if s.EnvLifecycle.DefaultTTL > 0 {
+		effectiveTTL = s.EnvLifecycle.DefaultTTL
 	}
-	if env.Status.MaxExpiresAt != nil && !env.Status.MaxExpiresAt.IsZero() && now.After(env.Status.MaxExpiresAt.Time) {
-		return "max_lifetime_expired"
-	}
-	if env.Status.CreatedAt != nil && !env.Status.CreatedAt.IsZero() {
-		if s.EnvLifecycle.MaxLifetime > 0 && now.After(env.Status.CreatedAt.Add(s.EnvLifecycle.MaxLifetime)) {
+
+	// Clock 3: hard MaxLifetime ceiling & live TTL/renewal anchor computation.
+	if s.EnvLifecycle.MaxLifetime > 0 && created != nil {
+		if now.After(created.Add(s.EnvLifecycle.MaxLifetime)) {
 			return "max_lifetime_expired"
 		}
-		if s.EnvLifecycle.DefaultTTL > 0 && env.Spec.Lifecycle.TTL == nil {
-			anchor := previewgroup.EffectiveTTLAnchor(env.Status.CreatedAt, env.Annotations)
-			if now.After(anchor.Add(s.EnvLifecycle.DefaultTTL)) {
-				return "ttl_expired"
-			}
+	} else if env.Status.MaxExpiresAt != nil && !env.Status.MaxExpiresAt.IsZero() && now.After(env.Status.MaxExpiresAt.Time) {
+		return "max_lifetime_expired"
+	}
+
+	if effectiveTTL > 0 && created != nil {
+		anchor := previewgroup.EffectiveTTLAnchor(created, env.Annotations)
+		if now.After(anchor.Add(effectiveTTL)) {
+			return "ttl_expired"
 		}
+	} else if env.Spec.Lifecycle.TTL == nil && env.Status.ExpiresAt != nil && !env.Status.ExpiresAt.IsZero() && now.After(env.Status.ExpiresAt.Time) {
+		return "ttl_expired"
 	}
 
 	// Clock 2: DeleteAfterHibernated
@@ -322,24 +449,39 @@ func (s *LifecycleSweeper) backstopEnvironmentReason(env *divergeiov1alpha1.Envi
 }
 
 func (s *LifecycleSweeper) backstopPreviewGroupReason(pg *divergeiov1alpha1.PreviewGroup, now time.Time) string {
-	if pg.Status.ExpiresAt != nil && !pg.Status.ExpiresAt.IsZero() && now.After(pg.Status.ExpiresAt.Time) {
-		return "ttl_expired"
+	created := effectiveCreatedTime(pg.Status.CreatedAt, pg.CreationTimestamp)
+	var effectiveTTL time.Duration
+	if pg.Spec.Lifecycle != nil && pg.Spec.Lifecycle.TTL != nil && pg.Spec.Lifecycle.TTL.Duration > 0 {
+		effectiveTTL = pg.Spec.Lifecycle.TTL.Duration
+	} else if s.PGLifecycle.DefaultTTL > 0 {
+		effectiveTTL = s.PGLifecycle.DefaultTTL
 	}
-	if pg.Status.MaxExpiresAt != nil && !pg.Status.MaxExpiresAt.IsZero() && now.After(pg.Status.MaxExpiresAt.Time) {
-		return "max_lifetime_expired"
-	}
-	if pg.Status.CreatedAt != nil && !pg.Status.CreatedAt.IsZero() {
-		if s.PGLifecycle.MaxLifetime > 0 && now.After(pg.Status.CreatedAt.Add(s.PGLifecycle.MaxLifetime)) {
+
+	if s.PGLifecycle.MaxLifetime > 0 && created != nil {
+		if now.After(created.Add(s.PGLifecycle.MaxLifetime)) {
 			return "max_lifetime_expired"
 		}
-		if pg.Status.LeaseRenewedAt == nil && isLocalPreviewGroup(pg) && s.PGLifecycle.UnstartedLocalLeaseTTL > 0 {
-			if now.After(pg.Status.CreatedAt.Add(s.PGLifecycle.UnstartedLocalLeaseTTL)) {
-				return "unstarted_local_lease_expired"
-			}
+	} else if pg.Status.MaxExpiresAt != nil && !pg.Status.MaxExpiresAt.IsZero() && now.After(pg.Status.MaxExpiresAt.Time) {
+		return "max_lifetime_expired"
+	}
+
+	if effectiveTTL > 0 && created != nil {
+		anchor := previewgroup.EffectiveTTLAnchor(created, pg.Annotations)
+		if now.After(anchor.Add(effectiveTTL)) {
+			return "ttl_expired"
+		}
+	} else if (pg.Spec.Lifecycle == nil || pg.Spec.Lifecycle.TTL == nil) && pg.Status.ExpiresAt != nil && !pg.Status.ExpiresAt.IsZero() && now.After(pg.Status.ExpiresAt.Time) {
+		return "ttl_expired"
+	}
+
+	if created != nil && pg.Status.LeaseRenewedAt == nil && isLocalPreviewGroup(pg) && s.PGLifecycle.UnstartedLocalLeaseTTL > 0 {
+		if now.After(created.Add(s.PGLifecycle.UnstartedLocalLeaseTTL)) {
+			return "unstarted_local_lease_expired"
 		}
 	}
+
 	if pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && s.PGLifecycle.FailedTTL > 0 {
-		anchor := pg.Status.CreatedAt
+		anchor := created
 		if pg.Status.PhaseChangedAt != nil && !pg.Status.PhaseChangedAt.IsZero() {
 			anchor = pg.Status.PhaseChangedAt
 		}

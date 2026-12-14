@@ -22,6 +22,7 @@ import (
 
 	"github.com/divergedev/diverge/internal/metrics"
 	"github.com/divergedev/diverge/internal/multicluster"
+	"github.com/divergedev/diverge/internal/previewgroup"
 	"github.com/divergedev/diverge/internal/server/auth"
 	"github.com/divergedev/diverge/internal/server/streaming"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -479,11 +480,16 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 			createdAt = env.CreationTimestamp.Time
 		}
 
+		anchor := previewgroup.EffectiveTTLAnchor(env.Status.CreatedAt, env.Annotations)
+		if anchor.IsZero() {
+			anchor = createdAt
+		}
+
 		newExpiry := expiresAt.Add(extendBy)
-		newTTL := newExpiry.Sub(createdAt)
-		if s.maxEnvironmentTTL > 0 && newTTL > s.maxEnvironmentTTL {
+		if s.maxEnvironmentTTL > 0 && newExpiry.After(createdAt.Add(s.maxEnvironmentTTL)) {
 			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("requested extension exceeds max environment lifetime (%s)", s.maxEnvironmentTTL))
 		}
+		newTTL := newExpiry.Sub(anchor)
 
 		env.Spec.Lifecycle.TTL = &metav1.Duration{Duration: newTTL}
 

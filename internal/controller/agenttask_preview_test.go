@@ -475,6 +475,29 @@ func TestAgentTaskHardening_OptInPreviewTTLQuotaAndMacaroon(t *testing.T) {
 		assert.Equal(t, "agenttask", linked.Labels[labelSourceType])
 		require.NotNil(t, linked.Spec.Lifecycle.TTL)
 		assert.Equal(t, 60*time.Minute, linked.Spec.Lifecycle.TTL.Duration)
+
+		// Verify MaxEnvironmentTTL bounds the generated linked preview TTL even when timeout+30m is higher
+		rBounded := &AgentTaskReconciler{
+			Client:            c,
+			Scheme:            s,
+			OptInPreviewOnly:  true,
+			MaxEnvironmentTTL: 45 * time.Minute,
+		}
+		taskBounded := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "task-bounded", Namespace: "factory-sandboxes"},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:  "Bounded preview",
+				Repository: v1alpha1.AgentTaskRepository{URL: "https://github.com/org/repo"},
+				Sandbox:    v1alpha1.AgentTaskSandbox{TimeoutSeconds: 3600},
+				Preview:    &v1alpha1.AgentTaskPreviewSpec{Enabled: true, Service: "web", Image: "img:1", Port: 8080},
+			},
+		}
+		require.NoError(t, c.Create(ctx, taskBounded))
+		require.NoError(t, rBounded.reconcileLinkedPreviewEnvironment(ctx, taskBounded))
+		var boundedEnv v1alpha1.Environment
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: linkedPreviewEnvironmentName(taskBounded.Name), Namespace: "factory-sandboxes"}, &boundedEnv))
+		require.NotNil(t, boundedEnv.Spec.Lifecycle.TTL)
+		assert.Equal(t, 45*time.Minute, boundedEnv.Spec.Lifecycle.TTL.Duration)
 	})
 
 	t.Run("DefaultTTLSecondsAfterFinished reaps completed task when spec field omitted", func(t *testing.T) {
@@ -518,6 +541,39 @@ func TestAgentTaskHardening_OptInPreviewTTLQuotaAndMacaroon(t *testing.T) {
 		}
 		require.NoError(t, r.mintAndSaveToken(ctx, taskOptedIn))
 		assert.Contains(t, minter.lastClaims.AllowedTools, "diverge_*_environment*")
+		assert.Empty(t, minter.lastClaims.AllowedModels, "env-mutation marker must not leak into AllowedModels")
+	})
+
+	t.Run("Pending queue policy admits earlier Pending task when no Active task exists", func(t *testing.T) {
+		now := time.Now().UTC()
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "factory-sandboxes-queue",
+				Annotations: map[string]string{
+					AnnotationMaxActiveAgentTasks: "1",
+				},
+			},
+		}
+		p1 := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "p-older", Namespace: "factory-sandboxes-queue", CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
+			Status:     v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhasePending},
+		}
+		p2 := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "p-newer", Namespace: "factory-sandboxes-queue", CreationTimestamp: metav1.NewTime(now.Add(-1 * time.Minute))},
+			Status:     v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhasePending},
+		}
+		c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, p1, p2).
+			WithStatusSubresource(&v1alpha1.AgentTask{}).Build()
+		r := &AgentTaskReconciler{Client: c, Scheme: s}
+
+		_, done1, err1 := r.checkNamespaceAgentTaskQuota(ctx, p1)
+		require.NoError(t, err1)
+		assert.False(t, done1, "earlier Pending task must be admitted when 0 occupied slots")
+
+		res2, done2, err2 := r.checkNamespaceAgentTaskQuota(ctx, p2)
+		require.NoError(t, err2)
+		assert.True(t, done2, "later Pending task must wait behind admitted Pending task")
+		assert.Equal(t, 30*time.Second, res2.RequeueAfter)
 	})
 
 	t.Run("MaxActiveAgentTasks quota rejects when policy is reject", func(t *testing.T) {

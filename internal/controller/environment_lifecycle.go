@@ -103,6 +103,29 @@ func (r *EnvironmentReconciler) failedTTLRequeue(env *divergeiov1alpha1.Environm
 	return rem
 }
 
+func (r *EnvironmentReconciler) reapIfHardLifetimeExpired(ctx context.Context, env *divergeiov1alpha1.Environment, now time.Time) (ctrl.Result, bool, error) {
+	if r == nil || r.Lifecycle.MaxLifetime <= 0 || env == nil || isPreviewGroupChildEnvironment(env) {
+		return ctrl.Result{}, false, nil
+	}
+	var anchor time.Time
+	if env.Status.CreatedAt != nil && !env.Status.CreatedAt.IsZero() {
+		anchor = env.Status.CreatedAt.Time
+	} else if !env.CreationTimestamp.IsZero() {
+		anchor = env.CreationTimestamp.Time
+	}
+	if anchor.IsZero() || !now.After(anchor.Add(r.Lifecycle.MaxLifetime)) {
+		return ctrl.Result{}, false, nil
+	}
+	log.FromContext(ctx).Info("Environment hard max lifetime exceeded, triggering deletion", "createdAt", anchor)
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, 15*time.Second)
+	err := r.Delete(deleteCtx, env)
+	cancelDelete()
+	if err != nil {
+		return ctrl.Result{}, true, fmt.Errorf("failed to delete environment exceeding max lifetime: %w", err)
+	}
+	return ctrl.Result{}, true, nil
+}
+
 func (r *EnvironmentReconciler) reapIfFailedTTLExpired(ctx context.Context, env *divergeiov1alpha1.Environment, now time.Time) (ctrl.Result, bool, error) {
 	if r == nil || r.Lifecycle.FailedTTL <= 0 || env == nil || isPreviewGroupChildEnvironment(env) {
 		return ctrl.Result{}, false, nil
@@ -135,8 +158,13 @@ func (r *EnvironmentReconciler) reconcileLifecycle(ctx context.Context, env *div
 	now := time.Now()
 	var requeueAfter time.Duration
 	if env.Status.CreatedAt == nil {
-		created := metav1.NewTime(now)
-		env.Status.CreatedAt = &created
+		if !env.CreationTimestamp.IsZero() {
+			created := env.CreationTimestamp
+			env.Status.CreatedAt = &created
+		} else {
+			created := metav1.NewTime(now)
+			env.Status.CreatedAt = &created
+		}
 	}
 	recordEnvironmentPhaseChange(env, oldPhase, now)
 
@@ -185,6 +213,8 @@ func (r *EnvironmentReconciler) reconcileLifecycle(ctx context.Context, env *div
 			// C1: Requeue when TTL expires so the controller wakes up to delete
 			requeueAfter = minPositiveRequeue(requeueAfter, expiryTime.Sub(now))
 		}
+	} else {
+		env.Status.ExpiresAt = nil
 	}
 
 	if env.Annotations[metrics.AnnotationHibernated] != "true" && env.Annotations[metrics.AnnotationHibernatedAt] != "" {

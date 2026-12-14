@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -236,8 +237,26 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				}
 				return ctrl.Result{}, fmt.Errorf("failed to update PreviewGroup status: %w", err)
 			}
-			if err := r.Delete(ctx, &pg); err != nil && !apierrors.IsNotFound(err) {
-				return ctrl.Result{}, fmt.Errorf("failed to delete abandoned local PreviewGroup: %w", err)
+			var delOpts []client.DeleteOption
+			if pg.UID != "" || pg.ResourceVersion != "" {
+				precond := &metav1.Preconditions{}
+				if pg.UID != "" {
+					uid := pg.UID
+					precond.UID = &uid
+				}
+				if pg.ResourceVersion != "" {
+					rv := pg.ResourceVersion
+					precond.ResourceVersion = &rv
+				}
+				delOpts = append(delOpts, &client.DeleteOptions{Preconditions: precond})
+			}
+			if err := r.Delete(ctx, &pg, delOpts...); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				if !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, fmt.Errorf("failed to delete abandoned local PreviewGroup: %w", err)
+				}
 			}
 			if err := r.cleanupRoutesAndEndpoints(ctx, pg.Name); err != nil {
 				return ctrl.Result{}, err
@@ -302,7 +321,8 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if err := r.List(ctx, &pgList); err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to list PreviewGroups for capacity check: %w", err)
 			}
-			otherCount := 0
+			admittedCount := 0
+			candidates := []*divergeiov1alpha1.PreviewGroup{&pg}
 			for i := range pgList.Items {
 				item := &pgList.Items[i]
 				if item.Name == pg.Name || !item.DeletionTimestamp.IsZero() {
@@ -311,10 +331,39 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				if item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseAbandoned {
 					continue
 				}
-				otherCount++
+				itemReady := meta.FindStatusCondition(item.Status.Conditions, "Ready")
+				itemRejected := itemReady != nil && itemReady.Reason == "MaxPreviewGroupsExceeded"
+				itemAdmitted := item.Status.ServiceCount > 0 ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseRunning ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDegraded ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDeploying ||
+					(item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && !itemRejected)
+				if itemAdmitted {
+					admittedCount++
+				} else {
+					candidates = append(candidates, item)
+				}
 			}
-			if otherCount+1 > r.Lifecycle.MaxPreviewGroups {
-				msg := fmt.Sprintf("cluster quota exceeded: preview groups %d exceeds max-preview-groups=%d", otherCount+1, r.Lifecycle.MaxPreviewGroups)
+			sort.Slice(candidates, func(i, j int) bool {
+				ti := candidates[i].CreationTimestamp.Time
+				tj := candidates[j].CreationTimestamp.Time
+				if !ti.Equal(tj) {
+					return ti.Before(tj)
+				}
+				return candidates[i].Name < candidates[j].Name
+			})
+			allowedByRank := false
+			remaining := r.Lifecycle.MaxPreviewGroups - admittedCount
+			if remaining > 0 {
+				for rank, c := range candidates {
+					if c.Name == pg.Name {
+						allowedByRank = rank < remaining
+						break
+					}
+				}
+			}
+			if !allowedByRank {
+				msg := fmt.Sprintf("cluster quota exceeded: preview groups %d exceeds max-preview-groups=%d", admittedCount+1, r.Lifecycle.MaxPreviewGroups)
 				pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseFailed
 				recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 				meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{

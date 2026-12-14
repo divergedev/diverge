@@ -117,7 +117,8 @@ func (h *GitLabPreviewGroupWebhookHandler) resolveSingleMRPreviewGroupName(ctx c
 }
 
 func (h *GitLabPreviewGroupWebhookHandler) reconcilePreviewGroup(ctx context.Context, payload *GitLabMRPayload) error {
-	if payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == "" {
+	isMetadataOnlyUpdate := payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == ""
+	if isMetadataOnlyUpdate && !isAdmissionRelevantGitLabUpdate(payload) {
 		return nil
 	}
 	pgName, err := h.resolveSingleMRPreviewGroupName(ctx, payload.Project.PathWithNamespace, payload.ObjectAttributes.IID)
@@ -131,13 +132,16 @@ func (h *GitLabPreviewGroupWebhookHandler) reconcilePreviewGroup(ctx context.Con
 		return pgGetErr
 	}
 	pgExists := pgGetErr == nil
-	userID, labels := gitlabMRIdentityAndLabels(payload)
+	if pgExists && isMetadataOnlyUpdate {
+		return nil
+	}
+	userID, username, labels := gitlabMRIdentityAndLabels(payload)
 	if allow, reason := h.Policy.EvaluateMR(MRMetadata{
 		Title:    payload.ObjectAttributes.Title,
 		Branch:   payload.ObjectAttributes.SourceBranch,
 		Draft:    payload.ObjectAttributes.Draft || payload.ObjectAttributes.WorkInProgress,
 		UserID:   userID,
-		Username: payload.User.Username,
+		Username: username,
 		Labels:   labels,
 		Exists:   pgExists,
 	}); !allow {

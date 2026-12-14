@@ -143,10 +143,13 @@ func (p WebhookAdmissionPolicy) EvaluateMR(meta MRMetadata) (bool, string) {
 	if (p.IgnoreDrafts || mode == MRModeNonDraft) && isDraft {
 		return false, "draft_mr"
 	}
+	hasLabel := strings.TrimSpace(p.RequireLabel) == "" || hasRequiredLabel(meta.Labels, p.RequireLabel)
 	if mode == MRModeOptIn {
-		if strings.TrimSpace(p.RequireLabel) == "" || !hasRequiredLabel(meta.Labels, p.RequireLabel) {
+		if strings.TrimSpace(p.RequireLabel) == "" || !hasLabel {
 			return false, "opt_in_required"
 		}
+	} else if !hasLabel {
+		return false, "required_label_missing"
 	}
 	return true, "allowed"
 }

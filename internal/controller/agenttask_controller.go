@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -153,6 +154,7 @@ type AgentTaskReconciler struct {
 	DefaultProvider                    string
 	DefaultTTLSecondsAfterFinished     int32
 	DefaultMaxActiveTasks              int
+	MaxEnvironmentTTL                  time.Duration
 	OptInPreviewOnly                   bool
 	DisableDefaultMacaroonEnvMutations bool
 }
@@ -915,7 +917,7 @@ func (r *AgentTaskReconciler) mintAndSaveToken(ctx context.Context, task *v1alph
 		RepoURL:       task.Spec.Repository.URL,
 		Branch:        task.Spec.Repository.BaseBranch,
 		AllowedTools:  allowedTools,
-		AllowedModels: task.Spec.Capabilities,
+		AllowedModels: filterAgentTaskAllowedModels(task.Spec.Capabilities),
 		MaxTokens:     task.Spec.BudgetTokens,
 		ExpiresAt:     time.Now().Add(time.Duration(timeoutSec) * time.Second),
 	}
@@ -1057,14 +1059,34 @@ func isStartupFailureReason(reason string) bool {
 	}
 }
 
+func isEnvMutationCapabilityMarker(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "diverge:env-mutations", "env-mutations", "environment:write", "diverge_*_environment*":
+		return true
+	default:
+		return false
+	}
+}
+
 func hasAgentTaskEnvMutationCapability(caps []string) bool {
 	for _, c := range caps {
-		switch strings.ToLower(strings.TrimSpace(c)) {
-		case "diverge:env-mutations", "env-mutations", "environment:write", "diverge_*_environment*":
+		if isEnvMutationCapabilityMarker(c) {
 			return true
 		}
 	}
 	return false
+}
+
+func filterAgentTaskAllowedModels(caps []string) []string {
+	var models []string
+	for _, c := range caps {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" || isEnvMutationCapabilityMarker(trimmed) {
+			continue
+		}
+		models = append(models, trimmed)
+	}
+	return models
 }
 
 func (r *AgentTaskReconciler) checkNamespaceAgentTaskQuota(ctx context.Context, task *v1alpha1.AgentTask) (ctrl.Result, bool, error) {
@@ -1094,22 +1116,46 @@ func (r *AgentTaskReconciler) checkNamespaceAgentTaskQuota(ctx context.Context, 
 	if err := r.List(ctx, &list, client.InNamespace(task.Namespace)); err != nil {
 		return ctrl.Result{}, false, fmt.Errorf("failed to list agenttasks in namespace %s: %w", task.Namespace, err)
 	}
-	activeCount := 0
+	occupiedCount := 0
+	pendingTasks := []*v1alpha1.AgentTask{task}
 	for i := range list.Items {
 		item := &list.Items[i]
 		if item.Name == task.Name || !item.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if item.Status.Phase == v1alpha1.AgentTaskPhaseCompleted || item.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
+		switch item.Status.Phase {
+		case v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed:
 			continue
+		case "", v1alpha1.AgentTaskPhasePending:
+			pendingTasks = append(pendingTasks, item)
+		default:
+			// Provisioning, Active, Pausing, Paused count as occupied slots.
+			occupiedCount++
 		}
-		activeCount++
-	}
-	if activeCount+1 <= limit {
-		return ctrl.Result{}, false, nil
 	}
 
-	msg := fmt.Sprintf("namespace %s quota exceeded: active agenttasks %d exceeds max-active-agenttasks=%d", task.Namespace, activeCount+1, limit)
+	availableSlots := limit - occupiedCount
+	if availableSlots > 0 {
+		sort.Slice(pendingTasks, func(i, j int) bool {
+			ti := pendingTasks[i].CreationTimestamp.Time
+			tj := pendingTasks[j].CreationTimestamp.Time
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return pendingTasks[i].Name < pendingTasks[j].Name
+		})
+		for rank, p := range pendingTasks {
+			if p.Name == task.Name {
+				if rank < availableSlots {
+					return ctrl.Result{}, false, nil
+				}
+				break
+			}
+		}
+	}
+
+	totalDemand := occupiedCount + 1
+	msg := fmt.Sprintf("namespace %s quota exceeded: active agenttasks %d exceeds max-active-agenttasks=%d", task.Namespace, totalDemand, limit)
 	r.recordEvent(task, corev1.EventTypeWarning, "QuotaExceeded", msg)
 
 	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})

@@ -315,6 +315,9 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 			timeoutSec = 3600
 		}
 		maxLinkedTTL := time.Duration(timeoutSec)*time.Second + 30*time.Minute
+		if r != nil && r.MaxEnvironmentTTL > 0 && maxLinkedTTL > r.MaxEnvironmentTTL {
+			maxLinkedTTL = r.MaxEnvironmentTTL
+		}
 		if env.Spec.Lifecycle.TTL == nil || env.Spec.Lifecycle.TTL.Duration <= 0 || env.Spec.Lifecycle.TTL.Duration > maxLinkedTTL {
 			env.Spec.Lifecycle.TTL = &metav1.Duration{Duration: maxLinkedTTL}
 		}

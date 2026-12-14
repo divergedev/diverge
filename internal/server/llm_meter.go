@@ -59,6 +59,7 @@ type LLMMeterHandler struct {
 	macaroonVerifier *pkgauth.MacaroonProvider
 	tokenStore       pkgauth.TokenStore
 	logger           *slog.Logger
+	allowedCRDVerbs  CRDVerbPolicy
 }
 
 func (h *LLMMeterHandler) taskLock(namespace, taskID string) *sync.Mutex {
@@ -211,6 +212,13 @@ func (h *LLMMeterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeMeterJSON(w, http.StatusServiceUnavailable, LLMMeterResponse{
 			Allowed: false,
 			Reason:  "crd client not configured",
+		})
+		return
+	}
+	if !h.allowedCRDVerbs.Allow("update") {
+		writeMeterJSON(w, http.StatusForbidden, LLMMeterResponse{
+			Allowed: false,
+			Reason:  "CRD update verb disabled by server policy",
 		})
 		return
 	}

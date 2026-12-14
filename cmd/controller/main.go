@@ -511,6 +511,7 @@ func main() {
 			DefaultProvider:                    sandboxProvider,
 			DefaultTTLSecondsAfterFinished:     int32(agentTaskDefaultTTLAftFin),
 			DefaultMaxActiveTasks:              agentTaskDefaultMaxActive,
+			MaxEnvironmentTTL:                  maxEnvTTL,
 			OptInPreviewOnly:                   agentTaskOptInPreview,
 			DisableDefaultMacaroonEnvMutations: !agentTaskAllowEnvMutations,
 		}).SetupWithManager(mgr); err != nil {
@@ -688,10 +689,11 @@ func parseCSVList(raw string) []string {
 }
 
 func buildSCMChangeChecker(provider, explicitToken string) notifier.SCMChangeChecker {
+	normalizedProvider := strings.ToLower(strings.TrimSpace(provider))
 	checkers := make(map[string]notifier.SCMChangeChecker)
 	glToken := firstNonEmpty(
 		func() string {
-			if strings.EqualFold(strings.TrimSpace(provider), "gitlab") {
+			if normalizedProvider == "gitlab" {
 				return explicitToken
 			}
 			return ""
@@ -699,27 +701,35 @@ func buildSCMChangeChecker(provider, explicitToken string) notifier.SCMChangeChe
 		os.Getenv("DIVERGE_GITLAB_TOKEN"),
 		os.Getenv("GITLAB_TOKEN"),
 	)
-	if glToken == "" && strings.EqualFold(strings.TrimSpace(provider), "gitlab") {
+	if glToken == "" && normalizedProvider == "gitlab" {
 		glToken = strings.TrimSpace(os.Getenv("DIVERGE_NOTIFIER_TOKEN"))
 	}
 	if glToken != "" {
-		checkers["gitlab"] = notifier.NewGitLabNotifier(notifier.ResolveGitLabBaseURL(), glToken)
+		glBaseURL := firstNonEmpty(os.Getenv("GITLAB_API_URL"), os.Getenv("GITLAB_URL"))
+		if normalizedProvider == "gitlab" {
+			glBaseURL = notifier.ResolveGitLabBaseURL()
+		}
+		checkers["gitlab"] = notifier.NewGitLabNotifier(glBaseURL, glToken)
 	}
 
 	ghToken := firstNonEmpty(
 		func() string {
-			if strings.EqualFold(strings.TrimSpace(provider), "github") {
+			if normalizedProvider == "github" {
 				return explicitToken
 			}
 			return ""
 		}(),
 		os.Getenv("GITHUB_TOKEN"),
 	)
-	if ghToken == "" && strings.EqualFold(strings.TrimSpace(provider), "github") {
+	if ghToken == "" && normalizedProvider == "github" {
 		ghToken = strings.TrimSpace(os.Getenv("DIVERGE_NOTIFIER_TOKEN"))
 	}
 	if ghToken != "" {
-		checkers["github"] = notifier.NewGitHubNotifier(notifier.ResolveGitHubBaseURL(), ghToken)
+		ghBaseURL := strings.TrimSpace(os.Getenv("GITHUB_API_URL"))
+		if normalizedProvider == "github" {
+			ghBaseURL = notifier.ResolveGitHubBaseURL()
+		}
+		checkers["github"] = notifier.NewGitHubNotifier(ghBaseURL, ghToken)
 	}
 
 	if len(checkers) == 0 {

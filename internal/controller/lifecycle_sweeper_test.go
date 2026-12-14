@@ -202,3 +202,113 @@ func TestLifecycleSweeper_SCMBudgetCap(t *testing.T) {
 	require.NoError(t, sweeper.SweepOnce(ctx))
 	assert.Equal(t, 2, checker.calls, "must respect SCMMaxRequestsPerSweep")
 }
+
+func TestLifecycleSweeper_ReviewFindings(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+
+	t.Run("shared 404 MR across two Environments counts once per sweep", func(t *testing.T) {
+		e1 := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-404-a", Namespace: "ns-a"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 77}},
+		}
+		e2 := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-404-b", Namespace: "ns-b"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 77}},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(e1, e2).Build()
+		checker := &stubSCMChecker{
+			results: map[string]struct {
+				state notifier.ChangeState
+				err   error
+			}{
+				"gitlab/acme/api#77": {state: notifier.ChangeStateNotFound},
+			},
+		}
+		sweeper := &LifecycleSweeper{Client: c, ChangeChecker: checker}
+
+		// Sweep 1: both must remain (count reaches 1, not 2!)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Equal(t, 1, checker.calls)
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-404-a", Namespace: "ns-a"}, &divergeiov1alpha1.Environment{}))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-404-b", Namespace: "ns-b"}, &divergeiov1alpha1.Environment{}))
+
+		// Sweep 2: both reaped cleanly on 2nd consecutive 404
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-404-a", Namespace: "ns-a"}, &divergeiov1alpha1.Environment{}))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-404-b", Namespace: "ns-b"}, &divergeiov1alpha1.Environment{}))
+	})
+
+	t.Run("rotates SCM budget across Environments and PreviewGroups and honors CleanupOnMerge=false", func(t *testing.T) {
+		eOpen := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-open-1", Namespace: "default"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/a", MR: 1}},
+		}
+		pgClosedKeep := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-keep-on-merge"},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Source:    divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/b", MR: 2},
+				Lifecycle: &divergeiov1alpha1.PreviewGroupLifecycle{CleanupOnMerge: false},
+			},
+		}
+		pgClosedDelete := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-delete-on-merge"},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/z", MR: 9},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(eOpen, pgClosedKeep, pgClosedDelete).Build()
+		checker := &stubSCMChecker{
+			results: map[string]struct {
+				state notifier.ChangeState
+				err   error
+			}{
+				"gitlab/acme/a#1": {state: notifier.ChangeStateOpen},
+				"gitlab/acme/b#2": {state: notifier.ChangeStateClosed},
+				"gitlab/acme/z#9": {state: notifier.ChangeStateMerged},
+			},
+		}
+		cur := now
+		sweeper := &LifecycleSweeper{
+			Client:                 c,
+			ChangeChecker:          checker,
+			SCMMaxRequestsPerSweep: 1,
+			Now:                    func() time.Time { return cur },
+		}
+
+		// Sweep 1 checks acme/a#1 (open); pgClosedDelete (acme/z#9) still waits
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-delete-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+
+		// Sweep 2 rotates budget to acme/z#9 (since acme/b#2 has CleanupOnMerge=false) and deletes pg-delete-on-merge!
+		cur = cur.Add(15 * time.Minute)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "pg-delete-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-keep-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+	})
+
+	t.Run("renewed Spec.Lifecycle.TTL overrides stale Status.ExpiresAt", func(t *testing.T) {
+		envRenewed := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-renewed-stale-status", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 3 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: now.Add(-2 * time.Hour)},
+				ExpiresAt: &metav1.Time{Time: now.Add(-5 * time.Minute)}, // stale! Spec TTL was already extended to 3h
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envRenewed).Build()
+		sweeper := &LifecycleSweeper{
+			Client: c,
+			Now:    func() time.Time { return now },
+		}
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-renewed-stale-status", Namespace: "default"}, &divergeiov1alpha1.Environment{}), "must recompute from live Spec.Lifecycle.TTL before deleting")
+	})
+}

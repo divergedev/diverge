@@ -1,12 +1,16 @@
 package webhook
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 )
@@ -103,6 +107,20 @@ func TestWebhookAdmissionPolicy_EvaluateMR(t *testing.T) {
 			wantAllow:  true,
 			wantReason: "existing_environment",
 		},
+		{
+			name:       "auto mode still enforces nonblank RequireLabel",
+			policy:     WebhookAdmissionPolicy{MRMode: MRModeAuto, RequireLabel: "diverge:preview"},
+			meta:       MRMetadata{Branch: "feat/x", Labels: []string{"other"}},
+			wantAllow:  false,
+			wantReason: "required_label_missing",
+		},
+		{
+			name:       "non-draft mode allows when RequireLabel matches and non-draft",
+			policy:     WebhookAdmissionPolicy{MRMode: MRModeNonDraft, RequireLabel: "diverge:preview"},
+			meta:       MRMetadata{Branch: "feat/x", Labels: []string{"diverge:preview"}},
+			wantAllow:  true,
+			wantReason: "allowed",
+		},
 	}
 
 	for _, tt := range tests {
@@ -141,4 +159,37 @@ func TestApplyDefaultLifecycle(t *testing.T) {
 	assert.Equal(t, 6*time.Hour, explicit.Spec.Lifecycle.TTL.Duration)
 	assert.Equal(t, "15m", explicit.Annotations[annotationHibernateAfter])
 	assert.Equal(t, "slash-command", explicit.Labels[LabelCreatedBy])
+}
+
+func TestExecutePreviewCommand_AnchorsTTLOnExistingEnvWithoutTTL(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	oldCreated := metav1.NewTime(time.Now().Add(-72 * time.Hour))
+	existing := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              previewEnvName("mr", "team/repo", 77),
+			Namespace:         "default",
+			CreationTimestamp: oldCreated,
+		},
+		Spec: v1alpha1.EnvironmentSpec{
+			Source: v1alpha1.EnvironmentSource{Provider: "gitlab", Project: "team/repo", MR: 77, Branch: "feat/old"},
+		},
+		Status: v1alpha1.EnvironmentStatus{CreatedAt: &oldCreated},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+	ctx := WithDefaultLifecycle(context.Background(), 24*time.Hour, 0)
+	_, err := executePreviewCommand(ctx, c, "default", "https://gitlab.example.com/team/repo", "feat/old", 77)
+	require.NoError(t, err)
+
+	var updated v1alpha1.Environment
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: existing.Name, Namespace: "default"}, &updated))
+	require.NotNil(t, updated.Spec.Lifecycle.TTL)
+	assert.Equal(t, 24*time.Hour, updated.Spec.Lifecycle.TTL.Duration)
+	renewedRaw := updated.Annotations["divergedev.com/ttl-renewed-at"]
+	require.NotEmpty(t, renewedRaw)
+	parsed, err := time.Parse(time.RFC3339, renewedRaw)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now().UTC(), parsed, 30*time.Second)
 }

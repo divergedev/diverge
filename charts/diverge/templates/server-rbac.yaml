@@ -10,7 +10,15 @@ metadata:
 rules:
   - apiGroups: ["divergedev.com"]
     resources: ["environments", "environments/status", "previewgroups", "previewgroups/status", "agenttasks", "agenttasks/status"]
-    verbs: {{ .Values.server.rbac.crdVerbs | default (list "get" "list" "watch" "create" "update" "patch" "delete") | toJson }}
+    {{- $rawVerbs := .Values.server.rbac.crdVerbs | default (list "get" "list" "watch" "create" "update" "patch" "delete") }}
+    {{- $verbs := list }}
+    {{- range $rawVerbs }}
+    {{- $v := lower (trim (toString .)) }}
+    {{- if $v }}
+    {{- $verbs = append $verbs $v }}
+    {{- end }}
+    {{- end }}
+    verbs: {{ $verbs | toJson }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

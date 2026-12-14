@@ -123,6 +123,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	mux.Handle(taskPath, taskHandler)
 
 	meterHandler := NewLLMMeterHandler(cfg.Client, cfg.MacaroonVerifier, cfg.TokenStore, cfg.Logger)
+	meterHandler.allowedCRDVerbs = cfg.AllowedCRDVerbs
 	mux.Handle("/api/v1/agenttask/meter", meterHandler)
 
 	verifyReplayHandler := NewVerifyReplayHandler(cfg.Client, cfg.K8sClient, cfg.Logger, cfg.AuditLogger)

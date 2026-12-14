@@ -462,6 +462,10 @@ func executePreviewCommand(ctx context.Context, c client.Client, ns, repoURL, br
 			Branch:   branch,
 		}
 		defTTL, defHib := DefaultLifecycleFromContext(ctx)
+		alreadyExists := env.ResourceVersion != "" || !env.CreationTimestamp.IsZero() || env.Status.CreatedAt != nil
+		if alreadyExists && env.Spec.Lifecycle.TTL == nil && defTTL > 0 {
+			env.Annotations["divergedev.com/ttl-renewed-at"] = time.Now().UTC().Format(time.RFC3339)
+		}
 		ApplyDefaultLifecycle(env, defTTL, defHib, "slash-command", "mr")
 		return nil
 	})

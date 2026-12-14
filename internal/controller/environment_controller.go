@@ -16,6 +16,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -230,12 +231,26 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
+	now := time.Now()
+	if env.Status.CreatedAt == nil {
+		if !env.CreationTimestamp.IsZero() {
+			t := env.CreationTimestamp
+			env.Status.CreatedAt = &t
+		} else {
+			mt := metav1.NewTime(now)
+			env.Status.CreatedAt = &mt
+		}
+	}
+	if res, done, err := r.reapIfHardLifetimeExpired(ctx, &env, now); done || err != nil {
+		return res, err
+	}
+
 	if commitAdvanced {
-		if err := r.recordPushActivity(ctx, &env, time.Now()); err != nil {
+		if err := r.recordPushActivity(ctx, &env, now); err != nil {
 			return ctrl.Result{}, err
 		}
 	} else {
-		if res, done, err := r.reapIfFailedTTLExpired(ctx, &env, time.Now()); done || err != nil {
+		if res, done, err := r.reapIfFailedTTLExpired(ctx, &env, now); done || err != nil {
 			return res, err
 		}
 	}

@@ -199,4 +199,32 @@ func TestPreviewGroupLifecycle_HardeningCapsAndLocalLease(t *testing.T) {
 		require.NoError(t, c.List(ctx, &envList))
 		assert.Empty(t, envList.Items)
 	})
+
+	t.Run("MaxPreviewGroups does not deadlock two un-admitted PreviewGroups", func(t *testing.T) {
+		pg1 := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-first", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "web", Image: "web:latest"}},
+			},
+		}
+		pg2 := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-second", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-1 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "api", Image: "api:latest"}},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pg1, pg2)
+		r.Lifecycle = PreviewGroupLifecycleConfig{MaxPreviewGroups: 1}
+
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-first"}})
+		require.NoError(t, err)
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-second"}})
+		require.NoError(t, err)
+
+		var got1, got2 divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-first"}, &got1))
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-second"}, &got2))
+		assert.NotEqual(t, divergeiov1alpha1.PreviewGroupPhaseFailed, got1.Status.Phase)
+		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, got2.Status.Phase)
+	})
 }

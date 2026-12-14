@@ -265,4 +265,37 @@ func TestReconcileLifecycle_FiveClocksAndMaxLifetime(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, done)
 	})
+
+	t.Run("MaxLifetime expires early before provisioning and clearing TTL clears Status.ExpiresAt", func(t *testing.T) {
+		envExpired := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "env-hard-max-early",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: nil,
+				Phase:     divergeiov1alpha1.PhaseDeploying,
+			},
+		}
+		rEarly, _, _, _, _ := newTestReconciler(t, envExpired, nil, "")
+		rEarly.Lifecycle = EnvironmentLifecycleConfig{MaxLifetime: 1 * time.Hour}
+		_, done, err := rEarly.reapIfHardLifetimeExpired(context.Background(), envExpired, now)
+		require.NoError(t, err)
+		assert.True(t, done)
+
+		envStaleExpiry := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-no-ttl", Namespace: "default"},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: now.Add(-1 * time.Hour)},
+				ExpiresAt: &metav1.Time{Time: now.Add(10 * time.Hour)},
+				Phase:     divergeiov1alpha1.PhaseDeploying,
+			},
+		}
+		rNoTTL, _, _, _, _ := newTestReconciler(t, envStaleExpiry, nil, "")
+		_, _, done2, err2 := rNoTTL.reconcileLifecycle(context.Background(), envStaleExpiry, envStaleExpiry.DeepCopy(), divergeiov1alpha1.PhaseDeploying)
+		require.NoError(t, err2)
+		assert.False(t, done2)
+		assert.Nil(t, envStaleExpiry.Status.ExpiresAt, "ExpiresAt must be cleared when neither TTL nor MaxLifetime applies")
+	})
 }

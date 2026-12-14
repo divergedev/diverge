@@ -75,6 +75,11 @@ type GitLabMRPayload struct {
 	Labels           []struct {
 		Title string `json:"title"`
 	} `json:"labels"`
+	Changes struct {
+		Labels *json.RawMessage `json:"labels,omitempty"`
+		Draft  *json.RawMessage `json:"draft,omitempty"`
+		Title  *json.RawMessage `json:"title,omitempty"`
+	} `json:"changes"`
 	Project struct {
 		Name              string `json:"name"`
 		PathWithNamespace string `json:"path_with_namespace"`
@@ -356,8 +361,16 @@ func (h *GitLabWebhookHandler) postFeedbackComment(ctx context.Context, project 
 	}
 }
 
+func isAdmissionRelevantGitLabUpdate(payload *GitLabMRPayload) bool {
+	if payload == nil {
+		return false
+	}
+	return payload.Changes.Labels != nil || payload.Changes.Draft != nil || payload.Changes.Title != nil
+}
+
 func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload *GitLabMRPayload) error {
-	if payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == "" {
+	isMetadataOnlyUpdate := payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == ""
+	if isMetadataOnlyUpdate && !isAdmissionRelevantGitLabUpdate(payload) {
 		log.FromContext(ctx).WithName("gitlab-webhook").Info("Ignoring metadata-only MR update", "mr", payload.ObjectAttributes.IID, "project", payload.Project.PathWithNamespace)
 		return nil
 	}
@@ -374,14 +387,18 @@ func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 		return getErr
 	}
 	exists := getErr == nil
+	if exists && isMetadataOnlyUpdate {
+		log.FromContext(ctx).WithName("gitlab-webhook").Info("Ignoring metadata-only MR update for existing environment", "mr", payload.ObjectAttributes.IID, "project", payload.Project.PathWithNamespace)
+		return nil
+	}
 
-	userID, labels := gitlabMRIdentityAndLabels(payload)
+	userID, username, labels := gitlabMRIdentityAndLabels(payload)
 	if allow, reason := h.Policy.EvaluateMR(MRMetadata{
 		Title:    payload.ObjectAttributes.Title,
 		Branch:   payload.ObjectAttributes.SourceBranch,
 		Draft:    payload.ObjectAttributes.Draft || payload.ObjectAttributes.WorkInProgress,
 		UserID:   userID,
-		Username: payload.User.Username,
+		Username: username,
 		Labels:   labels,
 		Exists:   exists,
 	}); !allow {
@@ -499,12 +516,19 @@ func normalizeGitLabAction(action string) string {
 	}
 }
 
-func gitlabMRIdentityAndLabels(payload *GitLabMRPayload) (string, []string) {
+func gitlabMRIdentityAndLabels(payload *GitLabMRPayload) (string, string, []string) {
 	userID := ""
-	if payload.User.ID > 0 {
-		userID = strconv.Itoa(payload.User.ID)
-	} else if payload.ObjectAttributes.AuthorID > 0 {
+	username := ""
+	if payload.ObjectAttributes.AuthorID > 0 {
 		userID = strconv.Itoa(payload.ObjectAttributes.AuthorID)
+		if payload.User.ID == payload.ObjectAttributes.AuthorID {
+			username = payload.User.Username
+		}
+	} else if payload.User.ID > 0 {
+		userID = strconv.Itoa(payload.User.ID)
+		username = payload.User.Username
+	} else {
+		username = payload.User.Username
 	}
 	labels := make([]string, 0, len(payload.Labels))
 	for _, lbl := range payload.Labels {
@@ -512,7 +536,7 @@ func gitlabMRIdentityAndLabels(payload *GitLabMRPayload) (string, []string) {
 			labels = append(labels, lbl.Title)
 		}
 	}
-	return userID, labels
+	return userID, username, labels
 }
 
 // ValidateGitLabWebhookToken validates a GitLab webhook payload token.

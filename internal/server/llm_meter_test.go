@@ -682,3 +682,40 @@ func TestLLMMeterHandler_PRURLReporting(t *testing.T) {
 	require.NoError(t, crdClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "task-pr-report"}, &updated))
 	assert.Equal(t, "https://github.com/divergedev/diverge/pull/43", updated.Status.PRURL)
 }
+
+func TestLLMMeterHandler_CRDVerbPolicyBlocksWrites(t *testing.T) {
+	ctx := context.Background()
+	crdClient, verifier, store, handler := setupLLMMeterTest(t)
+
+	roPolicy, err := ParseAllowedCRDVerbs("get,list,watch")
+	require.NoError(t, err)
+	handler.allowedCRDVerbs = roPolicy
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-ro-meter", Namespace: "default"},
+		Status:     v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhaseActive},
+	}
+	require.NoError(t, crdClient.Create(ctx, task))
+	token := mintTestMeterToken(t, verifier, store, pkgauth.Claims{
+		TaskID:    "task-ro-meter",
+		Namespace: "default",
+		ExpiresAt: time.Now().Add(time.Hour),
+	})
+
+	body, _ := json.Marshal(LLMMeterRequest{
+		RequestID:  "req-ro-1",
+		Model:      "gemini-2.5-pro",
+		TokensUsed: 100,
+		CostUSD:    0.01,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agenttask/meter", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	var resp LLMMeterResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Reason, "disabled")
+}
