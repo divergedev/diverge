@@ -5,10 +5,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -685,4 +688,154 @@ func TestGitLabWebhookNoteWithCommenterFeedback(t *testing.T) {
 		t.Fatalf("Expected 1 feedback comment posted, got %d", len(commenter.postedComments))
 	}
 	assert.Contains(t, commenter.postedComments[0], "No active agent tasks or preview environments found")
+}
+
+func TestGitLabWebhook_AdmissionPolicyOptInAndMetadataFilter(t *testing.T) {
+	fakeK8s := newTestClient()
+	handler := &GitLabWebhookHandler{
+		Client:                fakeK8s,
+		Config:                WebhookConfig{SecretToken: "secret"},
+		DefaultNS:             "default",
+		DefaultTTL:            48 * time.Hour,
+		DefaultHibernateAfter: 1 * time.Hour,
+		Policy: WebhookAdmissionPolicy{
+			MRMode:                MRModeOptIn,
+			RequireLabel:          "diverge:preview",
+			IgnoreDrafts:          true,
+			AllowedMRUsers:        []string{"101"},
+			IgnoreBranchPrefixes:  []string{"converge/"},
+			IgnoreMetadataUpdates: true,
+		},
+	}
+
+	postMR := func(body string) *httptest.ResponseRecorder {
+		req, _ := http.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+		req.Header.Set("X-Gitlab-Token", "secret")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Draft MR from converge/* without label -> skipped (200 OK, no Environment)
+	rr := postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 999, "username": "converge-bot"},
+		"object_attributes": {"iid": 10, "action": "open", "draft": true, "source_branch": "converge/run-1", "last_commit": {"id": "aaa111"}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+
+	var envList divergeiov1alpha1.EnvironmentList
+	_ = fakeK8s.List(context.Background(), &envList)
+	assert.Empty(t, envList.Items)
+
+	// 2. Allowed user, non-draft, non-converge branch, WITH diverge:preview label -> created with defaults & provenance
+	rr = postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 101, "username": "dev"},
+		"object_attributes": {"iid": 11, "action": "open", "draft": false, "source_branch": "feat/auth", "last_commit": {"id": "bbb222"}},
+		"labels": [{"title": "diverge:preview"}],
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+
+	var created divergeiov1alpha1.Environment
+	envName := previewEnvName("mr", "team/repo", 11)
+	if err := fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &created); err != nil {
+		t.Fatalf("expected Environment %s to be created: %v", envName, err)
+	}
+	assert.Equal(t, "webhook", created.Labels[LabelCreatedBy])
+	assert.Equal(t, "mr", created.Labels[LabelSourceType])
+	if assert.NotNil(t, created.Spec.Lifecycle.TTL) {
+		assert.Equal(t, 48*time.Hour, created.Spec.Lifecycle.TTL.Duration)
+	}
+	assert.Equal(t, "1h0m0s", created.Annotations[annotationHibernateAfter])
+
+	// 3. Metadata-only update (oldrev empty) does not overwrite commitSHA
+	rr = postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 101, "username": "dev"},
+		"object_attributes": {"iid": 11, "action": "update", "source_branch": "feat/auth", "last_commit": {"id": "ccc333"}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	_ = fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &created)
+	assert.Equal(t, "bbb222", created.Spec.Source.CommitSHA)
+
+	// 4. Commit update (oldrev non-empty) syncs existing Environment even without repeating labels
+	rr = postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 101, "username": "dev"},
+		"object_attributes": {"iid": 11, "action": "update", "oldrev": "bbb222", "source_branch": "feat/auth", "last_commit": {"id": "ccc333"}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	_ = fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &created)
+	assert.Equal(t, "ccc333", created.Spec.Source.CommitSHA)
+
+	// 5. Merge always tears down regardless of policy
+	rr = postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 999, "username": "bot"},
+		"object_attributes": {"iid": 11, "action": "merge", "source_branch": "feat/auth", "last_commit": {"id": "ccc333"}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	err := fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &created)
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestGitLabWebhookHandler_AdmissionRelevantUpdatesAndAuthorIdentity(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = divergeiov1alpha1.AddToScheme(scheme)
+
+	fakeK8s := fake.NewClientBuilder().WithScheme(scheme).Build()
+	handler := &GitLabWebhookHandler{
+		Client: fakeK8s,
+		Config: WebhookConfig{SecretToken: "gl-sec"},
+		Policy: WebhookAdmissionPolicy{
+			MRMode:                MRModeOptIn,
+			RequireLabel:          "diverge:preview",
+			BlockedMRUsers:        []string{"999", "blocked-author"},
+			IgnoreMetadataUpdates: true,
+		},
+		DefaultTTL: 24 * time.Hour,
+	}
+
+	postMR := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/gitlab-webhook", strings.NewReader(body))
+		req.Header.Set("X-Gitlab-Token", "gl-sec")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Metadata-only label addition (oldrev="", changes.labels present) by blocked author_id=999
+	// MUST be rejected even when event actor user.id=101 is allowed.
+	rr := postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 101, "username": "maintainer"},
+		"object_attributes": {"iid": 12, "author_id": 999, "action": "update", "source_branch": "feat/auth", "last_commit": {"id": "aaa111"}},
+		"labels": [{"title": "diverge:preview"}],
+		"changes": {"labels": {"previous": [], "current": [{"title": "diverge:preview"}]}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	envName := previewEnvName("mr", "team/repo", 12)
+	var env divergeiov1alpha1.Environment
+	assert.True(t, apierrors.IsNotFound(fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "default"}, &env)))
+
+	// 2. Metadata-only label addition (oldrev="", changes.labels present) by allowed author_id=101 creates Environment.
+	rr = postMR(`{
+		"object_kind": "merge_request",
+		"user": {"id": 101, "username": "dev"},
+		"object_attributes": {"iid": 13, "author_id": 101, "action": "update", "source_branch": "feat/label", "last_commit": {"id": "bbb222"}},
+		"labels": [{"title": "diverge:preview"}],
+		"changes": {"labels": {"previous": [], "current": [{"title": "diverge:preview"}]}},
+		"project": {"path_with_namespace": "team/repo"}
+	}`)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	envName2 := previewEnvName("mr", "team/repo", 13)
+	require.NoError(t, fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName2, Namespace: "default"}, &env))
+	assert.Equal(t, "bbb222", env.Spec.Source.CommitSHA)
 }

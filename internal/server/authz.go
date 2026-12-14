@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -16,6 +17,62 @@ import (
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/server/auth"
 )
+
+// CRDVerbPolicy restricts which Kubernetes CRD verbs the server may execute.
+// A nil or empty map allows all standard verbs.
+type CRDVerbPolicy map[string]bool
+
+var validCRDVerbs = map[string]bool{
+	"get":    true,
+	"list":   true,
+	"watch":  true,
+	"create": true,
+	"update": true,
+	"patch":  true,
+	"delete": true,
+}
+
+// ParseAllowedCRDVerbs parses a comma-separated list of Kubernetes CRD verbs.
+// An empty input returns nil (meaning all standard verbs are permitted).
+func ParseAllowedCRDVerbs(csv string) (CRDVerbPolicy, error) {
+	if strings.TrimSpace(csv) == "" {
+		return nil, nil
+	}
+	policy := make(CRDVerbPolicy)
+	for _, raw := range strings.Split(csv, ",") {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" {
+			continue
+		}
+		if !validCRDVerbs[v] {
+			return nil, fmt.Errorf("invalid CRD verb %q (must be one of get,list,watch,create,update,patch,delete)", v)
+		}
+		policy[v] = true
+	}
+	if len(policy) == 0 {
+		return nil, nil
+	}
+	return policy, nil
+}
+
+// Allow reports whether verb is permitted by the policy (empty policy allows all).
+func (p CRDVerbPolicy) Allow(verb string) bool {
+	if len(p) == 0 {
+		return true
+	}
+	return p[strings.ToLower(strings.TrimSpace(verb))]
+}
+
+// EnforceCRDVerb returns a Connect PermissionDenied error if verb is disabled by policy.
+func EnforceCRDVerb(ctx context.Context, auditLogger *AuditLogger, policy CRDVerbPolicy, verb, namespace, resource string) error {
+	if policy.Allow(verb) {
+		return nil
+	}
+	if user, ok := auth.UserInfoFromContext(ctx); ok && auditLogger != nil {
+		auditLogger.LogAuthz(ctx, "authz.denied", user, verb, resource, namespace)
+	}
+	return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("CRD verb %q is disabled on this server", verb))
+}
 
 // MaxStreamLogsPods is the maximum number of pod log streams per StreamLogs request.
 const MaxStreamLogsPods = 5
@@ -103,6 +160,10 @@ func candidateToolsForAction(verb, resource string) []string {
 		case "delete":
 			return []string{"diverge_delete_task"}
 		}
+	case "tunnels":
+		if verb == "list" {
+			return []string{"diverge_list_tunnels"}
+		}
 	case "pods/log":
 		return []string{"diverge_stream_logs", "diverge_stream_task_logs", "diverge_fetch_errors", "diverge_get_task", "diverge_get_environment"}
 	}
@@ -183,7 +244,7 @@ func AuthorizeTaskObjectAccess(ctx context.Context, auditLogger *AuditLogger, ve
 
 // checkSAR performs a SubjectAccessReview for the given user and resource attributes.
 // This is the shared helper used by both AuthorizeAction and AuthorizePodLogs.
-func checkSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *AuditLogger, user *auth.UserInfo, attrs *authorizationv1.ResourceAttributes, denialMsg string) error {
+func probeSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *AuditLogger, user *auth.UserInfo, attrs *authorizationv1.ResourceAttributes) (bool, error) {
 	if user != nil && (user.AuthType == "oidc" || user.AuthType == "session") {
 		reserved := auth.IsReservedOIDCPrincipal(user.Username)
 		if !reserved {
@@ -195,15 +256,11 @@ func checkSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *
 			}
 		}
 		if reserved {
-			resource := attrs.Resource
-			if attrs.Subresource != "" {
-				resource = resource + "/" + attrs.Subresource
-			}
-			if auditLogger != nil {
-				auditLogger.LogAuthz(ctx, "authz.denied", user, attrs.Verb, resource, attrs.Namespace)
-			}
-			return connect.NewError(connect.CodePermissionDenied, errors.New(denialMsg))
+			return false, nil
 		}
+	}
+	if k8sClient == nil {
+		return false, connect.NewError(connect.CodeInternal, errors.New("authorization backend unavailable"))
 	}
 
 	sar := &authorizationv1.SubjectAccessReview{
@@ -225,10 +282,18 @@ func checkSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *
 		if auditLogger != nil {
 			auditLogger.LogAuthz(ctx, "authz.error", user, attrs.Verb, resource, attrs.Namespace)
 		}
-		return connect.NewError(connect.CodeInternal, errors.New("authorization check failed"))
+		return false, connect.NewError(connect.CodeInternal, errors.New("authorization check failed"))
 	}
 
-	if !result.Status.Allowed {
+	return result.Status.Allowed, nil
+}
+
+func checkSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *AuditLogger, user *auth.UserInfo, attrs *authorizationv1.ResourceAttributes, denialMsg string) error {
+	allowed, err := probeSAR(ctx, k8sClient, auditLogger, user, attrs)
+	if err != nil {
+		return err
+	}
+	if !allowed {
 		resource := attrs.Resource
 		if attrs.Subresource != "" {
 			resource = resource + "/" + attrs.Subresource
@@ -240,6 +305,95 @@ func checkSAR(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *
 	}
 
 	return nil
+}
+
+// AuthorizeTunnelAction checks Kubernetes SubjectAccessReview for divergedev.com/tunnels
+// in the given namespace. When legacyEnvFallback is true and the tunnels check is denied,
+// it falls back to legacy divergedev.com/environments RBAC permissions with a deprecation warning.
+func AuthorizeTunnelAction(ctx context.Context, k8sClient kubernetes.Interface, auditLogger *AuditLogger, logger *slog.Logger, verb, namespace string, legacyEnvFallback bool) error {
+	user, ok := auth.UserInfoFromContext(ctx)
+	if !ok {
+		return connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
+	}
+	if isMacaroonUser(user) {
+		if verb == "list" {
+			if err := authorizeMacaroon(ctx, auditLogger, user, "list", namespace, "tunnels", "permission denied"); err == nil {
+				return nil
+			}
+			if legacyEnvFallback {
+				return authorizeMacaroon(ctx, auditLogger, user, "list", namespace, "environments", "permission denied")
+			}
+			return connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
+		}
+		if auditLogger != nil {
+			auditLogger.LogAuthz(ctx, "authz.denied", user, verb, "tunnels", namespace)
+		}
+		return connect.NewError(connect.CodePermissionDenied, errors.New("capability tokens cannot perform tunnel operations"))
+	}
+
+	tunnelAttrs := &authorizationv1.ResourceAttributes{
+		Namespace: namespace,
+		Verb:      verb,
+		Group:     v1alpha1.GroupVersion.Group,
+		Resource:  "tunnels",
+	}
+	allowed, err := probeSAR(ctx, k8sClient, auditLogger, user, tunnelAttrs)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+
+	if legacyEnvFallback {
+		var legacyAllowed bool
+		if verb == "delete" {
+			updOK, updErr := probeSAR(ctx, k8sClient, auditLogger, user, &authorizationv1.ResourceAttributes{
+				Namespace: namespace,
+				Verb:      "update",
+				Group:     v1alpha1.GroupVersion.Group,
+				Resource:  "environments",
+			})
+			if updErr != nil {
+				return updErr
+			}
+			if updOK {
+				delOK, delErr := probeSAR(ctx, k8sClient, auditLogger, user, &authorizationv1.ResourceAttributes{
+					Namespace: namespace,
+					Verb:      "delete",
+					Group:     v1alpha1.GroupVersion.Group,
+					Resource:  "environments",
+				})
+				if delErr != nil {
+					return delErr
+				}
+				legacyAllowed = delOK
+			}
+		} else {
+			envOK, envErr := probeSAR(ctx, k8sClient, auditLogger, user, &authorizationv1.ResourceAttributes{
+				Namespace: namespace,
+				Verb:      verb,
+				Group:     v1alpha1.GroupVersion.Group,
+				Resource:  "environments",
+			})
+			if envErr != nil {
+				return envErr
+			}
+			legacyAllowed = envOK
+		}
+		if legacyAllowed {
+			if logger != nil {
+				logger.Warn("DEPRECATED: tunnel authorized via legacy divergedev.com/environments RBAC; grant divergedev.com/tunnels instead",
+					"user", user.Username, "verb", verb, "namespace", namespace)
+			}
+			return nil
+		}
+	}
+
+	if auditLogger != nil {
+		auditLogger.LogAuthz(ctx, "authz.denied", user, verb, "tunnels", namespace)
+	}
+	return connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
 }
 
 // AuthorizeAction performs a Kubernetes SubjectAccessReview for the authenticated

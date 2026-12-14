@@ -515,9 +515,27 @@ type EnvironmentStatus struct {
 	DatabaseStatus string           `json:"databaseStatus,omitempty"`
 	// DatabaseProvider records the resolved database provider name for consistent teardown.
 	// +optional
-	DatabaseProvider   string             `json:"databaseProvider,omitempty"`
-	CreatedAt          *metav1.Time       `json:"createdAt,omitempty"`
-	ExpiresAt          *metav1.Time       `json:"expiresAt,omitempty"`
+	DatabaseProvider string       `json:"databaseProvider,omitempty"`
+	CreatedAt        *metav1.Time `json:"createdAt,omitempty"`
+	ExpiresAt        *metav1.Time `json:"expiresAt,omitempty"`
+	// MaxExpiresAt is the non-renewable hard lifetime ceiling anchored to CreatedAt.
+	// +optional
+	MaxExpiresAt *metav1.Time `json:"maxExpiresAt,omitempty"`
+	// HibernateAt is the computed timestamp when the environment will hibernate if idle.
+	// +optional
+	HibernateAt *metav1.Time `json:"hibernateAt,omitempty"`
+	// HibernatedAt is when the environment was scaled to zero for hibernation.
+	// +optional
+	HibernatedAt *metav1.Time `json:"hibernatedAt,omitempty"`
+	// DeleteAfterHibernatedAt is when a continuously hibernated environment will be deleted.
+	// +optional
+	DeleteAfterHibernatedAt *metav1.Time `json:"deleteAfterHibernatedAt,omitempty"`
+	// LastActivityAt records the latest traffic, push, or TTL renewal timestamp.
+	// +optional
+	LastActivityAt *metav1.Time `json:"lastActivityAt,omitempty"`
+	// PhaseChangedAt records when Status.Phase last transitioned.
+	// +optional
+	PhaseChangedAt     *metav1.Time       `json:"phaseChangedAt,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	CommitSHA          string             `json:"commitSHA,omitempty"`

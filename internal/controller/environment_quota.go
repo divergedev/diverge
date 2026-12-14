@@ -28,6 +28,7 @@ import (
 
 const (
 	AnnotationMaxActiveEnvironments = "divergedev.com/max-active-environments"
+	AnnotationMaxTotalEnvironments  = "divergedev.com/max-total-environments"
 	AnnotationMaxCNPGClusters       = "divergedev.com/max-cnpg-clusters"
 	AnnotationMaxHourlyCostUSD      = "divergedev.com/max-hourly-cost-usd"
 	AnnotationQuotaExceedPolicy     = "divergedev.com/quota-exceed-policy"
@@ -100,7 +101,7 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 		}
 		return ctrl.Result{}, false, fmt.Errorf("failed to get namespace %s for quota check: %w", env.Namespace, err)
 	}
-	if len(ns.Annotations) == 0 {
+	if len(ns.Annotations) == 0 && r.Lifecycle.DefaultMaxActiveEnvironments <= 0 && r.Lifecycle.DefaultMaxTotalEnvironments <= 0 {
 		return ctrl.Result{}, false, nil
 	}
 
@@ -109,6 +110,19 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
 			maxActive = v
 		}
+	}
+	if maxActive <= 0 && r.Lifecycle.DefaultMaxActiveEnvironments > 0 {
+		maxActive = r.Lifecycle.DefaultMaxActiveEnvironments
+	}
+
+	var maxTotal int
+	if raw := strings.TrimSpace(ns.Annotations[AnnotationMaxTotalEnvironments]); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			maxTotal = v
+		}
+	}
+	if maxTotal <= 0 && r.Lifecycle.DefaultMaxTotalEnvironments > 0 {
+		maxTotal = r.Lifecycle.DefaultMaxTotalEnvironments
 	}
 
 	var maxCNPG int
@@ -125,7 +139,7 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 		}
 	}
 
-	if maxActive <= 0 && maxCNPG <= 0 && maxHourlyCost <= 0 {
+	if maxActive <= 0 && maxTotal <= 0 && maxCNPG <= 0 && maxHourlyCost <= 0 {
 		return ctrl.Result{}, false, nil
 	}
 
@@ -140,6 +154,9 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 	}
 
 	policy := strings.ToLower(strings.TrimSpace(ns.Annotations[AnnotationQuotaExceedPolicy]))
+	if policy == "" {
+		policy = strings.ToLower(strings.TrimSpace(r.Lifecycle.DefaultQuotaExceedPolicy))
+	}
 	if policy != QuotaPolicyReject {
 		policy = QuotaPolicyHibernateOldest
 	}
@@ -147,6 +164,51 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 	var envList divergeiov1alpha1.EnvironmentList
 	if err := reader.List(ctx, &envList, client.InNamespace(env.Namespace)); err != nil {
 		return ctrl.Result{}, false, fmt.Errorf("failed to list environments in namespace %s: %w", env.Namespace, err)
+	}
+
+	now := time.Now()
+	existingQuotaCond := meta.FindStatusCondition(env.Status.Conditions, ConditionQuotaReady)
+	alreadyAdmitted := existingQuotaCond != nil && existingQuotaCond.Status == metav1.ConditionTrue && existingQuotaCond.Reason == "WithinQuota"
+
+	if maxTotal > 0 && !alreadyAdmitted && env.Status.Phase != divergeiov1alpha1.PhaseRunning {
+		otherTotal := 0
+		for i := range envList.Items {
+			item := &envList.Items[i]
+			if item.Name == env.Name || !item.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if item.Status.Phase == divergeiov1alpha1.PhaseTerminating {
+				continue
+			}
+			otherTotal++
+		}
+		if otherTotal+1 > maxTotal {
+			msg := fmt.Sprintf("namespace %s quota exceeded: total environments %d exceeds max-total-environments=%d", env.Namespace, otherTotal+1, maxTotal)
+			r.dispatchQuotaBudgetAlert(ctx, reader, finops.BudgetAlertInput{
+				Namespace:             env.Namespace,
+				Environment:           env.Name,
+				MaxHourlyCostUSD:      maxHourlyCost,
+				MaxActiveEnvironments: maxActive,
+				MaxCNPGClusters:       maxCNPG,
+				Policy:                policy,
+				Exceeded:              true,
+				Reason:                msg,
+				NamespaceAnnotations:  ns.Annotations,
+			}, env)
+			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+				Type:    ConditionQuotaReady,
+				Status:  metav1.ConditionFalse,
+				Reason:  "MaxTotalEnvironmentsExceeded",
+				Message: msg,
+			})
+			env.Status.Phase = derivePhase(env.Status.Conditions)
+			recordEnvironmentPhaseChange(env, statusBase.Status.Phase, now)
+			if r.Recorder != nil && r.Recorder.EventRecorder != nil {
+				r.Recorder.Event(env, "Warning", "QuotaExceeded", msg)
+			}
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, r.failedTTLRequeue(env, now))
+			return res, true, retErr
+		}
 	}
 
 	otherCNPGCount := 0
@@ -191,10 +253,11 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 				Message: msg,
 			})
 			env.Status.Phase = derivePhase(env.Status.Conditions)
+			recordEnvironmentPhaseChange(env, statusBase.Status.Phase, now)
 			if r.Recorder != nil && r.Recorder.EventRecorder != nil {
 				r.Recorder.Event(env, "Warning", "QuotaExceeded", msg)
 			}
-			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 0)
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, r.failedTTLRequeue(env, now))
 			return res, true, retErr
 		}
 	}
@@ -225,7 +288,6 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 		return otherActive[i].Name < otherActive[j].Name
 	})
 
-	now := time.Now()
 	rateCard := metrics.CostRateCardFromEnv()
 	selfCost := metrics.EstimateEnvironmentCost(env, now, rateCard).HourlyUSD
 
@@ -279,10 +341,11 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 				Message: reasonMsg,
 			})
 			env.Status.Phase = derivePhase(env.Status.Conditions)
+			recordEnvironmentPhaseChange(env, statusBase.Status.Phase, now)
 			if r.Recorder != nil && r.Recorder.EventRecorder != nil {
 				r.Recorder.Event(env, "Warning", "QuotaExceeded", reasonMsg)
 			}
-			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 0)
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, r.failedTTLRequeue(env, now))
 			return res, true, retErr
 		}
 
@@ -290,8 +353,6 @@ func (r *EnvironmentReconciler) reconcileNamespaceQuota(ctx context.Context, env
 		remainingActive = remainingActive[1:]
 	}
 
-	existingQuotaCond := meta.FindStatusCondition(env.Status.Conditions, ConditionQuotaReady)
-	alreadyAdmitted := existingQuotaCond != nil && existingQuotaCond.Status == metav1.ConditionTrue && existingQuotaCond.Reason == "WithinQuota"
 	if !alreadyAdmitted || len(victims) > 0 {
 		// Optimistic-concurrency claim on the Namespace object so concurrent controller replicas
 		// cannot both admit environments against the same Namespace ResourceVersion.

@@ -96,11 +96,12 @@ type ReplayEnvironmentResponse struct {
 
 // VerifyReplayHandler serves HTTP endpoints for interactive environment verification and contract replay.
 type VerifyReplayHandler struct {
-	client      client.Client
-	k8sClient   kubernetes.Interface
-	logger      *slog.Logger
-	auditLogger *AuditLogger
-	httpClient  *http.Client
+	client          client.Client
+	k8sClient       kubernetes.Interface
+	logger          *slog.Logger
+	auditLogger     *AuditLogger
+	httpClient      *http.Client
+	allowedCRDVerbs CRDVerbPolicy
 }
 
 // NewVerifyReplayHandler constructs a new VerifyReplayHandler.
@@ -158,6 +159,10 @@ func (h *VerifyReplayHandler) HandleVerify(w http.ResponseWriter, r *http.Reques
 	}
 
 	ctx := r.Context()
+	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "get", ns, "environments"); err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if h.k8sClient != nil {
 		if err := AuthorizeAction(ctx, h.k8sClient, h.auditLogger, "get", ns, "environments"); err != nil {
 			writeJSONError(w, http.StatusForbidden, "permission denied")
@@ -390,6 +395,10 @@ func (h *VerifyReplayHandler) HandleReplay(w http.ResponseWriter, r *http.Reques
 	}
 
 	ctx := r.Context()
+	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "get", ns, "environments"); err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if h.k8sClient != nil {
 		if err := AuthorizeAction(ctx, h.k8sClient, h.auditLogger, "get", ns, "environments"); err != nil {
 			writeJSONError(w, http.StatusForbidden, "permission denied")
@@ -745,6 +754,9 @@ func (h *VerifyReplayHandler) createOrUpdateAutoFixTask(ctx context.Context, env
 	var existing divergeiov1alpha1.AgentTask
 	err := h.client.Get(ctx, client.ObjectKey{Name: taskName, Namespace: ns}, &existing)
 	if err == nil {
+		if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "update", ns, "agenttasks"); err != nil {
+			return "", err
+		}
 		if h.k8sClient != nil {
 			if authErr := AuthorizeAction(ctx, h.k8sClient, h.auditLogger, "update", ns, "agenttasks"); authErr != nil {
 				return "", authErr
@@ -765,6 +777,9 @@ func (h *VerifyReplayHandler) createOrUpdateAutoFixTask(ctx context.Context, env
 		return "", err
 	}
 
+	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "create", ns, "agenttasks"); err != nil {
+		return "", err
+	}
 	if h.k8sClient != nil {
 		if authErr := AuthorizeAction(ctx, h.k8sClient, h.auditLogger, "create", ns, "agenttasks"); authErr != nil {
 			return "", authErr

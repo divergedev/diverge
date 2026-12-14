@@ -602,3 +602,81 @@ func TestNamespaceQuota_CountsHibernatedCNPGAndEmitsFailureEvent(t *testing.T) {
 
 	metrics.DeleteEnvironmentCostMetric("pr-stateless", "team-cnpg-hib")
 }
+
+func TestNamespaceQuota_MaxTotalAndControllerDefaults(t *testing.T) {
+	ctx := context.Background()
+	scheme := buildQuotaTestScheme(t)
+	now := time.Now().UTC()
+
+	nsNoAnn := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-default-quota",
+		},
+	}
+
+	// 1 hibernated + 1 failed = 2 existing non-terminating environments
+	envHib := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pr-hib",
+			Namespace:         "team-default-quota",
+			CreationTimestamp: metav1.NewTime(now.Add(-4 * time.Hour)),
+			Annotations: map[string]string{
+				metrics.AnnotationHibernated: "true",
+			},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			Phase: divergeiov1alpha1.PhaseRunning,
+		},
+	}
+	envFailed := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pr-fail",
+			Namespace:         "team-default-quota",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			Phase: divergeiov1alpha1.PhaseFailed,
+		},
+	}
+	envNew := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pr-new",
+			Namespace:         "team-default-quota",
+			CreationTimestamp: metav1.NewTime(now),
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&divergeiov1alpha1.Environment{}).
+		WithObjects(nsNoAnn, envHib, envFailed, envNew).
+		Build()
+
+	fakeEvents := k8sevents.NewFakeRecorder(20)
+	r := &EnvironmentReconciler{
+		Client:   fakeClient,
+		Scheme:   scheme,
+		Recorder: events.NewRecorder(fakeEvents),
+		Lifecycle: EnvironmentLifecycleConfig{
+			DefaultMaxTotalEnvironments: 2,
+			DefaultQuotaExceedPolicy:    QuotaPolicyReject,
+			FailedTTL:                   2 * time.Hour,
+		},
+	}
+
+	res, done, err := r.reconcileNamespaceQuota(ctx, envNew, envNew.DeepCopy())
+	require.NoError(t, err)
+	assert.True(t, done)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0), "QuotaReady=False should schedule FailedTTL requeue")
+
+	cond := meta.FindStatusCondition(envNew.Status.Conditions, ConditionQuotaReady)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, "MaxTotalEnvironmentsExceeded", cond.Reason)
+	assert.Equal(t, divergeiov1alpha1.PhaseFailed, envNew.Status.Phase)
+	assert.NotNil(t, envNew.Status.PhaseChangedAt)
+
+	metrics.DeleteEnvironmentCostMetric("pr-hib", "team-default-quota")
+	metrics.DeleteEnvironmentCostMetric("pr-fail", "team-default-quota")
+	metrics.DeleteEnvironmentCostMetric("pr-new", "team-default-quota")
+}

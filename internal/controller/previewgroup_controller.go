@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -42,6 +43,33 @@ const (
 	annotationPendingNotification = "divergedev.com/pending-notification"
 )
 
+// PreviewGroupLifecycleConfig defines lifecycle defaults, hard ceilings, and
+// capacity caps for PreviewGroup resources.
+type PreviewGroupLifecycleConfig struct {
+	DefaultTTL             time.Duration
+	MaxLifetime            time.Duration
+	UnstartedLocalLeaseTTL time.Duration
+	FailedTTL              time.Duration
+	MaxPreviewGroups       int
+}
+
+func recordPreviewGroupPhaseChange(pg *divergeiov1alpha1.PreviewGroup, oldPhase divergeiov1alpha1.PreviewGroupPhase, now time.Time) {
+	if pg == nil {
+		return
+	}
+	if pg.Status.Phase != oldPhase || (pg.Status.Phase != "" && pg.Status.PhaseChangedAt == nil) {
+		t := metav1.NewTime(now)
+		pg.Status.PhaseChangedAt = &t
+	}
+}
+
+func isLocalPreviewGroup(pg *divergeiov1alpha1.PreviewGroup) bool {
+	if pg == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(pg.Spec.Source.Provider), "local")
+}
+
 // PreviewGroupReconciler reconciles a PreviewGroup object.
 // It acts as an "operator of operators", creating and managing child
 // Environment CRs for each service in the group.
@@ -55,6 +83,7 @@ type PreviewGroupReconciler struct {
 	SetupRunner      SetupRunner
 	ClusterClients   multicluster.Resolver
 	EnableGAMMA      bool // Enable GAMMA mesh routing (requires Istio Ambient)
+	Lifecycle        PreviewGroupLifecycleConfig
 }
 
 // +kubebuilder:rbac:groups=divergedev.com,resources=previewgroups,verbs=get;list;watch;create;update;patch;delete
@@ -105,19 +134,44 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Set ObservedGeneration
 	pg.Status.ObservedGeneration = pg.Generation
 
+	now := time.Now()
 	// Set CreatedAt on first reconcile
 	if pg.Status.CreatedAt == nil {
-		now := metav1.Now()
-		pg.Status.CreatedAt = &now
+		mt := metav1.NewTime(now)
+		pg.Status.CreatedAt = &mt
 	}
 
 	// Set TTL expiry anchored to max(CreatedAt, annotation["divergedev.com/ttl-renewed-at"])
+	// and clamp by hard MaxLifetime if configured.
 	var requeueAfter time.Duration
-	if pg.Spec.Lifecycle != nil && pg.Spec.Lifecycle.TTL != nil && pg.Status.CreatedAt != nil {
+	var effectiveTTL time.Duration
+	if pg.Spec.Lifecycle != nil && pg.Spec.Lifecycle.TTL != nil && pg.Spec.Lifecycle.TTL.Duration > 0 {
+		effectiveTTL = pg.Spec.Lifecycle.TTL.Duration
+	} else if r.Lifecycle.DefaultTTL > 0 {
+		effectiveTTL = r.Lifecycle.DefaultTTL
+	}
+	var expiryTime time.Time
+	hasExpiry := false
+	if effectiveTTL > 0 && pg.Status.CreatedAt != nil {
 		anchorTime := previewgroup.EffectiveTTLAnchor(pg.Status.CreatedAt, pg.Annotations)
-		expiryTime := anchorTime.Add(pg.Spec.Lifecycle.TTL.Duration)
+		expiryTime = anchorTime.Add(effectiveTTL)
+		hasExpiry = true
+	}
+	if r.Lifecycle.MaxLifetime > 0 && pg.Status.CreatedAt != nil {
+		maxExpiry := pg.Status.CreatedAt.Add(r.Lifecycle.MaxLifetime)
+		maxMT := metav1.NewTime(maxExpiry)
+		pg.Status.MaxExpiresAt = &maxMT
+		if !hasExpiry || maxExpiry.Before(expiryTime) {
+			expiryTime = maxExpiry
+			hasExpiry = true
+		}
+	} else {
+		pg.Status.MaxExpiresAt = nil
+	}
+
+	if hasExpiry {
 		pg.Status.ExpiresAt = &metav1.Time{Time: expiryTime}
-		if time.Now().After(expiryTime) {
+		if now.After(expiryTime) {
 			logger.Info("PreviewGroup TTL expired, triggering conditional deletion")
 			var delOpts []client.DeleteOption
 			if pg.UID != "" || pg.ResourceVersion != "" {
@@ -146,7 +200,70 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{}, nil
 		}
-		requeueAfter = clampPositiveRequeue(time.Until(expiryTime))
+		requeueAfter = clampPositiveRequeue(expiryTime.Sub(now))
+	}
+
+	// Failed PreviewGroup TTL
+	if pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && r.Lifecycle.FailedTTL > 0 {
+		failedSince := pg.Status.CreatedAt
+		if pg.Status.PhaseChangedAt != nil && !pg.Status.PhaseChangedAt.IsZero() {
+			failedSince = pg.Status.PhaseChangedAt
+		}
+		if failedSince != nil && !failedSince.IsZero() {
+			if now.Sub(failedSince.Time) >= r.Lifecycle.FailedTTL {
+				logger.Info("Failed PreviewGroup TTL expired, triggering conditional deletion")
+				if err := r.Delete(ctx, &pg); err != nil && !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, fmt.Errorf("failed to delete expired failed PreviewGroup: %w", err)
+				}
+				if err := r.cleanupRoutesAndEndpoints(ctx, pg.Name); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{}, nil
+			}
+			requeueAfter = shorterRequeueDelay(requeueAfter, r.Lifecycle.FailedTTL-now.Sub(failedSince.Time))
+		}
+	}
+
+	// Unstarted local PreviewGroup lease expiry (local provider with no LeaseRenewedAt ever recorded)
+	if pg.Status.LeaseRenewedAt == nil && isLocalPreviewGroup(&pg) && r.Lifecycle.UnstartedLocalLeaseTTL > 0 && pg.Status.CreatedAt != nil {
+		unstartedExp := pg.Status.CreatedAt.Add(r.Lifecycle.UnstartedLocalLeaseTTL)
+		if now.After(unstartedExp) {
+			logger.Info("Unstarted local PreviewGroup lease TTL expired, marking abandoned and triggering deletion")
+			pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseAbandoned
+			recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
+			if err := r.Status().Patch(ctx, &pg, client.MergeFromWithOptions(statusBase, client.MergeFromWithOptimisticLock{})); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				return ctrl.Result{}, fmt.Errorf("failed to update PreviewGroup status: %w", err)
+			}
+			var delOpts []client.DeleteOption
+			if pg.UID != "" || pg.ResourceVersion != "" {
+				precond := &metav1.Preconditions{}
+				if pg.UID != "" {
+					uid := pg.UID
+					precond.UID = &uid
+				}
+				if pg.ResourceVersion != "" {
+					rv := pg.ResourceVersion
+					precond.ResourceVersion = &rv
+				}
+				delOpts = append(delOpts, &client.DeleteOptions{Preconditions: precond})
+			}
+			if err := r.Delete(ctx, &pg, delOpts...); err != nil {
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+				}
+				if !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, fmt.Errorf("failed to delete abandoned local PreviewGroup: %w", err)
+				}
+			}
+			if err := r.cleanupRoutesAndEndpoints(ctx, pg.Name); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
+		requeueAfter = shorterRequeueDelay(requeueAfter, clampPositiveRequeue(unstartedExp.Sub(now)))
 	}
 
 	if pg.Status.LeaseRenewedAt != nil {
@@ -154,6 +271,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if time.Now().After(expiration) {
 			logger.Info("PreviewGroup lease expired, marking abandoned and triggering deletion")
 			pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseAbandoned
+			recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 			if err := r.Status().Patch(ctx, &pg, client.MergeFromWithOptions(statusBase, client.MergeFromWithOptimisticLock{})); err != nil {
 				if apierrors.IsConflict(err) {
 					return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
@@ -191,6 +309,84 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		requeueAfter = shorterRequeueDelay(requeueAfter, clampPositiveRequeue(time.Until(expiration)))
 	}
 
+	// Enforce cluster-wide MaxPreviewGroups cap before provisioning child Environments
+	if r.Lifecycle.MaxPreviewGroups > 0 {
+		readyCond := meta.FindStatusCondition(pg.Status.Conditions, "Ready")
+		alreadyAdmitted := pg.Status.ServiceCount > 0 ||
+			pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseRunning ||
+			pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDegraded ||
+			(readyCond != nil && readyCond.Reason != "MaxPreviewGroupsExceeded" && pg.Status.Phase != divergeiov1alpha1.PreviewGroupPhasePending && pg.Status.Phase != "")
+		if !alreadyAdmitted {
+			var pgList divergeiov1alpha1.PreviewGroupList
+			if err := r.List(ctx, &pgList); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to list PreviewGroups for capacity check: %w", err)
+			}
+			admittedCount := 0
+			candidates := []*divergeiov1alpha1.PreviewGroup{&pg}
+			for i := range pgList.Items {
+				item := &pgList.Items[i]
+				if item.Name == pg.Name || !item.DeletionTimestamp.IsZero() {
+					continue
+				}
+				if item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseAbandoned {
+					continue
+				}
+				itemReady := meta.FindStatusCondition(item.Status.Conditions, "Ready")
+				itemRejected := itemReady != nil && itemReady.Reason == "MaxPreviewGroupsExceeded"
+				itemAdmitted := item.Status.ServiceCount > 0 ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseRunning ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDegraded ||
+					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDeploying ||
+					(item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && !itemRejected)
+				if itemAdmitted {
+					admittedCount++
+				} else {
+					candidates = append(candidates, item)
+				}
+			}
+			sort.Slice(candidates, func(i, j int) bool {
+				ti := candidates[i].CreationTimestamp.Time
+				tj := candidates[j].CreationTimestamp.Time
+				if !ti.Equal(tj) {
+					return ti.Before(tj)
+				}
+				return candidates[i].Name < candidates[j].Name
+			})
+			allowedByRank := false
+			remaining := r.Lifecycle.MaxPreviewGroups - admittedCount
+			if remaining > 0 {
+				for rank, c := range candidates {
+					if c.Name == pg.Name {
+						allowedByRank = rank < remaining
+						break
+					}
+				}
+			}
+			if !allowedByRank {
+				msg := fmt.Sprintf("cluster quota exceeded: preview groups %d exceeds max-preview-groups=%d", admittedCount+1, r.Lifecycle.MaxPreviewGroups)
+				pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseFailed
+				recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
+				meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{
+					Type:               "Ready",
+					Status:             metav1.ConditionFalse,
+					Reason:             "MaxPreviewGroupsExceeded",
+					Message:            msg,
+					ObservedGeneration: pg.Generation,
+				})
+				if r.Recorder != nil {
+					r.Recorder.Event(&pg, "Warning", "QuotaExceeded", msg)
+				}
+				if err := r.Status().Patch(ctx, &pg, client.MergeFrom(statusBase)); err != nil {
+					return ctrl.Result{}, fmt.Errorf("failed to update PreviewGroup status: %w", err)
+				}
+				if r.Lifecycle.FailedTTL > 0 {
+					return ctrl.Result{RequeueAfter: r.Lifecycle.FailedTTL}, nil
+				}
+				return ctrl.Result{}, nil
+			}
+		}
+	}
+
 	// Reconcile child Environments for each service
 	desiredEnvNames := make(map[string]bool)
 	serviceStatuses := make([]divergeiov1alpha1.PreviewGroupServiceStatus, 0, len(pg.Spec.Services))
@@ -198,6 +394,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if errs := validation.IsValidLabelValue(pg.Name); len(errs) > 0 {
 		pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseFailed
+		recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 		readyCondition := metav1.Condition{
 			Type:               "Ready",
 			Status:             metav1.ConditionFalse,
@@ -228,6 +425,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if groupDBErr != nil {
 			prevPhase := statusBase.Status.Phase
 			pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseFailed
+			recordPreviewGroupPhaseChange(&pg, prevPhase, now)
 			failMsg := fmt.Sprintf("Shared group database provisioning failed: %v", groupDBErr)
 			meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{
 				Type:               "Ready",
@@ -320,6 +518,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		if !groupDBReady {
 			pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseDeploying
+			recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 			meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{
 				Type:               "Ready",
 				Status:             metav1.ConditionFalse,
@@ -563,6 +762,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	pg.Status.Services = serviceStatuses
 	pg.Status.ServiceCount = int32(len(pg.Spec.Services))
 	pg.Status.Phase = derivePreviewGroupPhase(serviceStatuses)
+	recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 
 	// Set conditions
 	readyCondition := metav1.Condition{

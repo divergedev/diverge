@@ -68,6 +68,98 @@ spec:
         {{- if .Values.rbac.namespaceScoped }}
         - --enable-previewgroups=false
         {{- end }}
+        {{- if .Values.controller }}
+        {{- if .Values.controller.webhookPolicy }}
+        {{- $wp := .Values.controller.webhookPolicy }}
+        {{- if $wp.mrMode }}
+        - --webhook-mr-mode={{ $wp.mrMode }}
+        {{- end }}
+        {{- if $wp.requireLabel }}
+        - --webhook-require-label={{ $wp.requireLabel }}
+        {{- end }}
+        {{- if $wp.ignoreDrafts }}
+        - --webhook-ignore-drafts=true
+        {{- end }}
+        {{- if $wp.ignoreAuthors }}
+        - --webhook-ignore-authors={{ join "," $wp.ignoreAuthors }}
+        {{- end }}
+        {{- if $wp.allowedMRUsers }}
+        - --webhook-allowed-mr-users={{ join "," $wp.allowedMRUsers }}
+        {{- end }}
+        {{- if $wp.ignoreBranchPrefixes }}
+        - --webhook-ignore-branch-prefixes={{ join "," $wp.ignoreBranchPrefixes }}
+        {{- end }}
+        {{- if hasKey $wp "ignoreMetadataUpdates" }}
+        - --webhook-ignore-metadata-updates={{ $wp.ignoreMetadataUpdates }}
+        {{- end }}
+        {{- if $wp.defaultTTL }}
+        - --webhook-default-ttl={{ $wp.defaultTTL }}
+        {{- end }}
+        {{- if $wp.defaultHibernateAfter }}
+        - --webhook-default-hibernate-after={{ $wp.defaultHibernateAfter }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.controller.lifecycle }}
+        {{- $lc := .Values.controller.lifecycle }}
+        {{- if $lc.defaultEnvironmentTTL }}
+        - --default-environment-ttl={{ $lc.defaultEnvironmentTTL }}
+        {{- end }}
+        {{- if $lc.maxEnvironmentLifetime }}
+        - --max-environment-lifetime={{ $lc.maxEnvironmentLifetime }}
+        {{- end }}
+        {{- if $lc.maxEnvironmentTTL }}
+        - --max-environment-ttl={{ $lc.maxEnvironmentTTL }}
+        {{- end }}
+        {{- if $lc.defaultHibernateAfter }}
+        - --default-hibernate-after={{ $lc.defaultHibernateAfter }}
+        {{- end }}
+        {{- if $lc.deleteAfterHibernated }}
+        - --delete-after-hibernated={{ $lc.deleteAfterHibernated }}
+        {{- end }}
+        {{- if $lc.failedEnvironmentTTL }}
+        - --failed-environment-ttl={{ $lc.failedEnvironmentTTL }}
+        {{- end }}
+        {{- if $lc.defaultMaxActiveEnvironments }}
+        - --default-max-active-environments={{ $lc.defaultMaxActiveEnvironments }}
+        {{- end }}
+        {{- if $lc.defaultMaxTotalEnvironments }}
+        - --default-max-total-environments={{ $lc.defaultMaxTotalEnvironments }}
+        {{- end }}
+        {{- if $lc.defaultQuotaExceedPolicy }}
+        - --default-quota-exceed-policy={{ $lc.defaultQuotaExceedPolicy }}
+        {{- end }}
+        {{- if $lc.unstartedLocalLeaseTTL }}
+        - --unstarted-local-lease-ttl={{ $lc.unstartedLocalLeaseTTL }}
+        {{- end }}
+        {{- if $lc.maxPreviewGroups }}
+        - --max-preview-groups={{ $lc.maxPreviewGroups }}
+        {{- end }}
+        {{- if $lc.maxPreviewGroupServices }}
+        - --max-preview-group-services={{ $lc.maxPreviewGroupServices }}
+        {{- end }}
+        {{- if $lc.scmOrphanSweepInterval }}
+        - --scm-orphan-sweep-interval={{ $lc.scmOrphanSweepInterval }}
+        {{- end }}
+        {{- if $lc.scmSweepMaxRequests }}
+        - --scm-sweep-max-requests={{ $lc.scmSweepMaxRequests }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.controller.agentTask }}
+        {{- $at := .Values.controller.agentTask }}
+        {{- if $at.defaultTTLSecondsAfterFinished }}
+        - --agenttask-default-ttl-after-finished={{ $at.defaultTTLSecondsAfterFinished }}
+        {{- end }}
+        {{- if $at.defaultMaxActive }}
+        - --agenttask-default-max-active={{ $at.defaultMaxActive }}
+        {{- end }}
+        {{- if $at.optInPreview }}
+        - --agenttask-opt-in-preview=true
+        {{- end }}
+        {{- if hasKey $at "macaroonAllowEnvMutations" }}
+        - --agenttask-macaroon-allow-env-mutations={{ $at.macaroonAllowEnvMutations }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
         {{- range .Values.extraArgs }}
         - {{ . | quote }}
         {{- end }}

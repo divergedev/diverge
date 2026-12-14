@@ -1,0 +1,314 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/metrics"
+	"github.com/divergedev/diverge/internal/notifier"
+	"github.com/divergedev/diverge/internal/previewgroup"
+)
+
+type stubSCMChecker struct {
+	results map[string]struct {
+		state notifier.ChangeState
+		err   error
+	}
+	calls int
+}
+
+func (s *stubSCMChecker) CheckChangeState(_ context.Context, provider, project string, number int) (notifier.ChangeState, error) {
+	s.calls++
+	res, ok := s.results[fmt.Sprintf("%s/%s#%d", provider, project, number)]
+	if !ok {
+		return notifier.ChangeStateUnknown, nil
+	}
+	return res.state, res.err
+}
+
+func TestLifecycleSweeper_NeedLeaderElection(t *testing.T) {
+	s := &LifecycleSweeper{}
+	assert.True(t, s.NeedLeaderElection())
+}
+
+func TestLifecycleSweeper_BackstopAndSCMOrphans(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+
+	envHibExpired := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "env-hib-expired",
+			Namespace: "default",
+			Annotations: map[string]string{
+				metrics.AnnotationHibernated:   "true",
+				metrics.AnnotationHibernatedAt: now.Add(-80 * time.Hour).Format(time.RFC3339),
+			},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			CreatedAt: &metav1.Time{Time: now.Add(-90 * time.Hour)},
+		},
+	}
+	envFailedExpired := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-failed-expired", Namespace: "default"},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			Phase:          divergeiov1alpha1.PhaseFailed,
+			PhaseChangedAt: &metav1.Time{Time: now.Add(-4 * time.Hour)},
+		},
+	}
+	envMerged := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-merged-mr", Namespace: "default"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 101},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{Phase: divergeiov1alpha1.PhaseRunning},
+	}
+	envOpen := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-open-mr", Namespace: "default"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 102},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{Phase: divergeiov1alpha1.PhaseRunning},
+	}
+	envErrFailOpen := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-err-mr", Namespace: "default"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Source: divergeiov1alpha1.EnvironmentSource{Provider: "github", Project: "acme/web", MR: 103},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{Phase: divergeiov1alpha1.PhaseRunning},
+	}
+	envNotFound := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "env-404-mr", Namespace: "default"},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 104},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{Phase: divergeiov1alpha1.PhaseRunning},
+	}
+
+	membersBytes, err := json.Marshal([]previewgroup.MemberRecord{{
+		Service:              "billing",
+		Provider:             "gitlab",
+		Project:              "acme/billing",
+		MR:                   55,
+		EnvironmentName:      "env-billing-55",
+		EnvironmentNamespace: "default",
+	}})
+	require.NoError(t, err)
+	pgComposed := &divergeiov1alpha1.PreviewGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pg-composed",
+			Annotations: map[string]string{
+				previewgroup.AnnotationGroupMembers: string(membersBytes),
+			},
+		},
+		Spec: divergeiov1alpha1.PreviewGroupSpec{
+			Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "billing", Image: "billing:1"}},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		envHibExpired, envFailedExpired, envMerged, envOpen, envErrFailOpen, envNotFound, pgComposed,
+	).Build()
+
+	checker := &stubSCMChecker{
+		results: map[string]struct {
+			state notifier.ChangeState
+			err   error
+		}{
+			"gitlab/acme/api#101":    {state: notifier.ChangeStateMerged},
+			"gitlab/acme/api#102":    {state: notifier.ChangeStateOpen},
+			"github/acme/web#103":    {state: notifier.ChangeStateUnknown, err: errors.New("429 rate limited")},
+			"gitlab/acme/api#104":    {state: notifier.ChangeStateNotFound},
+			"gitlab/acme/billing#55": {state: notifier.ChangeStateClosed},
+		},
+	}
+
+	sweeper := &LifecycleSweeper{
+		Client:        c,
+		ChangeChecker: checker,
+		EnvLifecycle: EnvironmentLifecycleConfig{
+			DeleteAfterHibernated: 72 * time.Hour,
+			FailedTTL:             2 * time.Hour,
+		},
+		Now: func() time.Time { return now },
+	}
+
+	beforeReaped := testutil.ToFloat64(metrics.SweeperReapedTotal.WithLabelValues("scm_merged"))
+
+	// First sweep: hibExpired, failedExpired, merged (#101), composed closed member (#55) reaped;
+	// open (#102), error (#103), and first-time 404 (#104) MUST remain.
+	require.NoError(t, sweeper.SweepOnce(ctx))
+
+	var check divergeiov1alpha1.Environment
+	assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-hib-expired", Namespace: "default"}, &check))
+	assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-failed-expired", Namespace: "default"}, &check))
+	assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-merged-mr", Namespace: "default"}, &check))
+	assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-open-mr", Namespace: "default"}, &check))
+	assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-err-mr", Namespace: "default"}, &check))
+	assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-404-mr", Namespace: "default"}, &check), "1st 404 must not delete yet")
+
+	var pgCheck divergeiov1alpha1.PreviewGroup
+	assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "pg-composed"}, &pgCheck), "last closed member detached -> PreviewGroup deleted")
+	assert.Equal(t, beforeReaped+1, testutil.ToFloat64(metrics.SweeperReapedTotal.WithLabelValues("scm_merged")))
+
+	// Second sweep: 2nd consecutive 404 for #104 MUST reap env-404-mr.
+	require.NoError(t, sweeper.SweepOnce(ctx))
+	assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-404-mr", Namespace: "default"}, &check), "2nd consecutive 404 must reap")
+}
+
+func TestLifecycleSweeper_SCMBudgetCap(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+
+	var envs []divergeiov1alpha1.Environment
+	for i := 1; i <= 5; i++ {
+		envs = append(envs, divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("env-%d", i), Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: i},
+			},
+		})
+	}
+	b := fake.NewClientBuilder().WithScheme(scheme)
+	for i := range envs {
+		b = b.WithObjects(&envs[i])
+	}
+	c := b.Build()
+
+	checker := &stubSCMChecker{}
+	sweeper := &LifecycleSweeper{
+		Client:                 c,
+		ChangeChecker:          checker,
+		SCMMaxRequestsPerSweep: 2,
+	}
+	require.NoError(t, sweeper.SweepOnce(ctx))
+	assert.Equal(t, 2, checker.calls, "must respect SCMMaxRequestsPerSweep")
+}
+
+func TestLifecycleSweeper_ReviewFindings(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, divergeiov1alpha1.AddToScheme(scheme))
+
+	t.Run("shared 404 MR across two Environments counts once per sweep", func(t *testing.T) {
+		e1 := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-404-a", Namespace: "ns-a"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 77}},
+		}
+		e2 := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-404-b", Namespace: "ns-b"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/api", MR: 77}},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(e1, e2).Build()
+		checker := &stubSCMChecker{
+			results: map[string]struct {
+				state notifier.ChangeState
+				err   error
+			}{
+				"gitlab/acme/api#77": {state: notifier.ChangeStateNotFound},
+			},
+		}
+		sweeper := &LifecycleSweeper{Client: c, ChangeChecker: checker}
+
+		// Sweep 1: both must remain (count reaches 1, not 2!)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Equal(t, 1, checker.calls)
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-404-a", Namespace: "ns-a"}, &divergeiov1alpha1.Environment{}))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-404-b", Namespace: "ns-b"}, &divergeiov1alpha1.Environment{}))
+
+		// Sweep 2: both reaped cleanly on 2nd consecutive 404
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-404-a", Namespace: "ns-a"}, &divergeiov1alpha1.Environment{}))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "env-404-b", Namespace: "ns-b"}, &divergeiov1alpha1.Environment{}))
+	})
+
+	t.Run("rotates SCM budget across Environments and PreviewGroups and honors CleanupOnMerge=false", func(t *testing.T) {
+		eOpen := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-open-1", Namespace: "default"},
+			Spec:       divergeiov1alpha1.EnvironmentSpec{Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/a", MR: 1}},
+		}
+		pgClosedKeep := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-keep-on-merge"},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Source:    divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/b", MR: 2},
+				Lifecycle: &divergeiov1alpha1.PreviewGroupLifecycle{CleanupOnMerge: false},
+			},
+		}
+		pgClosedDelete := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-delete-on-merge"},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Source: divergeiov1alpha1.EnvironmentSource{Provider: "gitlab", Project: "acme/z", MR: 9},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(eOpen, pgClosedKeep, pgClosedDelete).Build()
+		checker := &stubSCMChecker{
+			results: map[string]struct {
+				state notifier.ChangeState
+				err   error
+			}{
+				"gitlab/acme/a#1": {state: notifier.ChangeStateOpen},
+				"gitlab/acme/b#2": {state: notifier.ChangeStateClosed},
+				"gitlab/acme/z#9": {state: notifier.ChangeStateMerged},
+			},
+		}
+		cur := now
+		sweeper := &LifecycleSweeper{
+			Client:                 c,
+			ChangeChecker:          checker,
+			SCMMaxRequestsPerSweep: 1,
+			Now:                    func() time.Time { return cur },
+		}
+
+		// Sweep 1 checks acme/a#1 (open); pgClosedDelete (acme/z#9) still waits
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-delete-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+
+		// Sweep 2 rotates budget to acme/z#9 (since acme/b#2 has CleanupOnMerge=false) and deletes pg-delete-on-merge!
+		cur = cur.Add(15 * time.Minute)
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.Error(t, c.Get(ctx, types.NamespacedName{Name: "pg-delete-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-keep-on-merge"}, &divergeiov1alpha1.PreviewGroup{}))
+	})
+
+	t.Run("renewed Spec.Lifecycle.TTL overrides stale Status.ExpiresAt", func(t *testing.T) {
+		envRenewed := &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: "env-renewed-stale-status", Namespace: "default"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Lifecycle: divergeiov1alpha1.EnvironmentLifecycle{
+					TTL: &metav1.Duration{Duration: 3 * time.Hour},
+				},
+			},
+			Status: divergeiov1alpha1.EnvironmentStatus{
+				CreatedAt: &metav1.Time{Time: now.Add(-2 * time.Hour)},
+				ExpiresAt: &metav1.Time{Time: now.Add(-5 * time.Minute)}, // stale! Spec TTL was already extended to 3h
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envRenewed).Build()
+		sweeper := &LifecycleSweeper{
+			Client: c,
+			Now:    func() time.Time { return now },
+		}
+		require.NoError(t, sweeper.SweepOnce(ctx))
+		assert.NoError(t, c.Get(ctx, types.NamespacedName{Name: "env-renewed-stale-status", Namespace: "default"}, &divergeiov1alpha1.Environment{}), "must recompute from live Spec.Lifecycle.TTL before deleting")
+	})
+}

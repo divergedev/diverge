@@ -281,3 +281,73 @@ func TestIsMacaroonUser_ChecksAuthTypeWithoutExtra(t *testing.T) {
 		AuthType: "oidc",
 	}))
 }
+
+func TestParseAllowedCRDVerbsAndEnforce(t *testing.T) {
+	p, err := ParseAllowedCRDVerbs("")
+	require.NoError(t, err)
+	assert.Nil(t, p)
+	assert.True(t, p.Allow("create"))
+	assert.True(t, p.Allow("delete"))
+
+	p, err = ParseAllowedCRDVerbs("get, list, WATCH")
+	require.NoError(t, err)
+	assert.True(t, p.Allow("get"))
+	assert.True(t, p.Allow("list"))
+	assert.True(t, p.Allow("watch"))
+	assert.False(t, p.Allow("create"))
+	assert.False(t, p.Allow("update"))
+	assert.False(t, p.Allow("delete"))
+
+	_, err = ParseAllowedCRDVerbs("get,bogus")
+	require.Error(t, err)
+
+	ctx := auth.ContextWithUserInfo(context.Background(), &auth.UserInfo{Username: "alice"})
+	err = EnforceCRDVerb(ctx, NewAuditLogger(slog.Default()), p, "create", "default", "environments")
+	require.Error(t, err)
+	assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+}
+
+func TestAuthorizeTunnelAction_DecoupledAndLegacyFallback(t *testing.T) {
+	ctx := auth.ContextWithUserInfo(context.Background(), &auth.UserInfo{Username: "alice", AuthType: "oidc"})
+	audit := NewAuditLogger(slog.Default())
+
+	t.Run("tunnels resource allowed directly", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action coretesting.Action) (bool, runtime.Object, error) {
+			sar := action.(coretesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview)
+			sar.Status.Allowed = sar.Spec.ResourceAttributes.Resource == "tunnels" && sar.Spec.ResourceAttributes.Verb == "create"
+			return true, sar, nil
+		})
+		require.NoError(t, AuthorizeTunnelAction(ctx, cs, audit, slog.Default(), "create", "ns-a", false))
+	})
+
+	t.Run("environments-only caller denied when legacy fallback disabled", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action coretesting.Action) (bool, runtime.Object, error) {
+			sar := action.(coretesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview)
+			sar.Status.Allowed = sar.Spec.ResourceAttributes.Resource == "environments"
+			return true, sar, nil
+		})
+		err := AuthorizeTunnelAction(ctx, cs, audit, slog.Default(), "create", "ns-a", false)
+		require.Error(t, err)
+		assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	})
+
+	t.Run("environments-only caller allowed when legacy fallback enabled", func(t *testing.T) {
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("create", "subjectaccessreviews", func(action coretesting.Action) (bool, runtime.Object, error) {
+			sar := action.(coretesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview)
+			sar.Status.Allowed = sar.Spec.ResourceAttributes.Resource == "environments"
+			return true, sar, nil
+		})
+		require.NoError(t, AuthorizeTunnelAction(ctx, cs, audit, slog.Default(), "create", "ns-a", true))
+		require.NoError(t, AuthorizeTunnelAction(ctx, cs, audit, slog.Default(), "delete", "ns-a", true))
+	})
+
+	t.Run("macaroon rejected for tunnels", func(t *testing.T) {
+		mCtx := auth.ContextWithUserInfo(context.Background(), &auth.UserInfo{Username: "task-1", AuthType: "macaroon"})
+		err := AuthorizeTunnelAction(mCtx, fake.NewSimpleClientset(), audit, slog.Default(), "create", "ns-a", true)
+		require.Error(t, err)
+		assert.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	})
+}

@@ -95,6 +95,66 @@ extraArgs: []
 # -- Extra controller environment variables (list of EnvVar).
 extraEnv: []
 
+# -- Controller-wide webhook admission, lifecycle enforcement, and AgentTask hardening defaults.
+controller:
+  webhookPolicy:
+    # -- Webhook MR/PR preview creation policy: auto | non-draft | opt-in
+    mrMode: "auto"
+    # -- Require this PR/MR label to auto-create previews via webhooks
+    requireLabel: ""
+    # -- Ignore draft/WIP PR/MR events in webhooks
+    ignoreDrafts: false
+    # -- List of authors blocked from webhook auto-preview creation
+    ignoreAuthors: []
+    # -- Optional allowlist of authors permitted for webhook auto-preview creation
+    allowedMRUsers: []
+    # -- List of source branch prefixes ignored by webhooks (e.g. ["converge/", "renovate/"])
+    ignoreBranchPrefixes: []
+    # -- Ignore GitLab MR update webhooks without code commits (empty oldrev)
+    ignoreMetadataUpdates: true
+    # -- Default TTL applied to webhook-created resources when unset (e.g. "24h")
+    defaultTTL: ""
+    # -- Default hibernate-after duration stamped on webhook-created Environments (e.g. "30m")
+    defaultHibernateAfter: ""
+  lifecycle:
+    # -- Default TTL enforced when Spec.Lifecycle.TTL is unset (e.g. "24h")
+    defaultEnvironmentTTL: ""
+    # -- Hard non-renewable maximum lifetime from CreatedAt (e.g. "168h")
+    maxEnvironmentLifetime: ""
+    # -- Maximum Spec.Lifecycle.TTL accepted by Environment and PreviewGroup validating webhooks (e.g. "168h")
+    maxEnvironmentTTL: ""
+    # -- Default idle hibernation duration for Running Environments (e.g. "30m")
+    defaultHibernateAfter: ""
+    # -- Delete hibernated Environments after remaining hibernated for this duration (e.g. "72h")
+    deleteAfterHibernated: ""
+    # -- Delete Failed Environments and PreviewGroups after remaining failed for this duration (e.g. "2h")
+    failedEnvironmentTTL: ""
+    # -- Default per-namespace max active Environments fallback
+    defaultMaxActiveEnvironments: 0
+    # -- Default per-namespace max total Environments fallback (active + hibernated + failed)
+    defaultMaxTotalEnvironments: 0
+    # -- Default quota exceed policy fallback (hibernate-oldest | reject)
+    defaultQuotaExceedPolicy: ""
+    # -- Reap local PreviewGroups whose initial lease was never renewed (e.g. "15m")
+    unstartedLocalLeaseTTL: ""
+    # -- Cluster-wide maximum active PreviewGroups (0 disables cap)
+    maxPreviewGroups: 0
+    # -- Maximum services allowed per PreviewGroup in validating webhook (0 disables cap)
+    maxPreviewGroupServices: 0
+    # -- Leader-elected lifecycle & SCM orphan sweeper interval (e.g. "15m"; empty/0 disables)
+    scmOrphanSweepInterval: ""
+    # -- Max SCM API requests per sweep cycle
+    scmSweepMaxRequests: 30
+  agentTask:
+    # -- Default TTL seconds after AgentTask finishes when spec.ttlSecondsAfterFinished is unset
+    defaultTTLSecondsAfterFinished: 0
+    # -- Default per-namespace max active AgentTasks fallback
+    defaultMaxActive: 0
+    # -- Require explicit spec.preview.enabled=true for AgentTasks to create linked Environments
+    optInPreview: false
+    # -- Include environment/PreviewGroup mutation tools in default AgentTask macaroon tokens
+    macaroonAllowEnvMutations: true
+
 deploy:
   provider: "noop"  # argocd | direct | noop
   manifestSourceType: "configmap"  # configmap | url (for direct deployer)
@@ -214,6 +274,9 @@ server:
     tokenCacheTTL: 5s
     audiences:
       - diverge-server
+    # -- Enable Kubernetes TokenReview bearer authentication (set false for OIDC-only deployments)
+    tokenReview:
+      enabled: true
     maxStreams: 250
     maxStreamsPerUser: 20
     # -- Secure flag on session cookies: 'auto' (when server terminates TLS, or OIDC redirect URL is https), 'true', or 'false'.
@@ -268,7 +331,18 @@ server:
   dashboard:
     # -- Enable the embedded web dashboard at /
     enabled: true
+  # -- Optional maximum cumulative Environment lifetime enforced on ExtendTTL (e.g. "168h")
+  maxEnvironmentTTL: ""
   rbac:
+    # -- Kubernetes CRD verbs granted to diverge-server's ServiceAccount and enforced at the API handler
+    crdVerbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
     # -- If true, grants cluster-wide pods/log access via ClusterRole.
     # If false, restricts pods/log access to targetNamespaces only.
     # When false and targetNamespaces is empty, NO pod access is granted.
@@ -282,8 +356,10 @@ server:
     # Prefer listing explicit Secret names in multiClusterSecretNames over broad Secret read access.
     multiClusterSecrets: false
     multiClusterSecretNames: []
-    # -- OIDC groups granted permissions to create/get/list environments for standalone tunnel sessions
+    # -- OIDC groups granted permissions to open/list standalone tunnel sessions (divergedev.com/tunnels)
     oidcTunnelGroups: []
+    # -- OIDC groups also granted delete on divergedev.com/tunnels for --force takeover
+    oidcTunnelAdminGroups: []
     # -- Explicit opt-in to grant oidcTunnelGroups cluster-wide access via ClusterRoleBinding (default false; prefer oidcTunnelNamespaces)
     oidcTunnelClusterWide: false
     # -- Namespaces where oidcTunnelGroups get Role/RoleBinding access (falls back to targetNamespaces when unset)
@@ -291,6 +367,8 @@ server:
   tunnelProxy:
     # -- Create per-tunnel Kubernetes Services/EndpointSlices/Endpoints for v3 tunnels
     createPerTunnelServices: true
+    # -- Fall back to divergedev.com/environments SAR when divergedev.com/tunnels is denied
+    legacyEnvSAR: true
     # -- Default namespace when omitted by tunnel clients
     defaultNamespace: ""
     # -- Owner usernames (e.g. CI service accounts) onto whose disjoint previews other users may attach unforced

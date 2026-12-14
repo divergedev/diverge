@@ -63,3 +63,32 @@ func TestAgentTaskNotifierWiring(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+func TestParseCSVListAndBuildSCMChangeChecker(t *testing.T) {
+	assert.Equal(t, []string{"converge/", "renovate/"}, parseCSVList(" converge/ , , renovate/ "))
+	assert.Nil(t, parseCSVList("   "))
+
+	t.Setenv("DIVERGE_NOTIFIER_TOKEN", "")
+	t.Setenv("DIVERGE_GITLAB_TOKEN", "")
+	t.Setenv("GITLAB_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	assert.Nil(t, buildSCMChangeChecker("noop", ""))
+
+	t.Setenv("DIVERGE_NOTIFIER_BASE_URL", "https://gitlab.internal.example")
+	t.Setenv("GITHUB_API_URL", "")
+	t.Setenv("GITLAB_TOKEN", "gl-tok")
+	t.Setenv("GITHUB_TOKEN", "gh-tok")
+	checker := buildSCMChangeChecker("gitlab", "")
+	composite, ok := checker.(*notifier.CompositeChangeChecker)
+	require.True(t, ok)
+	assert.Contains(t, composite.Checkers, "gitlab")
+	assert.Contains(t, composite.Checkers, "github")
+
+	glChecker, ok := composite.Checkers["gitlab"].(*notifier.GitLabNotifier)
+	require.True(t, ok)
+	assert.Equal(t, "https://gitlab.internal.example", glChecker.BaseURL)
+
+	ghChecker, ok := composite.Checkers["github"].(*notifier.GitHubNotifier)
+	require.True(t, ok)
+	assert.Equal(t, "https://api.github.com", ghChecker.BaseURL, "secondary GitHub checker must not inherit GitLab DIVERGE_NOTIFIER_BASE_URL")
+}

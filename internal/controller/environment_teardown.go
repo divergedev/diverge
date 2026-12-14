@@ -248,6 +248,8 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 		}
 
 		metrics.ObserveEnvironmentLifetime(env, time.Now())
+		metrics.EnvironmentTerminatingSeconds.DeleteLabelValues(env.Name, env.Namespace)
+		metrics.EnvironmentHibernatedSeconds.DeleteLabelValues(env.Name, env.Namespace)
 		metrics.EnvironmentsActive.Dec()
 		for _, route := range env.Spec.Routing.AsyncRoutes {
 			asyncActiveRoutes.WithLabelValues(string(route.Protocol)).Dec()

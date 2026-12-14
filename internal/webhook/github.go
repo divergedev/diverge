@@ -21,6 +21,7 @@ import (
 	"github.com/divergedev/diverge/internal/deployer"
 	"github.com/divergedev/diverge/internal/metrics"
 	"github.com/divergedev/diverge/internal/previewgroup"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,16 +37,29 @@ type GitHubWebhookHandler struct {
 	DefaultNS     string
 	// SkipWithoutConfig ignores events from projects with no .diverge.yaml on
 	// the source branch, for deployers that cannot run without one.
-	SkipWithoutConfig    bool
-	DisablePreviewGroups bool
-	Dedup                *DeliveryDedup
+	SkipWithoutConfig     bool
+	DisablePreviewGroups  bool
+	Dedup                 *DeliveryDedup
+	Policy                WebhookAdmissionPolicy
+	DefaultTTL            time.Duration
+	DefaultHibernateAfter time.Duration
 }
 
 type GitHubPRPayload struct {
 	Action      string `json:"action"`
 	PullRequest struct {
-		Number int `json:"number"`
-		Head   struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Draft  bool   `json:"draft"`
+		User   struct {
+			ID    int    `json:"id"`
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Head struct {
 			Ref string `json:"ref"`
 			SHA string `json:"sha"`
 		} `json:"head"`
@@ -258,6 +272,7 @@ func (h *GitHubWebhookHandler) handleIssueComment(ctx context.Context, w http.Re
 	}
 
 	ctx = WithWebhookProvider(ctx, "github")
+	ctx = WithDefaultLifecycle(ctx, h.DefaultTTL, h.DefaultHibernateAfter)
 	var (
 		execErr  error
 		feedback string
@@ -392,6 +407,38 @@ func (h *GitHubWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 		ns = "default"
 	}
 
+	var existingEnv v1alpha1.Environment
+	getErr := h.Client.Get(ctx, client.ObjectKey{Name: envName, Namespace: ns}, &existingEnv)
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		return getErr
+	}
+	exists := getErr == nil
+
+	userID := ""
+	if payload.PullRequest.User.ID > 0 {
+		userID = strconv.Itoa(payload.PullRequest.User.ID)
+	}
+	labels := make([]string, 0, len(payload.PullRequest.Labels))
+	for _, lbl := range payload.PullRequest.Labels {
+		if strings.TrimSpace(lbl.Name) != "" {
+			labels = append(labels, lbl.Name)
+		}
+	}
+	if allow, reason := h.Policy.EvaluateMR(MRMetadata{
+		Title:    payload.PullRequest.Title,
+		Branch:   payload.PullRequest.Head.Ref,
+		Draft:    payload.PullRequest.Draft,
+		UserID:   userID,
+		Username: payload.PullRequest.User.Login,
+		IsBot:    strings.EqualFold(payload.PullRequest.User.Type, "Bot"),
+		Labels:   labels,
+		Exists:   exists,
+	}); !allow {
+		log.FromContext(ctx).WithName("github-webhook").Info("Skipping GitHub PR preview creation per webhook admission policy",
+			"reason", reason, "project", payload.Repository.FullName, "pr", payload.PullRequest.Number, "branch", payload.PullRequest.Head.Ref)
+		return nil
+	}
+
 	env := &v1alpha1.Environment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      envName,
@@ -401,6 +448,7 @@ func (h *GitHubWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 
 	_, err := ctrl.CreateOrUpdate(ctx, h.Client, env, func() error {
 		SetTraceparentAnnotation(env, TraceparentFromContext(ctx))
+		ApplyDefaultLifecycle(env, h.DefaultTTL, h.DefaultHibernateAfter, "webhook", "mr")
 		env.Spec.Source = v1alpha1.EnvironmentSource{
 			Provider:  "github",
 			Project:   payload.Repository.FullName,

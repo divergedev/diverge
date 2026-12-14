@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,12 +35,13 @@ import (
 )
 
 const (
-	agentTaskFinalizer           = "divergedev.com/agenttask-finalizer"
-	annotationActiveSince        = "divergedev.com/active-since"
-	annotationProvisioningSince  = "divergedev.com/provisioning-since"
-	conditionSandboxProvisioning = "SandboxProvisioning"
-	conditionSandboxActive       = "SandboxActive"
-	conflictRequeueDelay         = 100 * time.Millisecond
+	agentTaskFinalizer            = "divergedev.com/agenttask-finalizer"
+	annotationActiveSince         = "divergedev.com/active-since"
+	annotationProvisioningSince   = "divergedev.com/provisioning-since"
+	AnnotationMaxActiveAgentTasks = "divergedev.com/max-active-agenttasks"
+	conditionSandboxProvisioning  = "SandboxProvisioning"
+	conditionSandboxActive        = "SandboxActive"
+	conflictRequeueDelay          = 100 * time.Millisecond
 )
 
 var sandboxClaimGVK = schema.GroupVersionKind{
@@ -139,17 +141,22 @@ func (g *StaticFeatureGate) IsEnabled(_ context.Context, _ string) bool {
 // AgentTaskReconciler reconciles an AgentTask object.
 type AgentTaskReconciler struct {
 	client.Client
-	Clientset       kubernetes.Interface
-	Scheme          *runtime.Scheme
-	Recorder        *events.Recorder
-	SandboxRegistry *registry.Registry[pkgsandbox.SandboxProvider]
-	TokenMinter     auth.Minter
-	TokenStore      auth.TokenStore
-	TokenAuditor    auth.TokenAuditor
-	Notifier        TaskNotifier
-	LifecycleHook   SandboxLifecycleHook
-	FeatureGate     FeatureGate
-	DefaultProvider string
+	Clientset                          kubernetes.Interface
+	Scheme                             *runtime.Scheme
+	Recorder                           *events.Recorder
+	SandboxRegistry                    *registry.Registry[pkgsandbox.SandboxProvider]
+	TokenMinter                        auth.Minter
+	TokenStore                         auth.TokenStore
+	TokenAuditor                       auth.TokenAuditor
+	Notifier                           TaskNotifier
+	LifecycleHook                      SandboxLifecycleHook
+	FeatureGate                        FeatureGate
+	DefaultProvider                    string
+	DefaultTTLSecondsAfterFinished     int32
+	DefaultMaxActiveTasks              int
+	MaxEnvironmentTTL                  time.Duration
+	OptInPreviewOnly                   bool
+	DisableDefaultMacaroonEnvMutations bool
 }
 
 // +kubebuilder:rbac:groups=divergedev.com,resources=agenttasks,verbs=get;list;watch;create;update;patch;delete
@@ -350,6 +357,10 @@ func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	switch task.Status.Phase {
 	case "", v1alpha1.AgentTaskPhasePending:
 		logger.Info("Provisioning sandbox for AgentTask", "task", task.Name)
+
+		if res, done, qErr := r.checkNamespaceAgentTaskQuota(ctx, task); done || qErr != nil {
+			return res, qErr
+		}
 
 		if err := r.mintAndSaveToken(ctx, task); err != nil {
 			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -706,10 +717,15 @@ func (r *AgentTaskReconciler) notifyPhaseChange(ctx context.Context, task *v1alp
 }
 
 func (r *AgentTaskReconciler) reconcileTerminalTTL(ctx context.Context, task *v1alpha1.AgentTask) (ctrl.Result, error) {
-	if task.Spec.TTLSecondsAfterFinished == nil {
+	var ttlSeconds int32
+	if task.Spec.TTLSecondsAfterFinished != nil {
+		ttlSeconds = *task.Spec.TTLSecondsAfterFinished
+	} else if r.DefaultTTLSecondsAfterFinished > 0 {
+		ttlSeconds = r.DefaultTTLSecondsAfterFinished
+	} else {
 		return ctrl.Result{}, nil
 	}
-	ttl := time.Duration(*task.Spec.TTLSecondsAfterFinished) * time.Second
+	ttl := time.Duration(ttlSeconds) * time.Second
 	if task.Status.CompletionTime == nil || task.Status.CompletionTime.IsZero() {
 		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		now := metav1.Now()
@@ -875,28 +891,33 @@ func (r *AgentTaskReconciler) mintAndSaveToken(ctx context.Context, task *v1alph
 	if timeoutSec <= 0 {
 		timeoutSec = 3600
 	}
-	claims := auth.Claims{
-		TaskID:    task.Name,
-		Namespace: task.Namespace,
-		RepoURL:   task.Spec.Repository.URL,
-		Branch:    task.Spec.Repository.BaseBranch,
-		AllowedTools: []string{
+	allowedTools := []string{
+		"diverge_wait_for_ready",
+		"diverge_fetch_errors",
+		"diverge_list_hook_jobs",
+		"diverge_retry_hook",
+		"diverge_doctor",
+		"diverge_verify",
+		"diverge_loadtest",
+		"diverge_visual_test",
+		"diverge_replay",
+		"diverge_get_task",
+		"diverge_list_tasks",
+	}
+	if !r.DisableDefaultMacaroonEnvMutations || hasAgentTaskEnvMutationCapability(task.Spec.Capabilities) {
+		allowedTools = append([]string{
 			"diverge_*_environment*",
 			"diverge_*_preview_group*",
-			"diverge_wait_for_ready",
-			"diverge_fetch_errors",
-			"diverge_list_hook_jobs",
-			"diverge_retry_hook",
 			"diverge_extend_ttl",
-			"diverge_doctor",
-			"diverge_verify",
-			"diverge_loadtest",
-			"diverge_visual_test",
-			"diverge_replay",
-			"diverge_get_task",
-			"diverge_list_tasks",
-		},
-		AllowedModels: task.Spec.Capabilities,
+		}, allowedTools...)
+	}
+	claims := auth.Claims{
+		TaskID:        task.Name,
+		Namespace:     task.Namespace,
+		RepoURL:       task.Spec.Repository.URL,
+		Branch:        task.Spec.Repository.BaseBranch,
+		AllowedTools:  allowedTools,
+		AllowedModels: filterAgentTaskAllowedModels(task.Spec.Capabilities),
 		MaxTokens:     task.Spec.BudgetTokens,
 		ExpiresAt:     time.Now().Add(time.Duration(timeoutSec) * time.Second),
 	}
@@ -1036,6 +1057,148 @@ func isStartupFailureReason(reason string) bool {
 	default:
 		return false
 	}
+}
+
+func isEnvMutationCapabilityMarker(c string) bool {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "diverge:env-mutations", "env-mutations", "environment:write", "diverge_*_environment*":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAgentTaskEnvMutationCapability(caps []string) bool {
+	for _, c := range caps {
+		if isEnvMutationCapabilityMarker(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterAgentTaskAllowedModels(caps []string) []string {
+	var models []string
+	for _, c := range caps {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" || isEnvMutationCapabilityMarker(trimmed) {
+			continue
+		}
+		models = append(models, trimmed)
+	}
+	return models
+}
+
+func (r *AgentTaskReconciler) checkNamespaceAgentTaskQuota(ctx context.Context, task *v1alpha1.AgentTask) (ctrl.Result, bool, error) {
+	if r == nil || r.Client == nil || task == nil {
+		return ctrl.Result{}, false, nil
+	}
+	limit := r.DefaultMaxActiveTasks
+	policy := ""
+
+	var ns corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: task.Namespace}, &ns); err == nil {
+		if raw := strings.TrimSpace(ns.Annotations[AnnotationMaxActiveAgentTasks]); raw != "" {
+			if parsed, convErr := strconv.Atoi(raw); convErr == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+		policy = strings.ToLower(strings.TrimSpace(ns.Annotations[AnnotationQuotaExceedPolicy]))
+	} else if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		return ctrl.Result{}, false, fmt.Errorf("failed to get namespace %s for agenttask quota: %w", task.Namespace, err)
+	}
+
+	if limit <= 0 {
+		return ctrl.Result{}, false, nil
+	}
+
+	var list v1alpha1.AgentTaskList
+	if err := r.List(ctx, &list, client.InNamespace(task.Namespace)); err != nil {
+		return ctrl.Result{}, false, fmt.Errorf("failed to list agenttasks in namespace %s: %w", task.Namespace, err)
+	}
+	occupiedCount := 0
+	pendingTasks := []*v1alpha1.AgentTask{task}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Name == task.Name || !item.DeletionTimestamp.IsZero() {
+			continue
+		}
+		switch item.Status.Phase {
+		case v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed:
+			continue
+		case "", v1alpha1.AgentTaskPhasePending:
+			pendingTasks = append(pendingTasks, item)
+		default:
+			// Provisioning, Active, Pausing, Paused count as occupied slots.
+			occupiedCount++
+		}
+	}
+
+	availableSlots := limit - occupiedCount
+	if availableSlots > 0 {
+		sort.Slice(pendingTasks, func(i, j int) bool {
+			ti := pendingTasks[i].CreationTimestamp.Time
+			tj := pendingTasks[j].CreationTimestamp.Time
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return pendingTasks[i].Name < pendingTasks[j].Name
+		})
+		for rank, p := range pendingTasks {
+			if p.Name == task.Name {
+				if rank < availableSlots {
+					return ctrl.Result{}, false, nil
+				}
+				break
+			}
+		}
+	}
+
+	totalDemand := occupiedCount + 1
+	msg := fmt.Sprintf("namespace %s quota exceeded: active agenttasks %d exceeds max-active-agenttasks=%d", task.Namespace, totalDemand, limit)
+	r.recordEvent(task, corev1.EventTypeWarning, "QuotaExceeded", msg)
+
+	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	now := metav1.Now()
+	if policy == QuotaPolicyReject {
+		oldPhase := task.Status.Phase
+		task.Status.Phase = v1alpha1.AgentTaskPhaseFailed
+		task.Status.Message = msg
+		if task.Status.CompletionTime == nil {
+			task.Status.CompletionTime = &now
+		}
+		setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+			Type:               conditionSandboxActive,
+			Status:             metav1.ConditionFalse,
+			Reason:             "MaxActiveAgentTasksExceeded",
+			Message:            msg,
+			ObservedGeneration: task.Generation,
+			LastTransitionTime: now,
+		}, false)
+		if err := r.Status().Patch(ctx, task, patch); err != nil {
+			return ctrl.Result{}, true, err
+		}
+		r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+		if r.DefaultTTLSecondsAfterFinished > 0 {
+			return ctrl.Result{RequeueAfter: time.Duration(r.DefaultTTLSecondsAfterFinished) * time.Second}, true, nil
+		}
+		return ctrl.Result{}, true, nil
+	}
+
+	task.Status.Phase = v1alpha1.AgentTaskPhasePending
+	task.Status.Message = msg
+	setLifecycleCondition(&task.Status.Conditions, metav1.Condition{
+		Type:               conditionSandboxActive,
+		Status:             metav1.ConditionFalse,
+		Reason:             "MaxActiveAgentTasksExceeded",
+		Message:            msg,
+		ObservedGeneration: task.Generation,
+		LastTransitionTime: now,
+	}, false)
+	if err := r.Status().Patch(ctx, task, patch); err != nil {
+		return ctrl.Result{}, true, err
+	}
+	return ctrl.Result{RequeueAfter: 30 * time.Second}, true, nil
 }
 
 func (r *AgentTaskReconciler) recordEvent(task *v1alpha1.AgentTask, eventType, reason, msg string) {

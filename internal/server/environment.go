@@ -22,6 +22,7 @@ import (
 
 	"github.com/divergedev/diverge/internal/metrics"
 	"github.com/divergedev/diverge/internal/multicluster"
+	"github.com/divergedev/diverge/internal/previewgroup"
 	"github.com/divergedev/diverge/internal/server/auth"
 	"github.com/divergedev/diverge/internal/server/streaming"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -32,14 +33,16 @@ import (
 )
 
 type EnvironmentService struct {
-	client         client.Client
-	k8sClient      kubernetes.Interface
-	clusterClients multicluster.Resolver
-	informerMgr    *streaming.InformerManager
-	logStreamer    *streaming.LogStreamer
-	limiter        *StreamLimiter
-	logger         *slog.Logger
-	auditLogger    *AuditLogger
+	client            client.Client
+	k8sClient         kubernetes.Interface
+	clusterClients    multicluster.Resolver
+	informerMgr       *streaming.InformerManager
+	logStreamer       *streaming.LogStreamer
+	limiter           *StreamLimiter
+	logger            *slog.Logger
+	auditLogger       *AuditLogger
+	allowedCRDVerbs   CRDVerbPolicy
+	maxEnvironmentTTL time.Duration
 }
 
 func validateClusterRefNamespace(env *v1alpha1.Environment, expectedNamespace string) error {
@@ -92,6 +95,9 @@ func (s *EnvironmentService) CreateEnvironment(ctx context.Context, req *connect
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "create", namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "create", namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -130,6 +136,9 @@ func (s *EnvironmentService) GetEnvironment(ctx context.Context, req *connect.Re
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "get", req.Msg.Namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "get", req.Msg.Namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -170,6 +179,9 @@ func (s *EnvironmentService) ListEnvironments(ctx context.Context, req *connect.
 	// Tokens may expire if the underlying data changes significantly.
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "list", namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "list", namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -249,6 +261,9 @@ func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, req *connect
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -387,6 +402,9 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, req *connect
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "delete", req.Msg.Namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "delete", req.Msg.Namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -412,6 +430,9 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", req.Msg.Namespace, "environments"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", req.Msg.Namespace, "environments"); err != nil {
 		return nil, err
 	}
@@ -459,8 +480,16 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 			createdAt = env.CreationTimestamp.Time
 		}
 
+		anchor := previewgroup.EffectiveTTLAnchor(env.Status.CreatedAt, env.Annotations)
+		if anchor.IsZero() {
+			anchor = createdAt
+		}
+
 		newExpiry := expiresAt.Add(extendBy)
-		newTTL := newExpiry.Sub(createdAt)
+		if s.maxEnvironmentTTL > 0 && newExpiry.After(createdAt.Add(s.maxEnvironmentTTL)) {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("requested extension exceeds max environment lifetime (%s)", s.maxEnvironmentTTL))
+		}
+		newTTL := newExpiry.Sub(anchor)
 
 		env.Spec.Lifecycle.TTL = &metav1.Duration{Duration: newTTL}
 
@@ -507,6 +536,9 @@ func (s *EnvironmentService) WatchEnvironments(ctx context.Context, req *connect
 	}
 
 	// RBAC check — required even for cluster-wide watches
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "watch", namespace, "environments"); err != nil {
+		return err
+	}
 	if namespace != "" {
 		if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "watch", namespace, "environments"); err != nil {
 			return err
@@ -645,6 +677,9 @@ func (s *EnvironmentService) StreamLogs(ctx context.Context, req *connect.Reques
 	}
 
 	// RBAC: check environment read AND pods/log access
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "get", msg.Namespace, "environments"); err != nil {
+		return err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "get", msg.Namespace, "environments"); err != nil {
 		return err
 	}

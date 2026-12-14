@@ -31,12 +31,13 @@ import (
 const IfMatchHeader = "If-Match"
 
 type PreviewGroupService struct {
-	client      client.Client
-	k8sClient   kubernetes.Interface
-	informerMgr *streaming.InformerManager
-	limiter     *StreamLimiter
-	logger      *slog.Logger
-	auditLogger *AuditLogger
+	client          client.Client
+	k8sClient       kubernetes.Interface
+	informerMgr     *streaming.InformerManager
+	limiter         *StreamLimiter
+	logger          *slog.Logger
+	auditLogger     *AuditLogger
+	allowedCRDVerbs CRDVerbPolicy
 }
 
 func NewPreviewGroupService(c client.Client, k8s kubernetes.Interface, informerMgr *streaming.InformerManager, limiter *StreamLimiter, logger *slog.Logger, audit *AuditLogger) divergev1alpha1connect.PreviewGroupServiceHandler {
@@ -170,6 +171,9 @@ func (s *PreviewGroupService) CreatePreviewGroup(ctx context.Context, req *conne
 	}
 
 	// RBAC check on primary namespace + every target service namespace (defaulting empty svc.Namespace to "default")
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "create", namespace, "previewgroups"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "create", namespace, "previewgroups"); err != nil {
 		return nil, err
 	}
@@ -693,6 +697,9 @@ func normalizePreviewGroupNamespace(raw string) (lookupNS, authzNS string, expli
 }
 
 func (s *PreviewGroupService) authorizePreLookup(ctx context.Context, verb, authzNS string, explicitNS bool) (string, error) {
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, verb, authzNS, "previewgroups"); err != nil {
+		return "", err
+	}
 	user, ok := auth.UserInfoFromContext(ctx)
 	if !ok {
 		return "", connect.NewError(connect.CodeUnauthenticated, errors.New("not authenticated"))
@@ -812,6 +819,9 @@ func (s *PreviewGroupService) ListPreviewGroups(ctx context.Context, req *connec
 	}
 
 	// RBAC check
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "list", namespace, "previewgroups"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "list", namespace, "previewgroups"); err != nil {
 		return nil, err
 	}
@@ -1105,6 +1115,9 @@ func (s *PreviewGroupService) WatchPreviewGroups(ctx context.Context, req *conne
 	}
 
 	// RBAC check — required even for cluster-wide watches
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "watch", namespace, "previewgroups"); err != nil {
+		return err
+	}
 	if namespace != "" {
 		if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "watch", namespace, "previewgroups"); err != nil {
 			return err

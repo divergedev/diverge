@@ -348,7 +348,7 @@ func (tm *TunnelManager) ListTunnels(ctx context.Context, req *connect.Request[p
 		if !tm.isNamespaceAllowed(namespace) {
 			return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("namespace %q is not allowed", namespace))
 		}
-		if err := AuthorizeAction(ctx, tm.k8sClient, tm.auditLogger, "list", namespace, "environments"); err != nil {
+		if err := AuthorizeTunnelAction(ctx, tm.k8sClient, tm.auditLogger, tm.logger, "list", namespace, tm.legacyEnvSAR); err != nil {
 			return nil, err
 		}
 	}
@@ -368,7 +368,7 @@ func (tm *TunnelManager) ListTunnels(ctx context.Context, req *connect.Request[p
 		if namespace == "" {
 			allowed, checked := sarCache[rec.Namespace]
 			if !checked {
-				err := AuthorizeAction(ctx, tm.k8sClient, tm.auditLogger, "list", rec.Namespace, "environments")
+				err := AuthorizeTunnelAction(ctx, tm.k8sClient, tm.auditLogger, tm.logger, "list", rec.Namespace, tm.legacyEnvSAR)
 				switch {
 				case err == nil:
 					allowed = true

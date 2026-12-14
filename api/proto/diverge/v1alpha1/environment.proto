@@ -243,6 +243,12 @@ message EnvironmentStatus {
   map<string, string> async_env_vars = 18;
   string database_provider = 19;
   string target_cluster = 20;
+  google.protobuf.Timestamp max_expires_at = 21;
+  google.protobuf.Timestamp hibernate_at = 22;
+  google.protobuf.Timestamp hibernated_at = 23;
+  google.protobuf.Timestamp delete_after_hibernated_at = 24;
+  google.protobuf.Timestamp last_activity_at = 25;
+  google.protobuf.Timestamp phase_changed_at = 26;
 }
 
 message Environment {

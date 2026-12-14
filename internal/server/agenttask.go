@@ -29,12 +29,13 @@ import (
 
 // AgentTaskService implements the ConnectRPC divergev1alpha1connect.AgentTaskServiceHandler interface.
 type AgentTaskService struct {
-	client      client.Client
-	k8sClient   kubernetes.Interface
-	logStreamer *streaming.LogStreamer
-	limiter     *StreamLimiter
-	logger      *slog.Logger
-	auditLogger *AuditLogger
+	client          client.Client
+	k8sClient       kubernetes.Interface
+	logStreamer     *streaming.LogStreamer
+	limiter         *StreamLimiter
+	logger          *slog.Logger
+	auditLogger     *AuditLogger
+	allowedCRDVerbs CRDVerbPolicy
 }
 
 var _ divergev1alpha1connect.AgentTaskServiceHandler = (*AgentTaskService)(nil)
@@ -78,6 +79,9 @@ func (s *AgentTaskService) CreateTask(ctx context.Context, req *connect.Request[
 		return nil, err
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "create", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "create", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -160,6 +164,9 @@ func (s *AgentTaskService) GetTask(ctx context.Context, req *connect.Request[pb.
 		return nil, err
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "get", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "get", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -200,6 +207,9 @@ func (s *AgentTaskService) ListTasks(ctx context.Context, req *connect.Request[p
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("page_token exceeds maximum length of %d", maxPageTokenLen))
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "list", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "list", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -253,6 +263,9 @@ func (s *AgentTaskService) DeleteTask(ctx context.Context, req *connect.Request[
 		return nil, err
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "delete", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "delete", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -294,6 +307,9 @@ func (s *AgentTaskService) PauseTask(ctx context.Context, req *connect.Request[p
 		return nil, err
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -368,6 +384,9 @@ func (s *AgentTaskService) ResumeTask(ctx context.Context, req *connect.Request[
 		}
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -462,6 +481,9 @@ func (s *AgentTaskService) GuideTask(ctx context.Context, req *connect.Request[p
 		return nil, err
 	}
 
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", namespace, "agenttasks"); err != nil {
+		return nil, err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", namespace, "agenttasks"); err != nil {
 		return nil, err
 	}
@@ -522,6 +544,9 @@ func (s *AgentTaskService) StreamTaskLogs(
 	}
 
 	// RBAC: Authorize agenttask access AND pod logs access BEFORE reading resource to prevent information disclosure (CWE-200)
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "get", namespace, "agenttasks"); err != nil {
+		return err
+	}
 	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "get", namespace, "agenttasks"); err != nil {
 		return err
 	}

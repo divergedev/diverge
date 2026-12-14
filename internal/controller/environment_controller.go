@@ -16,6 +16,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -64,6 +65,7 @@ type EnvironmentReconciler struct {
 	SetupJobImage       string
 	SetupRunner         SetupRunner
 	TunnelServerService types.NamespacedName
+	Lifecycle           EnvironmentLifecycleConfig
 }
 
 func (r *EnvironmentReconciler) resolveTarget(ctx context.Context, env *divergeiov1alpha1.Environment) (*multicluster.Target, error) {
@@ -142,8 +144,8 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			metrics.ReconcileOutcomes.WithLabelValues("success").Inc()
 		}
 
-		// Update TTL and cost gauges if applicable.
-		// Skip on deletion path — handleTeardown already deleted the series.
+		// Update TTL, hibernation, terminating, and cost gauges if applicable.
+		// Skip active-gauge updates on deletion path — handleTeardown deletes them on completion.
 		if env.DeletionTimestamp.IsZero() {
 			metrics.EstimateEnvironmentCost(&env, time.Now(), metrics.CostRateCardFromEnv())
 			if env.Status.ExpiresAt != nil {
@@ -155,6 +157,21 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 					env.Name, env.Namespace,
 				).Set(remaining)
 			}
+			if env.Annotations[metrics.AnnotationHibernated] == "true" && env.Status.HibernatedAt != nil {
+				hibSec := time.Since(env.Status.HibernatedAt.Time).Seconds()
+				if hibSec < 0 {
+					hibSec = 0
+				}
+				metrics.EnvironmentHibernatedSeconds.WithLabelValues(env.Name, env.Namespace).Set(hibSec)
+			} else {
+				metrics.EnvironmentHibernatedSeconds.DeleteLabelValues(env.Name, env.Namespace)
+			}
+		} else if controllerutil.ContainsFinalizer(&env, environmentFinalizer) {
+			termSec := time.Since(env.DeletionTimestamp.Time).Seconds()
+			if termSec < 0 {
+				termSec = 0
+			}
+			metrics.EnvironmentTerminatingSeconds.WithLabelValues(env.Name, env.Namespace).Set(termSec)
 		}
 	}()
 
@@ -214,9 +231,27 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
+	now := time.Now()
+	if env.Status.CreatedAt == nil {
+		if !env.CreationTimestamp.IsZero() {
+			t := env.CreationTimestamp
+			env.Status.CreatedAt = &t
+		} else {
+			mt := metav1.NewTime(now)
+			env.Status.CreatedAt = &mt
+		}
+	}
+	if res, done, err := r.reapIfHardLifetimeExpired(ctx, &env, now); done || err != nil {
+		return res, err
+	}
+
 	if commitAdvanced {
-		if err := r.recordPushActivity(ctx, &env, time.Now()); err != nil {
+		if err := r.recordPushActivity(ctx, &env, now); err != nil {
 			return ctrl.Result{}, err
+		}
+	} else {
+		if res, done, err := r.reapIfFailedTTLExpired(ctx, &env, now); done || err != nil {
+			return res, err
 		}
 	}
 
@@ -239,6 +274,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	newPhase := derivePhase(env.Status.Conditions)
 	oldPhase := env.Status.Phase
 	env.Status.Phase = newPhase
+	recordEnvironmentPhaseChange(&env, oldPhase, time.Now())
 
 	if env.Status.Phase == divergeiov1alpha1.PhaseRunning {
 		r.Recorder.Event(&env, "Normal", "Running", "Environment is up and running")

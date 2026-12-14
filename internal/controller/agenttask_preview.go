@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,6 +29,8 @@ const (
 	annotationHibernated         = "divergedev.com/hibernated"
 
 	labelAgentTask           = "divergedev.com/agent-task"
+	labelCreatedBy           = "divergedev.com/created-by"
+	labelSourceType          = "divergedev.com/source-type"
 	managedByAgentTask       = "diverge-agenttask"
 	conditionPreviewEnvReady = "PreviewEnvironmentReady"
 )
@@ -81,9 +84,12 @@ func restoreReconcilerStatus(task *v1alpha1.AgentTask, saved *v1alpha1.AgentTask
 	}
 }
 
-func isPreviewEnabledForTask(task *v1alpha1.AgentTask) bool {
+func (r *AgentTaskReconciler) isPreviewEnabledForTask(task *v1alpha1.AgentTask) bool {
 	if task == nil {
 		return false
+	}
+	if r != nil && r.OptInPreviewOnly {
+		return task.Spec.Preview != nil && task.Spec.Preview.Enabled
 	}
 	if task.Spec.Preview != nil {
 		return task.Spec.Preview.Enabled
@@ -216,7 +222,7 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 
 	envName := linkedPreviewEnvironmentName(task.Name)
 
-	if !isPreviewEnabledForTask(task) {
+	if !r.isPreviewEnabledForTask(task) {
 		var existingEnv v1alpha1.Environment
 		if err := r.Get(ctx, types.NamespacedName{Name: envName, Namespace: task.Namespace}, &existingEnv); err == nil {
 			if isOwnedByAgentTask(&existingEnv, task) {
@@ -262,6 +268,8 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 		}
 		env.Labels[labelAgentTask] = pkgauth.TaskLabelValue(task.Name)
 		env.Labels[labelManagedBy] = managedByAgentTask
+		env.Labels[labelCreatedBy] = "agenttask"
+		env.Labels[labelSourceType] = "agenttask"
 
 		if task.Status.SandboxIP != "" {
 			if env.Annotations == nil {
@@ -302,6 +310,17 @@ func (r *AgentTaskReconciler) reconcileLinkedPreviewEnvironment(ctx context.Cont
 		}
 
 		env.Spec.Source.Branch = branch
+		timeoutSec := task.Spec.Sandbox.TimeoutSeconds
+		if timeoutSec <= 0 {
+			timeoutSec = 3600
+		}
+		maxLinkedTTL := time.Duration(timeoutSec)*time.Second + 30*time.Minute
+		if r != nil && r.MaxEnvironmentTTL > 0 && maxLinkedTTL > r.MaxEnvironmentTTL {
+			maxLinkedTTL = r.MaxEnvironmentTTL
+		}
+		if env.Spec.Lifecycle.TTL == nil || env.Spec.Lifecycle.TTL.Duration <= 0 || env.Spec.Lifecycle.TTL.Duration > maxLinkedTTL {
+			env.Spec.Lifecycle.TTL = &metav1.Duration{Duration: maxLinkedTTL}
+		}
 		if env.Spec.ServiceConfig == nil {
 			env.Spec.ServiceConfig = &v1alpha1.ServicePreviewConfig{}
 		}

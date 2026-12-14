@@ -4,29 +4,42 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// EnvironmentValidationOptions configures optional admission bounds for Environment resources.
+type EnvironmentValidationOptions struct {
+	MaxTTL time.Duration
+}
+
 // SetupEnvironmentWebhookWithManager registers the validating webhook for Environment.
 func SetupEnvironmentWebhookWithManager(mgr ctrl.Manager) error {
+	return SetupEnvironmentWebhookWithOptions(mgr, EnvironmentValidationOptions{})
+}
+
+// SetupEnvironmentWebhookWithOptions registers the validating webhook for Environment with bounds.
+func SetupEnvironmentWebhookWithOptions(mgr ctrl.Manager, opts EnvironmentValidationOptions) error {
 	return ctrl.NewWebhookManagedBy(mgr, &Environment{}).
-		WithValidator(&environmentValidator{}).
+		WithValidator(&environmentValidator{opts: opts}).
 		Complete()
 }
 
 // +kubebuilder:webhook:path=/validate-divergedev-com-v1alpha1-environment,mutating=false,failurePolicy=fail,sideEffects=None,groups=divergedev.com,resources=environments,verbs=create;update,versions=v1alpha1,name=venvironment.divergedev.com,admissionReviewVersions=v1
 
 // environmentValidator validates Environment resources.
-type environmentValidator struct{}
+type environmentValidator struct {
+	opts EnvironmentValidationOptions
+}
 
 var _ admission.Validator[*Environment] = &environmentValidator{}
 
 // ValidateCreate validates a new Environment.
 func (v *environmentValidator) ValidateCreate(_ context.Context, env *Environment) (admission.Warnings, error) {
-	return nil, ValidateEnvironment(env).ToAggregate()
+	return nil, ValidateEnvironmentWithOptions(env, v.opts).ToAggregate()
 }
 
 // ValidateUpdate validates an updated Environment.
@@ -34,7 +47,21 @@ func (v *environmentValidator) ValidateUpdate(_ context.Context, oldEnv *Environ
 	if newEnv != nil && newEnv.DeletionTimestamp != nil {
 		return nil, validateClusterRefImmutability(oldEnv, newEnv).ToAggregate()
 	}
-	return nil, ValidateEnvironmentUpdate(oldEnv, newEnv).ToAggregate()
+	errs := append(ValidateEnvironmentWithOptions(newEnv, v.opts), validateClusterRefImmutability(oldEnv, newEnv)...)
+	return nil, errs.ToAggregate()
+}
+
+// ValidateEnvironmentWithOptions performs structural, security, and optional TTL-bound validation on an Environment.
+func ValidateEnvironmentWithOptions(env *Environment, opts EnvironmentValidationOptions) field.ErrorList {
+	allErrs := ValidateEnvironment(env)
+	if env != nil && opts.MaxTTL > 0 && env.Spec.Lifecycle.TTL != nil && env.Spec.Lifecycle.TTL.Duration > opts.MaxTTL {
+		allErrs = append(allErrs, field.Invalid(
+			field.NewPath("spec", "lifecycle", "ttl"),
+			env.Spec.Lifecycle.TTL.Duration.String(),
+			fmt.Sprintf("must not exceed max environment TTL (%s)", opts.MaxTTL),
+		))
+	}
+	return allErrs
 }
 
 // ValidateEnvironmentUpdate validates structural rules and clusterRef immutability across an Environment update.

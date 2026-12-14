@@ -17,6 +17,7 @@ import (
 	"github.com/divergedev/diverge/internal/deployer"
 	"github.com/divergedev/diverge/internal/metrics"
 	"github.com/divergedev/diverge/internal/previewgroup"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,26 +37,49 @@ type GitLabWebhookHandler struct {
 	DefaultNS     string
 	// SkipWithoutConfig ignores events from projects with no .diverge.yaml on
 	// the source branch, for deployers that cannot run without one.
-	SkipWithoutConfig    bool
-	DisablePreviewGroups bool
-	Dedup                *DeliveryDedup
+	SkipWithoutConfig     bool
+	DisablePreviewGroups  bool
+	Dedup                 *DeliveryDedup
+	Policy                WebhookAdmissionPolicy
+	DefaultTTL            time.Duration
+	DefaultHibernateAfter time.Duration
+}
+
+// GitLabMRObjectAttributes decodes the object_attributes block of a GitLab MR webhook payload.
+type GitLabMRObjectAttributes struct {
+	ID             int    `json:"id"`
+	IID            int    `json:"iid"`
+	Title          string `json:"title"`
+	Draft          bool   `json:"draft"`
+	WorkInProgress bool   `json:"work_in_progress"`
+	OldRev         string `json:"oldrev"`
+	AuthorID       int    `json:"author_id"`
+	TargetBranch   string `json:"target_branch"`
+	SourceBranch   string `json:"source_branch"`
+	State          string `json:"state"`
+	Action         string `json:"action"`
+	LastCommit     struct {
+		ID string `json:"id"`
+	} `json:"last_commit"`
 }
 
 // GitLabMRPayload is a simple struct to decode MR webhook payloads
 type GitLabMRPayload struct {
-	ObjectKind       string `json:"object_kind"`
-	EventType        string `json:"event_type"`
-	ObjectAttributes struct {
-		ID           int    `json:"id"`
-		IID          int    `json:"iid"`
-		TargetBranch string `json:"target_branch"`
-		SourceBranch string `json:"source_branch"`
-		State        string `json:"state"`
-		Action       string `json:"action"`
-		LastCommit   struct {
-			ID string `json:"id"`
-		} `json:"last_commit"`
-	} `json:"object_attributes"`
+	ObjectKind string `json:"object_kind"`
+	EventType  string `json:"event_type"`
+	User       struct {
+		ID       int    `json:"id"`
+		Username string `json:"username"`
+	} `json:"user"`
+	ObjectAttributes GitLabMRObjectAttributes `json:"object_attributes"`
+	Labels           []struct {
+		Title string `json:"title"`
+	} `json:"labels"`
+	Changes struct {
+		Labels *json.RawMessage `json:"labels,omitempty"`
+		Draft  *json.RawMessage `json:"draft,omitempty"`
+		Title  *json.RawMessage `json:"title,omitempty"`
+	} `json:"changes"`
 	Project struct {
 		Name              string `json:"name"`
 		PathWithNamespace string `json:"path_with_namespace"`
@@ -257,6 +281,7 @@ func (h *GitLabWebhookHandler) handleNoteEvent(ctx context.Context, w http.Respo
 	}
 
 	ctx = WithWebhookProvider(ctx, "gitlab")
+	ctx = WithDefaultLifecycle(ctx, h.DefaultTTL, h.DefaultHibernateAfter)
 	var (
 		execErr  error
 		feedback string
@@ -336,11 +361,50 @@ func (h *GitLabWebhookHandler) postFeedbackComment(ctx context.Context, project 
 	}
 }
 
+func isAdmissionRelevantGitLabUpdate(payload *GitLabMRPayload) bool {
+	if payload == nil {
+		return false
+	}
+	return payload.Changes.Labels != nil || payload.Changes.Draft != nil || payload.Changes.Title != nil
+}
+
 func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload *GitLabMRPayload) error {
+	isMetadataOnlyUpdate := payload.ObjectAttributes.Action == "update" && h.Policy.IgnoreMetadataUpdates && strings.TrimSpace(payload.ObjectAttributes.OldRev) == ""
+	if isMetadataOnlyUpdate && !isAdmissionRelevantGitLabUpdate(payload) {
+		log.FromContext(ctx).WithName("gitlab-webhook").Info("Ignoring metadata-only MR update", "mr", payload.ObjectAttributes.IID, "project", payload.Project.PathWithNamespace)
+		return nil
+	}
+
 	envName := previewEnvName("mr", payload.Project.PathWithNamespace, payload.ObjectAttributes.IID)
 	ns := h.DefaultNS
 	if ns == "" {
 		ns = "default"
+	}
+
+	var existingEnv v1alpha1.Environment
+	getErr := h.Client.Get(ctx, client.ObjectKey{Name: envName, Namespace: ns}, &existingEnv)
+	if getErr != nil && !apierrors.IsNotFound(getErr) {
+		return getErr
+	}
+	exists := getErr == nil
+	if exists && isMetadataOnlyUpdate {
+		log.FromContext(ctx).WithName("gitlab-webhook").Info("Ignoring metadata-only MR update for existing environment", "mr", payload.ObjectAttributes.IID, "project", payload.Project.PathWithNamespace)
+		return nil
+	}
+
+	userID, username, labels := gitlabMRIdentityAndLabels(payload)
+	if allow, reason := h.Policy.EvaluateMR(MRMetadata{
+		Title:    payload.ObjectAttributes.Title,
+		Branch:   payload.ObjectAttributes.SourceBranch,
+		Draft:    payload.ObjectAttributes.Draft || payload.ObjectAttributes.WorkInProgress,
+		UserID:   userID,
+		Username: username,
+		Labels:   labels,
+		Exists:   exists,
+	}); !allow {
+		log.FromContext(ctx).WithName("gitlab-webhook").Info("Skipping GitLab MR preview creation per webhook admission policy",
+			"reason", reason, "project", payload.Project.PathWithNamespace, "mr", payload.ObjectAttributes.IID, "branch", payload.ObjectAttributes.SourceBranch)
+		return nil
 	}
 
 	env := &v1alpha1.Environment{
@@ -352,6 +416,7 @@ func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 
 	_, err := ctrl.CreateOrUpdate(ctx, h.Client, env, func() error {
 		SetTraceparentAnnotation(env, TraceparentFromContext(ctx))
+		ApplyDefaultLifecycle(env, h.DefaultTTL, h.DefaultHibernateAfter, "webhook", "mr")
 		env.Spec.Source = v1alpha1.EnvironmentSource{
 			Provider:  "gitlab",
 			Project:   payload.Project.PathWithNamespace,
@@ -449,6 +514,29 @@ func normalizeGitLabAction(action string) string {
 	default:
 		return "other"
 	}
+}
+
+func gitlabMRIdentityAndLabels(payload *GitLabMRPayload) (string, string, []string) {
+	userID := ""
+	username := ""
+	if payload.ObjectAttributes.AuthorID > 0 {
+		userID = strconv.Itoa(payload.ObjectAttributes.AuthorID)
+		if payload.User.ID == payload.ObjectAttributes.AuthorID {
+			username = payload.User.Username
+		}
+	} else if payload.User.ID > 0 {
+		userID = strconv.Itoa(payload.User.ID)
+		username = payload.User.Username
+	} else {
+		username = payload.User.Username
+	}
+	labels := make([]string, 0, len(payload.Labels))
+	for _, lbl := range payload.Labels {
+		if strings.TrimSpace(lbl.Title) != "" {
+			labels = append(labels, lbl.Title)
+		}
+	}
+	return userID, username, labels
 }
 
 // ValidateGitLabWebhookToken validates a GitLab webhook payload token.
