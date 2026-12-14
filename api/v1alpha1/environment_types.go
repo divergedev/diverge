@@ -618,6 +618,10 @@ func (e *Environment) PreviewNamespace() string {
 	return raw[:63-9] + "-" + hash
 }
 
+// LabelEnvironmentNamespace records the originating Environment CR namespace on
+// resources deployed into a shared or baseline workload namespace.
+const LabelEnvironmentNamespace = "divergedev.com/environment-namespace"
+
 // WorkloadNamespace returns the namespace where preview workload Pods,
 // Deployments, and Services live. For cloneBaseline environments this is
 // spec.serviceConfig.namespace; for create-namespace environments it is

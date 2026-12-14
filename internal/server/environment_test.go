@@ -531,21 +531,37 @@ func TestStreamLogs_PreviewNamespaceAuthzHookRoutingAndFollowClient(t *testing.T
 			Name:      "pr-clone-directory-service-abc",
 			Namespace: "directory-service",
 			Labels: map[string]string{
-				"divergedev.com/environment": "pr-clone",
-				"divergedev.com/service":     "directory-service",
+				"divergedev.com/environment":       "pr-clone",
+				v1alpha1.LabelEnvironmentNamespace: "diverge-previews",
+			},
+		},
+	}
+	otherOriginPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pr-clone-directory-service-other",
+			Namespace: "directory-service",
+			Labels: map[string]string{
+				"divergedev.com/environment":       "pr-clone",
+				v1alpha1.LabelEnvironmentNamespace: "team-other",
 			},
 		},
 	}
 	require.NoError(t, hubClient.Create(ctx, cloneEnv))
 	require.NoError(t, hubClient.Create(ctx, clonePod))
+	require.NoError(t, hubClient.Create(ctx, otherOriginPod))
 
 	currentUser.Store(&auth.UserInfo{Username: "dev"})
 	cloneStream, err := rpcClient.StreamLogs(ctx, connect.NewRequest(&pb.StreamLogsRequest{
 		EnvironmentName: "pr-clone",
 		Namespace:       "diverge-previews",
+		ServiceName:     "directory-service",
 	}))
 	require.NoError(t, err)
-	require.True(t, cloneStream.Receive(), "expected cloneBaseline pod log line, err=%v", cloneStream.Err())
-	assert.Equal(t, "pr-clone-directory-service-abc", cloneStream.Msg().PodName)
+	var gotPods []string
+	for cloneStream.Receive() {
+		gotPods = append(gotPods, cloneStream.Msg().PodName)
+	}
+	require.NoError(t, cloneStream.Err())
 	_ = cloneStream.Close()
+	assert.Equal(t, []string{"pr-clone-directory-service-abc"}, gotPods)
 }

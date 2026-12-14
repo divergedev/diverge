@@ -75,8 +75,13 @@ func runLogs(app *App, cmd *cobra.Command, args []string) error {
 		podNs = app.Namespace
 	}
 
+	labelSelector := fmt.Sprintf("divergedev.com/environment=%s", name)
+	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
+		labelSelector = fmt.Sprintf("%s,%s=%s", labelSelector, divergeiov1alpha1.LabelEnvironmentNamespace, env.Namespace)
+	}
+
 	pods, err := clientset.CoreV1().Pods(podNs).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("divergedev.com/environment=%s", name),
+		LabelSelector: labelSelector,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to list pods: %w", err)
@@ -103,6 +108,9 @@ func runLogs(app *App, cmd *cobra.Command, args []string) error {
 
 	for _, pod := range pods.Items {
 		svcName := pod.Labels["divergedev.com/service"]
+		if svcName == "" && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
+			svcName = env.Spec.ServiceConfig.ServiceName
+		}
 		if svcName == "" {
 			svcName = pod.Name // fallback
 		}

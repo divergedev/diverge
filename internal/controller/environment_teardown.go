@@ -150,8 +150,7 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 		// Delete auto-provisioned database env Secret (after workloads have terminated)
 		targetNS := env.WorkloadNamespace()
 		if !skipRemoteTargetCleanup && targetClient != nil && deployerStatusErr == nil {
-			hasDB := env.Spec.Database.Mode != "" || env.Status.DatabaseProvider != "" || env.Status.DatabaseStatus != ""
-			if env.Spec.ServiceConfig == nil || !env.Spec.ServiceConfig.CloneBaseline || hasDB {
+			if env.Spec.ServiceConfig == nil || !env.Spec.ServiceConfig.CloneBaseline || hasProvisionedDatabase(env) {
 				for _, dbSecretName := range []string{
 					database.EnvSecretName(env.Name),
 					database.GroupEnvSecretName(env.Name),
@@ -172,6 +171,7 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 
 			// On remote spoke clusters in "same" namespace mode, OwnerReferences are omitted, so also clean up any banner ConfigMap.
 			if isRemote && env.Spec.Deploy.Namespace != "create" {
+				bannerNS := env.Namespace
 				cmName := fmt.Sprintf("diverge-banner-%s", env.Name)
 				if len(cmName) > 253 {
 					cmName = cmName[:253]
@@ -179,7 +179,7 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 				bannerCM := &corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      cmName,
-						Namespace: targetNS,
+						Namespace: bannerNS,
 					},
 				}
 				delCMCtx, cancelDelCM := context.WithTimeout(ctx, 15*time.Second)
@@ -258,4 +258,18 @@ func (r *EnvironmentReconciler) handleTeardown(ctx context.Context, env *diverge
 		r.Recorder.Event(env, "Normal", "Terminated", "Teardown complete")
 	}
 	return ctrl.Result{}, nil
+}
+
+func hasProvisionedDatabase(env *divergeiov1alpha1.Environment) bool {
+	if env == nil {
+		return false
+	}
+	isActiveProvider := func(raw string) bool {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		return v != "" && v != "none" && v != "noop"
+	}
+	return isActiveProvider(env.Spec.Database.Mode) ||
+		isActiveProvider(env.Status.DatabaseProvider) ||
+		isActiveProvider(env.Annotations["divergedev.com/database-provider"]) ||
+		strings.EqualFold(strings.TrimSpace(env.Annotations["divergedev.com/shared-group-db"]), "true")
 }

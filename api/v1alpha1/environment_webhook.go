@@ -46,9 +46,12 @@ func (v *environmentValidator) ValidateCreate(_ context.Context, env *Environmen
 // ValidateUpdate validates an updated Environment.
 func (v *environmentValidator) ValidateUpdate(_ context.Context, oldEnv *Environment, newEnv *Environment) (admission.Warnings, error) {
 	if newEnv != nil && newEnv.DeletionTimestamp != nil {
-		return nil, validateClusterRefImmutability(oldEnv, newEnv).ToAggregate()
+		errs := append(validateClusterRefImmutability(oldEnv, newEnv), validateWorkloadNamespaceImmutability(oldEnv, newEnv)...)
+		return nil, errs.ToAggregate()
 	}
-	errs := append(ValidateEnvironmentWithOptions(newEnv, v.opts), validateClusterRefImmutability(oldEnv, newEnv)...)
+	errs := ValidateEnvironmentWithOptions(newEnv, v.opts)
+	errs = append(errs, validateClusterRefImmutability(oldEnv, newEnv)...)
+	errs = append(errs, validateWorkloadNamespaceImmutability(oldEnv, newEnv)...)
 	return nil, errs.ToAggregate()
 }
 
@@ -65,9 +68,23 @@ func ValidateEnvironmentWithOptions(env *Environment, opts EnvironmentValidation
 	return allErrs
 }
 
-// ValidateEnvironmentUpdate validates structural rules and clusterRef immutability across an Environment update.
+// ValidateEnvironmentUpdate validates structural rules and clusterRef/workload-namespace immutability across an Environment update.
 func ValidateEnvironmentUpdate(oldEnv, newEnv *Environment) field.ErrorList {
-	return append(ValidateEnvironment(newEnv), validateClusterRefImmutability(oldEnv, newEnv)...)
+	errs := ValidateEnvironment(newEnv)
+	errs = append(errs, validateClusterRefImmutability(oldEnv, newEnv)...)
+	errs = append(errs, validateWorkloadNamespaceImmutability(oldEnv, newEnv)...)
+	return errs
+}
+
+func validateWorkloadNamespaceImmutability(oldEnv, newEnv *Environment) field.ErrorList {
+	var allErrs field.ErrorList
+	if oldEnv != nil && newEnv != nil && oldEnv.Status.Phase != "" && oldEnv.WorkloadNamespace() != newEnv.WorkloadNamespace() {
+		allErrs = append(allErrs, field.Forbidden(
+			field.NewPath("spec", "serviceConfig", "namespace"),
+			fmt.Sprintf("workload namespace is immutable once provisioned (current %q, requested %q); recreate the Environment to change target namespaces", oldEnv.WorkloadNamespace(), newEnv.WorkloadNamespace()),
+		))
+	}
+	return allErrs
 }
 
 func validateClusterRefImmutability(oldEnv, newEnv *Environment) field.ErrorList {
@@ -199,6 +216,11 @@ func ValidateEnvironment(env *Environment) field.ErrorList {
 					specPath.Child("serviceConfig", "namespace"),
 					env.Spec.ServiceConfig.Namespace,
 					fmt.Sprintf("must be a valid DNS-1123 label: %s", strings.Join(errs, "; ")),
+				))
+			} else if blockedNamespaces[cloneNS] {
+				allErrs = append(allErrs, field.Forbidden(
+					specPath.Child("serviceConfig", "namespace"),
+					fmt.Sprintf("namespace %q is blocked for preview environments", cloneNS),
 				))
 			}
 			if strings.TrimSpace(env.Spec.ServiceConfig.ServiceName) == "" {

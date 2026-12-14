@@ -458,14 +458,17 @@ func TestServiceConfigFetcher_CloneBaseline(t *testing.T) {
 	assert.Equal(t, "mr-99-directory-service", gotDep.Name)
 	assert.Equal(t, "directory-service", gotDep.Namespace)
 
-	// Pod labels MUST contain ONLY Diverge preview labels (never baseline labels like tier=backend or app=directory-service).
+	// Pod labels MUST contain ONLY Diverge preview labels (never baseline labels like tier=backend,
+	// app=directory-service, or divergedev.com/service) while carrying environment-namespace isolation.
 	assert.Equal(t, map[string]string{
-		"app":                        "mr-99-directory-service",
-		"divergedev.com/service":     "directory-service",
-		"divergedev.com/role":        "preview",
-		"divergedev.com/preview-id":  "mr-99",
-		"divergedev.com/environment": "mr-99",
+		"app":                              "mr-99-directory-service",
+		"divergedev.com/role":              "preview",
+		"divergedev.com/preview-id":        "mr-99",
+		"divergedev.com/environment":       "mr-99",
+		v1alpha1.LabelEnvironmentNamespace: "diverge-previews",
 	}, gotDep.Spec.Template.Labels)
+	assert.Equal(t, "directory-service", gotDep.Labels["divergedev.com/service"])
+	assert.Equal(t, "diverge-previews", gotDep.Labels[v1alpha1.LabelEnvironmentNamespace])
 	assert.Equal(t, "true", gotDep.Spec.Template.Annotations["prometheus.io/scrape"])
 	assert.Equal(t, "fp-123", gotDep.Spec.Template.Annotations["divergedev.com/baseline-fingerprint"])
 
@@ -508,6 +511,7 @@ func TestServiceConfigFetcher_CloneBaseline(t *testing.T) {
 	assert.Equal(t, "Service", svc.GetKind())
 	assert.Equal(t, "directory-service", svc.GetNamespace())
 	assert.Equal(t, "mr-99-directory-service", svc.GetName())
+	assert.Equal(t, "diverge-previews", svc.GetLabels()[v1alpha1.LabelEnvironmentNamespace])
 }
 
 func TestServiceConfigFetcher_CloneBaseline_HibernatedAndLabelLookupAndErrors(t *testing.T) {
@@ -573,4 +577,99 @@ func TestServiceConfigFetcher_CloneBaseline_HibernatedAndLabelLookupAndErrors(t 
 	missingDep.Spec.ServiceConfig.ServiceName = "nonexistent"
 	_, err = fetcher.Fetch(ctx, missingDep)
 	require.ErrorContains(t, err, "not found")
+}
+
+func TestServiceConfigFetcher_CloneBaseline_SelectorOverlapContainerAmbiguityAndDefaultDBKey(t *testing.T) {
+	ctx := context.Background()
+	scheme := cloneTestScheme(t)
+
+	// 1. Baseline Service selecting divergedev.com/service=orders does NOT overlap cloned pod labels,
+	//    and default DATABASE_URL from preview DB Secret overrides baseline DATABASE_URL.
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "orders-ns"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:  "orders",
+							Image: "orders:v1",
+							Env: []corev1.EnvVar{
+								{Name: "DATABASE_URL", Value: "postgres://prod-baseline/orders"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	safeSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "orders-ns"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"divergedev.com/service": "orders"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dep, safeSvc).Build()
+	fetcher := &ServiceConfigFetcher{Client: c}
+
+	env := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-12", Namespace: "diverge-previews"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Database: v1alpha1.EnvironmentDatabase{Mode: "schema"},
+			ServiceConfig: &v1alpha1.ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "orders",
+				Namespace:     "orders-ns",
+				Port:          8080,
+				Image:         "orders:mr-12",
+			},
+		},
+		Status: v1alpha1.EnvironmentStatus{DatabaseStatus: "ready"},
+	}
+
+	objs, err := fetcher.Fetch(ctx, env)
+	require.NoError(t, err)
+	var gotDep appsv1.Deployment
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(objs[0].Object, &gotDep))
+	var dbURL corev1.EnvVar
+	for _, ev := range gotDep.Spec.Template.Spec.Containers[0].Env {
+		if ev.Name == "DATABASE_URL" {
+			dbURL = ev
+		}
+	}
+	assert.Empty(t, dbURL.Value)
+	require.NotNil(t, dbURL.ValueFrom)
+	require.NotNil(t, dbURL.ValueFrom.SecretKeyRef)
+	assert.Equal(t, sanitizeDBEnvSecretName("diverge-db-env-mr-12", "mr-12", 63), dbURL.ValueFrom.SecretKeyRef.Name)
+
+	// 2. Overlapping baseline Service selector (e.g. selecting divergedev.com/role=preview) is rejected.
+	overlappingSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "orders-ns"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"divergedev.com/role": "preview"},
+		},
+	}
+	cOverlap := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dep, overlappingSvc).Build()
+	_, err = (&ServiceConfigFetcher{Client: cOverlap}).Fetch(ctx, env)
+	require.ErrorContains(t, err, "would match baseline Service")
+
+	// 3. Multi-container deployment without name match or unique port match returns an ambiguity error.
+	ambigDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "multi", Namespace: "orders-ns"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "envoy-sidecar", Image: "envoy:v1"},
+						{Name: "app", Image: "orders:v1"},
+					},
+				},
+			},
+		},
+	}
+	cAmbig := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ambigDep).Build()
+	ambigEnv := env.DeepCopy()
+	ambigEnv.Spec.ServiceConfig.ServiceName = "multi"
+	_, err = (&ServiceConfigFetcher{Client: cAmbig}).Fetch(ctx, ambigEnv)
+	require.ErrorContains(t, err, "cannot determine target container")
 }

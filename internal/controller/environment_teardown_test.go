@@ -59,6 +59,93 @@ func TestHandleTeardown_Success(t *testing.T) {
 	assert.Greater(t, records[0].AccruedCostUSD, 0.0)
 }
 
+func TestHasProvisionedDatabase_IgnoresNoopStatusMessage(t *testing.T) {
+	assert.False(t, hasProvisionedDatabase(&divergeiov1alpha1.Environment{
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Database: divergeiov1alpha1.EnvironmentDatabase{Mode: "none"},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			DatabaseProvider: "noop",
+			DatabaseStatus:   "Noop provider always ready",
+		},
+	}))
+
+	assert.False(t, hasProvisionedDatabase(&divergeiov1alpha1.Environment{
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			DatabaseStatus: "Noop provider always ready",
+		},
+	}))
+
+	assert.True(t, hasProvisionedDatabase(&divergeiov1alpha1.Environment{
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Database: divergeiov1alpha1.EnvironmentDatabase{Mode: "schema"},
+		},
+	}))
+
+	assert.True(t, hasProvisionedDatabase(&divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{"divergedev.com/shared-group-db": "true"},
+		},
+	}))
+}
+
+func TestHandleTeardown_CloneBaseline_SkipsNoopSecretAndAlignsBannerNS(t *testing.T) {
+	now := metav1.Now()
+	env := &divergeiov1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "mr-clone",
+			Namespace:         "diverge-previews",
+			Finalizers:        []string{environmentFinalizer},
+			DeletionTimestamp: &now,
+		},
+		Spec: divergeiov1alpha1.EnvironmentSpec{
+			Deploy: divergeiov1alpha1.EnvironmentDeploy{
+				Namespace: "same",
+				ClusterRef: &divergeiov1alpha1.ClusterTargetRef{
+					Name:                "spoke-west",
+					KubeconfigSecretRef: &divergeiov1alpha1.SecretRef{Name: "spoke-sec"},
+				},
+			},
+			ServiceConfig: &divergeiov1alpha1.ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "directory-service",
+				Port:          8080,
+				Image:         "img:v1",
+			},
+		},
+		Status: divergeiov1alpha1.EnvironmentStatus{
+			TargetCluster:    "spoke-west",
+			DatabaseProvider: "noop",
+			DatabaseStatus:   "Noop provider always ready",
+		},
+	}
+
+	r, _, _, _, _ := newTestReconciler(t, env, nil, "")
+	spokeBanner := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "diverge-banner-mr-clone", Namespace: "diverge-previews"},
+	}
+	baselineSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "diverge-db-env-mr-clone", Namespace: "directory-service"},
+	}
+	spokeClient := fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(spokeBanner, baselineSecret).Build()
+	r.ClusterClients = &countingResolver{
+		target: &multicluster.Target{
+			Name:     "spoke-west",
+			IsRemote: true,
+			Client:   spokeClient,
+		},
+	}
+
+	res, err := r.handleTeardown(context.Background(), env)
+	require.NoError(t, err)
+	assert.Empty(t, res)
+
+	// Banner in env.Namespace was deleted; baseline namespace Secret was NOT touched for noop DB.
+	assert.True(t, apierrors.IsNotFound(spokeClient.Get(context.Background(), types.NamespacedName{Name: "diverge-banner-mr-clone", Namespace: "diverge-previews"}, &corev1.ConfigMap{})))
+	require.NoError(t, spokeClient.Get(context.Background(), types.NamespacedName{Name: "diverge-db-env-mr-clone", Namespace: "directory-service"}, &corev1.Secret{}))
+}
+
 func TestProvisioningAndTeardown_MultiClusterSpokeAndCrossNamespaceRejection(t *testing.T) {
 	ctx := context.Background()
 

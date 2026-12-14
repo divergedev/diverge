@@ -2018,17 +2018,21 @@ func TestGatewayRouter_CloneBaseline_ReconcileAndTeardown(t *testing.T) {
 	require.Len(t, backends, 1)
 	assert.Equal(t, "directory-service", backends[0].(map[string]interface{})["namespace"])
 
-	// ReferenceGrant lives in cfg.Namespace.
+	// ReferenceGrant lives in cfg.Namespace with origin-disambiguated name.
+	grantName := "diverge-mr-99-" + originNamespaceSuffix("diverge-previews") + "-grant"
 	grant := &unstructured.Unstructured{}
 	grant.SetAPIVersion("gateway.networking.k8s.io/v1beta1")
 	grant.SetKind("ReferenceGrant")
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "diverge-mr-99-grant", Namespace: "directory-service"}, grant))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: grantName, Namespace: "directory-service"}, grant))
+	assert.Equal(t, "diverge-previews", grant.GetLabels()[v1alpha1.LabelEnvironmentNamespace])
 
-	// GAMMA mesh HTTPRoute lives in cfg.Namespace alongside the baseline Service.
+	// GAMMA mesh HTTPRoute lives in cfg.Namespace alongside the baseline Service with origin-disambiguated name.
+	meshName := "mr-99-directory-service-" + originNamespaceSuffix("diverge-previews") + "-mesh"
 	meshRoute := &unstructured.Unstructured{}
 	meshRoute.SetAPIVersion("gateway.networking.k8s.io/v1")
 	meshRoute.SetKind("HTTPRoute")
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service-mesh", Namespace: "directory-service"}, meshRoute))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: meshName, Namespace: "directory-service"}, meshRoute))
+	assert.Equal(t, "diverge-previews", meshRoute.GetLabels()[v1alpha1.LabelEnvironmentNamespace])
 	meshRules, _, _ := unstructured.NestedSlice(meshRoute.Object, "spec", "rules")
 	require.NotEmpty(t, meshRules)
 	meshBackends, _, _ := unstructured.NestedSlice(meshRules[0].(map[string]interface{}), "backendRefs")
@@ -2036,9 +2040,25 @@ func TestGatewayRouter_CloneBaseline_ReconcileAndTeardown(t *testing.T) {
 	_, hasCrossNS := meshBackends[0].(map[string]interface{})["namespace"]
 	assert.False(t, hasCrossNS, "GAMMA mesh route in cfg.Namespace should use local backendRef")
 
+	// Multi-origin isolation: a second Environment team-b/mr-99 gets distinct mesh route & grant and tearing it down preserves diverge-previews/mr-99.
+	gwB := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "Gateway",
+			"metadata":   map[string]interface{}{"name": "diverge-gateway", "namespace": "team-b"},
+		},
+	}
+	require.NoError(t, c.Create(ctx, gwB))
+	envB := env.DeepCopy()
+	envB.Namespace = "team-b"
+	require.NoError(t, r.Reconcile(ctx, envB))
+	require.NoError(t, r.Teardown(ctx, envB))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: meshName, Namespace: "directory-service"}, meshRoute))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: grantName, Namespace: "directory-service"}, grant))
+
 	// Teardown deletes routes and ReferenceGrants across both env.Namespace and cfg.Namespace.
 	require.NoError(t, r.Teardown(ctx, env))
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "diverge-previews"}, ingressRoute)))
-	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service-mesh", Namespace: "directory-service"}, meshRoute)))
-	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "diverge-mr-99-grant", Namespace: "directory-service"}, grant)))
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: meshName, Namespace: "directory-service"}, meshRoute)))
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: grantName, Namespace: "directory-service"}, grant)))
 }

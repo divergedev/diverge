@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -249,4 +250,51 @@ func TestConfigMapProvider_RemoteClusterOmitsOwnerReference(t *testing.T) {
 	assert.Empty(t, cm.OwnerReferences, "spoke feature ConfigMap must not set hub cross-cluster OwnerReference")
 
 	require.NoError(t, provider.Teardown(ctx, env))
+}
+
+func TestConfigMapProvider_CloneBaselineUsesWorkloadNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	provider := NewConfigMapProvider(c, scheme, logr.Discard())
+
+	env := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "mr-clone",
+			Namespace: "diverge-previews",
+			UID:       "clone-uid",
+		},
+		Spec: v1alpha1.EnvironmentSpec{
+			Deploy: v1alpha1.EnvironmentDeploy{Namespace: "same"},
+			ServiceConfig: &v1alpha1.ServicePreviewConfig{
+				CloneBaseline: true,
+				ServiceName:   "directory-service",
+				Namespace:     "directory-service",
+				Port:          8080,
+				Image:         "img:v1",
+			},
+			Features: &v1alpha1.FeatureSpec{
+				Provider:  "configmap",
+				Overrides: map[string]string{"flag_a": "on"},
+			},
+		},
+	}
+
+	ctx := context.Background()
+	res, err := provider.Provision(ctx, env)
+	require.NoError(t, err)
+	assert.Equal(t, "diverge-features-mr-clone", res.ConfigMapName)
+
+	var cm corev1.ConfigMap
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: res.ConfigMapName, Namespace: "directory-service"}, &cm))
+	assert.Empty(t, cm.OwnerReferences, "cross-namespace clone feature ConfigMap must not set OwnerReference")
+
+	st, err := provider.Status(ctx, env)
+	require.NoError(t, err)
+	assert.True(t, st.Ready)
+
+	require.NoError(t, provider.Teardown(ctx, env))
+	assert.True(t, apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Name: res.ConfigMapName, Namespace: "directory-service"}, &cm)))
 }

@@ -179,6 +179,9 @@ func (d *DirectDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) 
 		}
 		existingLabels["divergedev.com/environment"] = env.Name
 		existingLabels["divergedev.com/managed-by"] = "diverge"
+		if isCloneBaselineEnv(env) {
+			existingLabels[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+		}
 		obj.SetLabels(existingLabels)
 
 		// Inject OTel annotations if present
@@ -258,6 +261,13 @@ func (d *DirectDeployer) Deploy(ctx context.Context, env *v1alpha1.Environment) 
 					obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
 			}
 		} else {
+			if isCloneBaselineEnv(env) {
+				foundLabels := existing.GetLabels()
+				if foundLabels["divergedev.com/environment"] != env.Name || foundLabels[v1alpha1.LabelEnvironmentNamespace] != env.Namespace {
+					return fmt.Errorf("resource %s %s/%s already exists for a different environment",
+						obj.GetKind(), obj.GetNamespace(), obj.GetName())
+				}
+			}
 			// Resource exists, patch via SSA
 			opts := []client.ApplyOption{
 				client.FieldOwner("diverge-direct-deployer"),
@@ -306,15 +316,25 @@ func (d *DirectDeployer) Teardown(ctx context.Context, env *v1alpha1.Environment
 
 	targetNS := env.WorkloadNamespace()
 
-	deployedByKind, fetchErr := d.fetchedObjectsByKind(ctx, env, targetNS)
-	if isRemote && env.Spec.Deploy.Namespace != "create" && fetchErr != nil {
-		return fmt.Errorf("failed to fetch manifests for remote teardown: %w", fetchErr)
+	var (
+		deployedByKind map[string][]unstructured.Unstructured
+		fetchErr       error
+	)
+	if !isCloneBaselineEnv(env) {
+		deployedByKind, fetchErr = d.fetchedObjectsByKind(ctx, env, targetNS)
+		if isRemote && env.Spec.Deploy.Namespace != "create" && fetchErr != nil {
+			return fmt.Errorf("failed to fetch manifests for remote teardown: %w", fetchErr)
+		}
 	}
 
-	selector := labels.SelectorFromSet(map[string]string{
+	selectorSet := map[string]string{
 		"divergedev.com/environment": env.Name,
 		"divergedev.com/managed-by":  "diverge",
-	})
+	}
+	if isCloneBaselineEnv(env) {
+		selectorSet[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	selector := labels.SelectorFromSet(selectorSet)
 	listOpts := []client.ListOption{
 		client.InNamespace(targetNS),
 		client.MatchingLabelsSelector{Selector: selector},
@@ -674,10 +694,14 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 
 	targetNS := env.WorkloadNamespace()
 
-	selector := labels.SelectorFromSet(map[string]string{
+	selectorSet := map[string]string{
 		"divergedev.com/environment": env.Name,
 		"divergedev.com/managed-by":  "diverge",
-	})
+	}
+	if isCloneBaselineEnv(env) {
+		selectorSet[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	selector := labels.SelectorFromSet(selectorSet)
 
 	var result []ServiceStatus
 
@@ -735,9 +759,13 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 			})
 		}
 
-		podSelector := labels.SelectorFromSet(map[string]string{
+		podSelectorSet := map[string]string{
 			"divergedev.com/environment": env.Name,
-		})
+		}
+		if isCloneBaselineEnv(env) {
+			podSelectorSet[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+		}
+		podSelector := labels.SelectorFromSet(podSelectorSet)
 		var podList corev1.PodList
 		if err := targetClient.List(ctx, &podList,
 			client.InNamespace(targetNS),
@@ -759,6 +787,10 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 	}
 
 	return result, nil
+}
+
+func isCloneBaselineEnv(env *v1alpha1.Environment) bool {
+	return env != nil && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline
 }
 
 // deploymentHealth determines the health of a Deployment based on its rollout status.

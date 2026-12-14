@@ -587,4 +587,25 @@ func TestEnvironmentValidateUpdate_ClusterRefImmutability(t *testing.T) {
 	if _, err := v.ValidateCreate(ctx, cloneWithCreateNS); err == nil {
 		t.Fatal("expected cloneBaseline with deploy.namespace=create to be rejected")
 	}
+
+	cloneBlockedNS := cloneValid.DeepCopy()
+	cloneBlockedNS.Spec.ServiceConfig.Namespace = "kube-system"
+	if _, err := v.ValidateCreate(ctx, cloneBlockedNS); err == nil {
+		t.Fatal("expected cloneBaseline targeting blocked namespace kube-system to be rejected")
+	}
+
+	// Workload namespace becomes immutable once provisioned.
+	provisioned := cloneValid.DeepCopy()
+	provisioned.Status.Phase = PhaseRunning
+	sameNSUpdate := provisioned.DeepCopy()
+	sameNSUpdate.Spec.ServiceConfig.Image = "harbor.example.com/previews/directory-service:def456"
+	if _, err := v.ValidateUpdate(ctx, provisioned, sameNSUpdate); err != nil {
+		t.Fatalf("expected update keeping effective workload namespace to pass, got: %v", err)
+	}
+
+	changedNSUpdate := provisioned.DeepCopy()
+	changedNSUpdate.Spec.ServiceConfig.Namespace = "other-service"
+	if _, err := v.ValidateUpdate(ctx, provisioned, changedNSUpdate); err == nil {
+		t.Fatal("expected ValidateUpdate changing effective workload namespace after provisioning to be rejected")
+	}
 }

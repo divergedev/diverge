@@ -1056,4 +1056,37 @@ func TestDirectDeployer_CloneBaseline_DeployStatusTeardownPreservesBaseline(t *t
 	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &corev1.Service{})))
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "directory-service", Namespace: "directory-service"}, &appsv1.Deployment{}))
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "directory-service", Namespace: "directory-service"}, &corev1.Service{}))
+
+	// Cross-origin collision check & isolation: re-deploy team-a/mr-99, then team-b/mr-99 must not overwrite or tear it down.
+	envA := testEnv("mr-99", "team-a", "same")
+	envA.Spec.ServiceConfig = env.Spec.ServiceConfig.DeepCopy()
+	require.NoError(t, d.Deploy(ctx, envA))
+
+	envB := testEnv("mr-99", "team-b", "same")
+	envB.Spec.ServiceConfig = env.Spec.ServiceConfig.DeepCopy()
+	errCollision := d.Deploy(ctx, envB)
+	require.ErrorContains(t, errCollision, "already exists for a different environment")
+
+	require.NoError(t, d.Teardown(ctx, envB))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "mr-99-directory-service", Namespace: "directory-service"}, &appsv1.Deployment{}),
+		"teardown of team-b/mr-99 must preserve team-a/mr-99 preview Deployment")
+
+	// Remote spoke cloneBaseline teardown succeeds even when the baseline Deployment was already removed.
+	spokeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baselineDep.DeepCopy()).Build()
+	hubClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	spokeTarget := &multicluster.Target{Name: "spoke-lp", IsRemote: true, Client: spokeClient}
+	resolver := &multicluster.StaticResolver{
+		Hub:    &multicluster.Target{Name: "local", IsRemote: false, Client: hubClient},
+		Spokes: map[string]*multicluster.Target{"spoke-lp": spokeTarget},
+	}
+	dRemote := NewDirectDeployer(hubClient, &ServiceConfigFetcher{}, WithClusterClients(resolver))
+	envRemote := testEnv("mr-remote", "team-a", "same")
+	envRemote.Spec.Deploy.ClusterRef = &v1alpha1.ClusterTargetRef{Name: "spoke-lp", KubeconfigSecretRef: &v1alpha1.SecretRef{Name: "spoke-sec"}}
+	envRemote.Spec.ServiceConfig = env.Spec.ServiceConfig.DeepCopy()
+	spokeCtx := multicluster.WithTarget(ctx, spokeTarget)
+	require.NoError(t, dRemote.Deploy(spokeCtx, envRemote))
+	require.NoError(t, spokeClient.Delete(ctx, baselineDep.DeepCopy()))
+	require.NoError(t, dRemote.Teardown(spokeCtx, envRemote))
+	assert.True(t, apierrors.IsNotFound(spokeClient.Get(ctx, client.ObjectKey{Name: "mr-remote-directory-service", Namespace: "directory-service"}, &appsv1.Deployment{})))
+	assert.True(t, apierrors.IsNotFound(spokeClient.Get(ctx, client.ObjectKey{Name: "mr-remote-directory-service", Namespace: "directory-service"}, &corev1.Service{})))
 }

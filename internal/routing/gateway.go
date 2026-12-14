@@ -159,6 +159,9 @@ func (r *GatewayRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment
 				if cloneNS := strings.TrimSpace(cfg.Namespace); cloneNS != "" {
 					meshNS = cloneNS
 				}
+				if meshNS != ns {
+					meshRouteName = fmt.Sprintf("%s-%s-%s-mesh", env.Name, svc, originNamespaceSuffix(env.Namespace))
+				}
 			}
 			if protocol == "grpc" {
 				if err := r.reconcileGRPCRoute(ctx, env, meshRouteName, svc, meshNS, meshParentRef, headerKey, headerValue, backendPort); err != nil {
@@ -189,10 +192,7 @@ func (r *GatewayRouter) reconcileRoute(ctx context.Context, env *v1alpha1.Enviro
 	u.SetKind(kind)
 	u.SetName(routeName)
 	u.SetNamespace(ns)
-	u.SetLabels(map[string]string{
-		"divergedev.com/environment": env.Name,
-		"divergedev.com/managed-by":  "diverge",
-	})
+	u.SetLabels(routeLabels(env, ns))
 
 	var hostnames []interface{}
 	var matches []interface{}
@@ -483,6 +483,14 @@ func (r *GatewayRouter) reconcileRoute(ctx context.Context, env *v1alpha1.Enviro
 		}
 		logger.V(1).Info(fmt.Sprintf("Created %s", kind), "name", routeName, "service", svc)
 	} else {
+		existingLabels := existing.GetLabels()
+		if existingLabels == nil {
+			existingLabels = make(map[string]string)
+		}
+		for k, v := range routeLabels(env, ns) {
+			existingLabels[k] = v
+		}
+		existing.SetLabels(existingLabels)
 		existingAnn := existing.GetAnnotations()
 		mergedAnn := make(map[string]string, len(existingAnn)+len(routeAnnotations))
 		for k, v := range existingAnn {
@@ -538,8 +546,15 @@ func (r *GatewayRouter) reconcileRoute(ctx context.Context, env *v1alpha1.Enviro
 // reconcileReferenceGrant creates or updates a ReferenceGrant in backendNS
 // allowing HTTPRoute and GRPCRoute in ns to reference preview Services in backendNS.
 func (r *GatewayRouter) reconcileReferenceGrant(ctx context.Context, env *v1alpha1.Environment, ns, backendNS string) error {
+	if env == nil {
+		return fmt.Errorf("environment cannot be nil")
+	}
 	logger := log.FromContext(ctx).WithName("gateway-router")
+	isCrossNSClone := env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline && backendNS != ns
 	grantName := fmt.Sprintf("diverge-%s-grant", env.Name)
+	if isCrossNSClone {
+		grantName = fmt.Sprintf("diverge-%s-%s-grant", env.Name, originNamespaceSuffix(env.Namespace))
+	}
 	apiVersion := "gateway.networking.k8s.io/v1beta1"
 	kind := "ReferenceGrant"
 
@@ -586,10 +601,7 @@ func (r *GatewayRouter) reconcileReferenceGrant(ctx context.Context, env *v1alph
 		u.SetKind(kind)
 		u.SetName(grantName)
 		u.SetNamespace(backendNS)
-		u.SetLabels(map[string]string{
-			"divergedev.com/environment": env.Name,
-			"divergedev.com/managed-by":  "diverge",
-		})
+		u.SetLabels(routeLabels(env, backendNS))
 		u.Object["spec"] = spec
 		if err := r.Client.Create(ctx, u); err != nil {
 			if meta.IsNoMatchError(err) {
@@ -1033,7 +1045,7 @@ func (r *GatewayRouter) Teardown(ctx context.Context, env *v1alpha1.Environment)
 
 		if err := r.Client.List(ctx, &httpRouteList,
 			client.InNamespace(routeNS),
-			client.MatchingLabelsSelector{Selector: selector},
+			client.MatchingLabelsSelector{Selector: routeTeardownSelector(env, routeNS, ns)},
 		); err != nil {
 			return fmt.Errorf("failed to list HTTPRoutes for environment %s: %w", env.Name, err)
 		}
@@ -1057,7 +1069,7 @@ func (r *GatewayRouter) Teardown(ctx context.Context, env *v1alpha1.Environment)
 
 		if err := r.Client.List(ctx, &grpcRouteList,
 			client.InNamespace(routeNS),
-			client.MatchingLabelsSelector{Selector: selector},
+			client.MatchingLabelsSelector{Selector: routeTeardownSelector(env, routeNS, ns)},
 		); err != nil {
 			if meta.IsNoMatchError(err) {
 				break
@@ -1087,7 +1099,7 @@ func (r *GatewayRouter) Teardown(ctx context.Context, env *v1alpha1.Environment)
 
 		if err := r.Client.List(ctx, &grantList,
 			client.InNamespace(grantNS),
-			client.MatchingLabelsSelector{Selector: selector},
+			client.MatchingLabelsSelector{Selector: routeTeardownSelector(env, grantNS, ns)},
 		); err != nil {
 			if meta.IsNoMatchError(err) {
 				break
@@ -1282,7 +1294,10 @@ func (r *GatewayRouter) namespace(env *v1alpha1.Environment) string {
 
 // backendNamespace returns the namespace where the preview Service is deployed.
 func (r *GatewayRouter) backendNamespace(env *v1alpha1.Environment, routeNS string) string {
-	if env != nil && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
+	if env == nil {
+		return routeNS
+	}
+	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline {
 		if cloneNS := strings.TrimSpace(env.Spec.ServiceConfig.Namespace); cloneNS != "" {
 			return cloneNS
 		}
@@ -1291,4 +1306,37 @@ func (r *GatewayRouter) backendNamespace(env *v1alpha1.Environment, routeNS stri
 		return env.PreviewNamespace()
 	}
 	return routeNS
+}
+
+func originNamespaceSuffix(ns string) string {
+	sum := sha256.Sum256([]byte(ns))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
+func routeLabels(env *v1alpha1.Environment, targetNS string) map[string]string {
+	if env == nil {
+		return map[string]string{"divergedev.com/managed-by": "diverge"}
+	}
+	lbls := map[string]string{
+		"divergedev.com/environment": env.Name,
+		"divergedev.com/managed-by":  "diverge",
+	}
+	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline && targetNS != env.Namespace {
+		lbls[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	return lbls
+}
+
+func routeTeardownSelector(env *v1alpha1.Environment, targetNS, homeNS string) labels.Selector {
+	if env == nil {
+		return labels.SelectorFromSet(map[string]string{"divergedev.com/managed-by": "diverge"})
+	}
+	lbls := map[string]string{
+		"divergedev.com/environment": env.Name,
+		"divergedev.com/managed-by":  "diverge",
+	}
+	if env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline && targetNS != homeNS {
+		lbls[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+	}
+	return labels.SelectorFromSet(lbls)
 }

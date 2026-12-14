@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -389,13 +390,24 @@ func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1al
 	}
 
 	// Strip all baseline pod labels so the baseline Kubernetes Service selector
-	// never routes baseline traffic to cloned preview pods.
+	// never routes baseline traffic to cloned preview pods. Service identity is kept
+	// on Deployment metadata only (not pod labels) to prevent matching Services that
+	// select divergedev.com/service.
 	template.Labels = map[string]string{
-		"app":                        previewName,
-		"divergedev.com/service":     cfg.ServiceName,
-		"divergedev.com/role":        "preview",
-		"divergedev.com/preview-id":  previewID,
-		"divergedev.com/environment": env.Name,
+		"app":                              previewName,
+		"divergedev.com/role":              "preview",
+		"divergedev.com/preview-id":        previewID,
+		"divergedev.com/environment":       env.Name,
+		v1alpha1.LabelEnvironmentNamespace: env.Namespace,
+	}
+
+	var baselineSvc corev1.Service
+	if svcErr := c.Get(ctx, client.ObjectKey{Namespace: baselineNS, Name: cfg.ServiceName}, &baselineSvc); svcErr == nil {
+		if len(baselineSvc.Spec.Selector) > 0 && labels.SelectorFromSet(baselineSvc.Spec.Selector).Matches(labels.Set(template.Labels)) {
+			return nil, fmt.Errorf("cloned pod labels would match baseline Service %s/%s selector", baselineNS, cfg.ServiceName)
+		}
+	} else if !apierrors.IsNotFound(svcErr) {
+		return nil, fmt.Errorf("failed to inspect baseline service %s/%s: %w", baselineNS, cfg.ServiceName, svcErr)
 	}
 
 	annos := make(map[string]string, len(baselineDep.Spec.Template.Annotations)+2)
@@ -414,7 +426,10 @@ func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1al
 		template.Annotations = nil
 	}
 
-	target := selectTargetContainer(template.Spec.Containers, cfg.ServiceName, cfg.Port)
+	target, err := selectTargetContainer(template.Spec.Containers, cfg.ServiceName, cfg.Port)
+	if err != nil {
+		return nil, err
+	}
 	target.Image = cfg.Image
 	if pullPolicy := strings.TrimSpace(cfg.ImagePullPolicy); pullPolicy != "" {
 		target.ImagePullPolicy = corev1.PullPolicy(pullPolicy)
@@ -468,20 +483,22 @@ func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1al
 				"name":      previewName,
 				"namespace": baselineNS,
 				"labels": map[string]interface{}{
-					"app":                        previewName,
-					"divergedev.com/service":     cfg.ServiceName,
-					"divergedev.com/role":        "preview",
-					"divergedev.com/preview-id":  previewID,
-					"divergedev.com/environment": env.Name,
-					"divergedev.com/managed-by":  "diverge",
+					"app":                              previewName,
+					"divergedev.com/service":           cfg.ServiceName,
+					"divergedev.com/role":              "preview",
+					"divergedev.com/preview-id":        previewID,
+					"divergedev.com/environment":       env.Name,
+					v1alpha1.LabelEnvironmentNamespace: env.Namespace,
+					"divergedev.com/managed-by":        "diverge",
 				},
 			},
 			"spec": map[string]interface{}{
 				"replicas": replicas,
 				"selector": map[string]interface{}{
 					"matchLabels": map[string]interface{}{
-						"app":                       previewName,
-						"divergedev.com/preview-id": previewID,
+						"app":                              previewName,
+						"divergedev.com/preview-id":        previewID,
+						v1alpha1.LabelEnvironmentNamespace: env.Namespace,
 					},
 				},
 				"template": templateMap,
@@ -497,16 +514,18 @@ func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1al
 				"name":      previewName,
 				"namespace": baselineNS,
 				"labels": map[string]interface{}{
-					"divergedev.com/role":        "preview",
-					"divergedev.com/preview-id":  previewID,
-					"divergedev.com/environment": env.Name,
-					"divergedev.com/managed-by":  "diverge",
+					"divergedev.com/role":              "preview",
+					"divergedev.com/preview-id":        previewID,
+					"divergedev.com/environment":       env.Name,
+					v1alpha1.LabelEnvironmentNamespace: env.Namespace,
+					"divergedev.com/managed-by":        "diverge",
 				},
 			},
 			"spec": map[string]interface{}{
 				"selector": map[string]interface{}{
-					"app":                       previewName,
-					"divergedev.com/preview-id": previewID,
+					"app":                              previewName,
+					"divergedev.com/preview-id":        previewID,
+					v1alpha1.LabelEnvironmentNamespace: env.Namespace,
 				},
 				"ports": []interface{}{
 					map[string]interface{}{
@@ -576,25 +595,33 @@ func findBaselineDeployment(ctx context.Context, c client.Client, baselineNS, se
 	return nil, fmt.Errorf("baseline deployment for service %q not found in namespace %q", serviceName, baselineNS)
 }
 
-func selectTargetContainer(containers []corev1.Container, serviceName string, port int32) *corev1.Container {
+func selectTargetContainer(containers []corev1.Container, serviceName string, port int32) (*corev1.Container, error) {
 	for i := range containers {
 		if containers[i].Name == serviceName {
-			return &containers[i]
+			return &containers[i], nil
 		}
 	}
 	if len(containers) == 1 {
-		return &containers[0]
+		return &containers[0], nil
 	}
 	if port > 0 {
+		var portMatches []int
 		for i := range containers {
 			for _, p := range containers[i].Ports {
 				if p.ContainerPort == port {
-					return &containers[i]
+					portMatches = append(portMatches, i)
+					break
 				}
 			}
 		}
+		if len(portMatches) == 1 {
+			return &containers[portMatches[0]], nil
+		}
+		if len(portMatches) > 1 {
+			return nil, fmt.Errorf("ambiguous target container for service %q in multi-container deployment: %d containers expose port %d", serviceName, len(portMatches), port)
+		}
 	}
-	return &containers[0]
+	return nil, fmt.Errorf("cannot determine target container for service %q in multi-container deployment: no container is named %q or uniquely exposes port %d", serviceName, serviceName, port)
 }
 
 func upsertContainerEnvVar(envVars []corev1.EnvVar, entry corev1.EnvVar) []corev1.EnvVar {
@@ -624,9 +651,13 @@ func mergeCloneContainerEnv(
 			Value: e.Value,
 		})
 	}
-	if dbSecretName != "" && cfg.DatabaseEnvKey != "" {
+	if dbSecretName != "" {
+		dbEnvKey := strings.TrimSpace(cfg.DatabaseEnvKey)
+		if dbEnvKey == "" {
+			dbEnvKey = "DATABASE_URL"
+		}
 		out = upsertContainerEnvVar(out, corev1.EnvVar{
-			Name: cfg.DatabaseEnvKey,
+			Name: dbEnvKey,
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
 					LocalObjectReference: corev1.LocalObjectReference{Name: dbSecretName},
