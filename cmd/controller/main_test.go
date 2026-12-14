@@ -83,6 +83,8 @@ func TestParseCSVListAndBuildSCMChangeChecker(t *testing.T) {
 	require.True(t, ok)
 	assert.Contains(t, composite.Checkers, "gitlab")
 	assert.Contains(t, composite.Checkers, "github")
+	_, implementsCommentPoster := checker.(notifier.SCMCommentPoster)
+	assert.True(t, implementsCommentPoster)
 
 	glChecker, ok := composite.Checkers["gitlab"].(*notifier.GitLabNotifier)
 	require.True(t, ok)

@@ -132,3 +132,59 @@ func TestCompositeChangeChecker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ChangeStateUnknown, unknown)
 }
+
+func TestCompositeChangeChecker_PostChangeComment(t *testing.T) {
+	ctx := context.Background()
+	var (
+		postCalls int
+		gotMethod string
+		gotPath   string
+		notesBody string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.EscapedPath()
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			if notesBody != "" {
+				_, _ = w.Write([]byte(notesBody))
+			} else {
+				_, _ = w.Write([]byte(`[]`))
+			}
+			return
+		}
+		postCalls++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":42}`))
+	}))
+	defer srv.Close()
+
+	composite := NewCompositeChangeChecker(map[string]SCMChangeChecker{
+		"gitlab": NewGitLabNotifier(srv.URL, "gl-tok"),
+		"github": NewGitHubNotifier(srv.URL, "gh-tok"),
+	})
+
+	marker := "<!-- diverge-expiry-warning:ns/env:2026-06-01T12:00:00Z -->"
+	require.NoError(t, composite.PostChangeComment(ctx, "GitLab", "acme/api", 9, marker, "expiring soon\n\n"+marker))
+	assert.Equal(t, 1, postCalls)
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/api/v4/projects/acme%2Fapi/merge_requests/9/notes", gotPath)
+
+	// Existing note carrying dedupeMarker suppresses duplicate POST.
+	notesBody = `[{"id":42,"body":"expiring soon\n\n` + marker + `"}]`
+	gotPath = ""
+	require.NoError(t, composite.PostChangeComment(ctx, "GitLab", "acme/api", 9, marker, "expiring soon\n\n"+marker))
+	assert.Equal(t, 1, postCalls)
+
+	notesBody = ""
+	gotPath = ""
+	require.NoError(t, composite.PostChangeComment(ctx, "GitHub", "acme/web", 17, marker, "expiring soon\n\n"+marker))
+	assert.Equal(t, 2, postCalls)
+	assert.Equal(t, http.MethodPost, gotMethod)
+	assert.Equal(t, "/repos/acme/web/issues/17/comments", gotPath)
+
+	gotPath = ""
+	err := composite.PostChangeComment(ctx, "bitbucket", "acme/api", 9, marker, "ignored")
+	require.ErrorIs(t, err, ErrNoCommentPoster)
+	assert.Empty(t, gotPath)
+}

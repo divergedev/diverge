@@ -3,12 +3,16 @@ package notifier
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+// ErrNoCommentPoster indicates no SCM comment poster is configured for the requested provider or target.
+var ErrNoCommentPoster = errors.New("no SCM comment poster configured for provider")
 
 // ChangeState represents the current lifecycle state of an upstream SCM PR/MR.
 type ChangeState string
@@ -26,6 +30,13 @@ const (
 // transient failures, authentication errors, or rate limiting.
 type SCMChangeChecker interface {
 	CheckChangeState(ctx context.Context, provider, project string, number int) (ChangeState, error)
+}
+
+// SCMCommentPoster posts lifecycle comments on an upstream SCM PR or MR.
+// Implementations should check dedupeMarker (when non-empty) before posting to
+// avoid duplicate comments across retries or restarts.
+type SCMCommentPoster interface {
+	PostChangeComment(ctx context.Context, provider, project string, number int, dedupeMarker, body string) error
 }
 
 // CheckChangeState queries the GitLab Merge Requests API for the state of an MR.
@@ -80,6 +91,25 @@ func (g *GitLabNotifier) CheckChangeState(ctx context.Context, provider, project
 	default:
 		return ChangeStateUnknown, nil
 	}
+}
+
+// PostChangeComment posts a markdown comment on the specified GitLab merge request,
+// skipping publication if dedupeMarker already appears on an existing note.
+func (g *GitLabNotifier) PostChangeComment(ctx context.Context, provider, project string, number int, dedupeMarker, body string) error {
+	if g == nil || !strings.EqualFold(strings.TrimSpace(provider), "gitlab") || strings.TrimSpace(project) == "" || number <= 0 {
+		return ErrNoCommentPoster
+	}
+	if dedupeMarker != "" {
+		existingID, err := g.FindExistingComment(ctx, project, number, dedupeMarker)
+		if err != nil {
+			return err
+		}
+		if existingID > 0 {
+			return nil
+		}
+	}
+	_, err := g.PostComment(ctx, project, number, body)
+	return err
 }
 
 // CheckChangeState queries the GitHub Pull Requests API for the state of a PR.
@@ -143,6 +173,25 @@ func (g *GitHubNotifier) CheckChangeState(ctx context.Context, provider, project
 	}
 }
 
+// PostChangeComment posts a markdown comment on the specified GitHub pull request,
+// skipping publication if dedupeMarker already appears on an existing comment.
+func (g *GitHubNotifier) PostChangeComment(ctx context.Context, provider, project string, number int, dedupeMarker, body string) error {
+	if g == nil || !strings.EqualFold(strings.TrimSpace(provider), "github") || strings.TrimSpace(project) == "" || number <= 0 {
+		return ErrNoCommentPoster
+	}
+	if dedupeMarker != "" {
+		existingID, err := g.FindExistingComment(ctx, project, number, dedupeMarker)
+		if err != nil {
+			return err
+		}
+		if existingID > 0 {
+			return nil
+		}
+	}
+	_, err := g.PostComment(ctx, project, number, body)
+	return err
+}
+
 // CompositeChangeChecker dispatches CheckChangeState calls by normalized provider name.
 type CompositeChangeChecker struct {
 	Checkers map[string]SCMChangeChecker
@@ -170,4 +219,20 @@ func (c *CompositeChangeChecker) CheckChangeState(ctx context.Context, provider,
 		return ChangeStateUnknown, nil
 	}
 	return checker.CheckChangeState(ctx, provider, project, number)
+}
+
+// PostChangeComment delegates to the registered provider when it implements SCMCommentPoster.
+func (c *CompositeChangeChecker) PostChangeComment(ctx context.Context, provider, project string, number int, dedupeMarker, body string) error {
+	if c == nil || len(c.Checkers) == 0 {
+		return ErrNoCommentPoster
+	}
+	checker, ok := c.Checkers[strings.ToLower(strings.TrimSpace(provider))]
+	if !ok || checker == nil {
+		return ErrNoCommentPoster
+	}
+	poster, ok := checker.(SCMCommentPoster)
+	if !ok || poster == nil {
+		return ErrNoCommentPoster
+	}
+	return poster.PostChangeComment(ctx, provider, project, number, dedupeMarker, body)
 }

@@ -171,6 +171,15 @@ var (
 		},
 		[]string{"reason"},
 	)
+
+	// SweeperExpiryWarningsTotal counts pre-expiry warning comments posted by the lifecycle sweeper.
+	SweeperExpiryWarningsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "diverge_sweeper_expiry_warnings_total",
+			Help: "Pre-expiry warning comments posted by the lifecycle sweeper",
+		},
+		[]string{"reason"},
+	)
 )
 
 func init() {
@@ -192,5 +201,6 @@ func init() {
 		EnvironmentTerminatingSeconds,
 		EnvironmentHibernatedSeconds,
 		SweeperReapedTotal,
+		SweeperExpiryWarningsTotal,
 	)
 }

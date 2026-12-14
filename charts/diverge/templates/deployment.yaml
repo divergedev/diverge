@@ -143,6 +143,9 @@ spec:
         {{- if $lc.scmSweepMaxRequests }}
         - --scm-sweep-max-requests={{ $lc.scmSweepMaxRequests }}
         {{- end }}
+        {{- if $lc.expiryWarningWindow }}
+        - --lifecycle-expiry-warning-window={{ $lc.expiryWarningWindow }}
+        {{- end }}
         {{- end }}
         {{- if .Values.controller.agentTask }}
         {{- $at := .Values.controller.agentTask }}
