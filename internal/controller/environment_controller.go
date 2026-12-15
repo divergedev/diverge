@@ -465,5 +465,11 @@ func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(tunnelLeasePredicate()))
 	}
 
+	if mgr != nil {
+		if err := mgr.Add(startupMetricSyncRunnable{mgr: mgr, syncFn: syncActiveEnvironmentsMetric}); err != nil {
+			return err
+		}
+	}
+
 	return b.Complete(r)
 }

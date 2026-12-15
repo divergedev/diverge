@@ -181,8 +181,8 @@ func (s *LifecycleSweeper) SweepOnce(ctx context.Context) error {
 	if err := s.Client.List(ctx, &pgList); err != nil {
 		return fmt.Errorf("sweep list previewgroups: %w", err)
 	}
-	setActiveEnvironmentsMetric(envList.Items)
-	setActivePreviewGroupsMetric(pgList.Items)
+	syncActiveEnvironmentsMetric(ctx, s.Client)
+	syncActivePreviewGroupsMetric(ctx, s.Client)
 
 	envBackstopReasons := make([]string, len(envList.Items))
 	pgBackstopReasons := make([]string, len(pgList.Items))
