@@ -200,7 +200,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err := r.Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 		}
-		metrics.EnvironmentsActive.Inc()
+		syncActiveEnvironmentsMetric(ctx, r.Client)
 		for _, route := range env.Spec.Routing.AsyncRoutes {
 			asyncActiveRoutes.WithLabelValues(string(route.Protocol)).Inc()
 		}
@@ -463,6 +463,12 @@ func (r *EnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}))
 		b = b.Watches(&coordinationv1.Lease{}, handler.EnqueueRequestsFromMapFunc(r.mapTunnelLeaseToEnvironments),
 			builder.WithPredicates(tunnelLeasePredicate()))
+	}
+
+	if mgr != nil {
+		if err := mgr.Add(startupMetricSyncRunnable{mgr: mgr, syncFn: syncActiveEnvironmentsMetric}); err != nil {
+			return err
+		}
 	}
 
 	return b.Complete(r)

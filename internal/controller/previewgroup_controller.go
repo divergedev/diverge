@@ -126,7 +126,7 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.Update(ctx, &pg); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 		}
-		metrics.PreviewGroupsActive.Inc()
+		syncActivePreviewGroupsMetric(ctx, r.Client)
 		r.Recorder.Event(&pg, "Normal", "Created", "PreviewGroup created")
 		return ctrl.Result{}, nil
 	}
@@ -1077,7 +1077,7 @@ func (r *PreviewGroupReconciler) handleTeardown(ctx context.Context, pg *diverge
 	if err := r.Update(ctx, pg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to remove finalizer: %w", err)
 	}
-	metrics.PreviewGroupsActive.Dec()
+	syncActivePreviewGroupsMetric(ctx, r.Client)
 
 	r.Recorder.Event(pg, "Normal", "Terminated", "Teardown complete")
 	return ctrl.Result{}, nil
@@ -1615,6 +1615,11 @@ func (r *PreviewGroupReconciler) mapEnvironmentToGroup(_ context.Context, obj cl
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *PreviewGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if mgr != nil {
+		if err := mgr.Add(startupMetricSyncRunnable{mgr: mgr, syncFn: syncActivePreviewGroupsMetric}); err != nil {
+			return err
+		}
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&divergeiov1alpha1.PreviewGroup{}).
 		Watches(&divergeiov1alpha1.Environment{},
