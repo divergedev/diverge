@@ -200,7 +200,7 @@ func (r *EnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err := r.Update(ctx, &env); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 		}
-		metrics.EnvironmentsActive.Inc()
+		syncActiveEnvironmentsMetric(ctx, r.Client)
 		for _, route := range env.Spec.Routing.AsyncRoutes {
 			asyncActiveRoutes.WithLabelValues(string(route.Protocol)).Inc()
 		}
