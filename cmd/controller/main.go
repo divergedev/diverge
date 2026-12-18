@@ -143,6 +143,7 @@ func main() {
 		defaultQuotaExceedPolicy     string
 		unstartedLocalLeaseTTL       time.Duration
 		maxPreviewGroups             int
+		maxPreviewGroupsPerOwner     int
 		maxPreviewGroupServices      int
 		scmOrphanSweepInterval       time.Duration
 		scmSweepMaxRequests          int
@@ -173,6 +174,7 @@ func main() {
 	flag.StringVar(&defaultQuotaExceedPolicy, "default-quota-exceed-policy", "", "Default quota exceed policy (hibernate-oldest|reject) when namespace annotation is unset")
 	flag.DurationVar(&unstartedLocalLeaseTTL, "unstarted-local-lease-ttl", 0, "Reap local PreviewGroups whose initial lease was never renewed after this duration")
 	flag.IntVar(&maxPreviewGroups, "max-preview-groups", 0, "Cluster-wide maximum number of active PreviewGroups")
+	flag.IntVar(&maxPreviewGroupsPerOwner, "max-preview-groups-per-owner", 0, "Maximum number of active PreviewGroups per non-empty spec.owner")
 	flag.IntVar(&maxPreviewGroupServices, "max-preview-group-services", 0, "Maximum services allowed per PreviewGroup in validating webhook")
 	flag.DurationVar(&scmOrphanSweepInterval, "scm-orphan-sweep-interval", 0, "Interval for leader-elected lifecycle & SCM orphan sweeper (0 disables unless periodic backstop needed)")
 	flag.IntVar(&scmSweepMaxRequests, "scm-sweep-max-requests", 30, "Maximum SCM API requests per lifecycle sweep cycle")
@@ -261,11 +263,12 @@ func main() {
 		DefaultQuotaExceedPolicy:     strings.TrimSpace(defaultQuotaExceedPolicy),
 	}
 	pgLifecycleCfg := controller.PreviewGroupLifecycleConfig{
-		DefaultTTL:             defaultEnvTTL,
-		MaxLifetime:            maxEnvLifetime,
-		UnstartedLocalLeaseTTL: unstartedLocalLeaseTTL,
-		FailedTTL:              failedEnvTTL,
-		MaxPreviewGroups:       maxPreviewGroups,
+		DefaultTTL:               defaultEnvTTL,
+		MaxLifetime:              maxEnvLifetime,
+		UnstartedLocalLeaseTTL:   unstartedLocalLeaseTTL,
+		FailedTTL:                failedEnvTTL,
+		MaxPreviewGroups:         maxPreviewGroups,
+		MaxPreviewGroupsPerOwner: maxPreviewGroupsPerOwner,
 	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))

@@ -1216,7 +1216,7 @@ func sandboxClaimCRDAvailable(mapper meta.RESTMapper) bool {
 	return err == nil
 }
 
-func (r *AgentTaskReconciler) mapSandboxPodToAgentTask(_ context.Context, obj client.Object) []reconcile.Request {
+func (r *AgentTaskReconciler) mapSandboxPodToAgentTask(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok || pod == nil {
 		return nil
@@ -1226,17 +1226,41 @@ func (r *AgentTaskReconciler) mapSandboxPodToAgentTask(_ context.Context, obj cl
 			return nil
 		}
 	}
-	if !strings.HasPrefix(pod.Name, "sb-claim-") {
+	if strings.HasPrefix(pod.Name, "sb-claim-") {
+		taskName := strings.TrimPrefix(pod.Name, "sb-claim-")
+		if taskName == "" {
+			return nil
+		}
+		return []reconcile.Request{{
+			NamespacedName: types.NamespacedName{
+				Namespace: pod.Namespace,
+				Name:      taskName,
+			},
+		}}
+	}
+	lbl := strings.TrimSpace(pod.Labels["divergedev.com/agent-task"])
+	if lbl == "" {
 		return nil
 	}
-	taskName := strings.TrimPrefix(pod.Name, "sb-claim-")
-	if taskName == "" {
-		return nil
+	if r != nil && r.Client != nil {
+		var list v1alpha1.AgentTaskList
+		if err := r.List(ctx, &list, client.InNamespace(pod.Namespace)); err == nil {
+			for i := range list.Items {
+				if auth.TaskLabelValue(list.Items[i].Name) == lbl {
+					return []reconcile.Request{{
+						NamespacedName: types.NamespacedName{
+							Namespace: pod.Namespace,
+							Name:      list.Items[i].Name,
+						},
+					}}
+				}
+			}
+		}
 	}
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{
 			Namespace: pod.Namespace,
-			Name:      taskName,
+			Name:      lbl,
 		},
 	}}
 }

@@ -1,5 +1,5 @@
-# golang:1.26.10
-FROM golang@sha256:670bb5aa5349ae03b8516764718486f4f16399134bdc9acd0c46a23f043ab05c AS builder
+# golang:1.26.12
+FROM golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS builder
 WORKDIR /workspace
 COPY go.mod go.sum ./
 COPY api/gen/go.mod api/gen/go.sum ./api/gen/

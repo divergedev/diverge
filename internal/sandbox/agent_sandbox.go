@@ -274,7 +274,19 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			out.StartedAt = &t
 		}
 	}
-	if pod := p.resolveBackingPod(ctx, task, podName); pod != nil {
+	pod := p.resolveBackingPod(ctx, task, podName)
+	if task != nil && task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone && rawPhase == "Succeeded" {
+		lookupName := strings.TrimSpace(podName)
+		if pod != nil && pod.Name != "" {
+			lookupName = pod.Name
+		}
+		if (pod == nil || !podAgentContainerTerminated(pod)) && p.clientset != nil && lookupName != "" {
+			if livePod, err := p.clientset.CoreV1().Pods(task.Namespace).Get(ctx, lookupName, metav1.GetOptions{}); err == nil && livePod != nil {
+				pod = livePod
+			}
+		}
+	}
+	if pod != nil {
 		out.PodName = pod.Name
 		if out.PodIP == "" && pod.Status.PodIP != "" {
 			out.PodIP = pod.Status.PodIP
@@ -295,10 +307,31 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 				out.Ready = false
 			}
 			out.Message = fmt.Sprintf("Sandbox pod phase: %s", out.Phase)
+		} else if task != nil && task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone && rawPhase == "Succeeded" && !podAgentContainerTerminated(pod) {
+			out.Phase = "Running"
+			out.Ready = false
+			out.Message = "Waiting for sandbox container termination record"
 		}
 		populatePodContainerStatus(pod, out)
 	}
 	return out, nil
+}
+
+func podAgentContainerTerminated(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	target := selectAgentContainerName(pod)
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == target && cs.State.Terminated != nil {
+			return true
+		}
+	}
+	if len(pod.Status.ContainerStatuses) == 1 && pod.Status.ContainerStatuses[0].State.Terminated != nil {
+		return true
+	}
+	return false
 }
 
 func podHasReadyCondition(pod *corev1.Pod) bool {

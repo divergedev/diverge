@@ -139,6 +139,8 @@ controller:
     unstartedLocalLeaseTTL: ""
     # -- Cluster-wide maximum active PreviewGroups (0 disables cap)
     maxPreviewGroups: 0
+    # -- Maximum active PreviewGroups per non-empty spec.owner (0 disables cap)
+    maxPreviewGroupsPerOwner: 0
     # -- Maximum services allowed per PreviewGroup in validating webhook (0 disables cap)
     maxPreviewGroupServices: 0
     # -- Leader-elected lifecycle & SCM orphan sweeper interval (e.g. "15m"; empty/0 disables)

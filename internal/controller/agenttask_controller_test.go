@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -1526,6 +1527,33 @@ func TestAgentTaskReconciler_WatchesAndPodMapper(t *testing.T) {
 		reqs := r.mapSandboxPodToAgentTask(ctx, pod)
 		require.Len(t, reqs, 1)
 		assert.Equal(t, types.NamespacedName{Namespace: "factory-sandboxes", Name: "converge-run-123"}, reqs[0].NamespacedName)
+	})
+
+	t.Run("mapSandboxPodToAgentTask maps warmpool pods via divergedev.com/agent-task label including hashed long names", func(t *testing.T) {
+		longName := "converge-" + strings.Repeat("long-task-segment-", 5)
+		longTask := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      longName,
+				Namespace: "factory-sandboxes",
+			},
+		}
+		scheme := runtime.NewScheme()
+		require.NoError(t, v1alpha1.AddToScheme(scheme))
+		rc := &AgentTaskReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(longTask).Build(),
+		}
+		warmPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "factory-sandbox-go-warm-7f9c",
+				Namespace: "factory-sandboxes",
+				Labels: map[string]string{
+					"divergedev.com/agent-task": auth.TaskLabelValue(longName),
+				},
+			},
+		}
+		reqs := rc.mapSandboxPodToAgentTask(ctx, warmPod)
+		require.Len(t, reqs, 1)
+		assert.Equal(t, types.NamespacedName{Namespace: "factory-sandboxes", Name: longName}, reqs[0].NamespacedName)
 	})
 
 	t.Run("sandboxClaimCRDAvailable detects registered vs missing CRD", func(t *testing.T) {

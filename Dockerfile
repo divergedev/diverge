@@ -14,8 +14,8 @@ COPY web/ ./
 COPY --from=proto-gen /workspace/web/src/api/gen ./src/api/gen
 RUN npm run build
 
-# Go build stage (golang:1.26.11)
-FROM golang@sha256:4165ee6bf3b7811fd7b40373290405c83d0167dcb87ee5f29c427cdcef45ff8f AS builder
+# Go build stage (golang:1.26.12)
+FROM golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 

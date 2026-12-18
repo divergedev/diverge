@@ -310,4 +310,34 @@ func TestAgentSandboxProvider_V1Beta1StatusAndSandboxContainer(t *testing.T) {
 	require.NotNil(t, st.ExitCode)
 	assert.Equal(t, int32(1), *st.ExitCode)
 	assert.Equal(t, "Error", st.TerminationReason)
+
+	// 4. PushModeNone cross-informer skew guard: if SandboxClaim reports phase=Succeeded
+	// while the cached Pod has not yet recorded ContainerStateTerminated, Status holds
+	// Phase=Running until termination summary (patchSha256) is observable.
+	pushNoneTask := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "task-v1beta1-1",
+			Namespace: "factory-sandboxes",
+		},
+		Spec: v1alpha1.AgentTaskSpec{
+			Repository: v1alpha1.AgentTaskRepository{
+				PushMode: v1alpha1.AgentTaskPushModeNone,
+			},
+		},
+	}
+	skewedClaim := makeClaim("sb-v1beta1-pod", []interface{}{"10.20.30.40"})
+	skewedClaim.Object["status"].(map[string]interface{})["phase"] = "Succeeded"
+	cSkewed := fake.NewClientBuilder().WithScheme(scheme).WithObjects(skewedClaim, runningPod).Build()
+	pSkewed := NewAgentSandboxProvider(cSkewed, nil, scheme)
+
+	st, err = pSkewed.Status(ctx, pushNoneTask)
+	require.NoError(t, err)
+	assert.Equal(t, "Running", st.Phase)
+
+	cResolved := fake.NewClientBuilder().WithScheme(scheme).WithObjects(skewedClaim, succeededPod).Build()
+	pResolved := NewAgentSandboxProvider(cResolved, nil, scheme)
+	st, err = pResolved.Status(ctx, pushNoneTask)
+	require.NoError(t, err)
+	assert.Equal(t, "Succeeded", st.Phase)
+	assert.Equal(t, "p-sha", st.PatchSHA256)
 }
