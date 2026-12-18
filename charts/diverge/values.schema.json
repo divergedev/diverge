@@ -470,6 +470,24 @@
           }
         }
       }
+    },
+    "controller": {
+      "type": "object",
+      "properties": {
+        "lifecycle": {
+          "type": "object",
+          "properties": {
+            "maxPreviewGroups": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxPreviewGroupsPerOwner": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
     }
   },
   "required": ["replicaCount", "image", "routingProvider", "deploy", "database"]

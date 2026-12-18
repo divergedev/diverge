@@ -134,6 +134,9 @@ spec:
         {{- if $lc.maxPreviewGroups }}
         - --max-preview-groups={{ $lc.maxPreviewGroups }}
         {{- end }}
+        {{- if $lc.maxPreviewGroupsPerOwner }}
+        - --max-preview-groups-per-owner={{ $lc.maxPreviewGroupsPerOwner }}
+        {{- end }}
         {{- if $lc.maxPreviewGroupServices }}
         - --max-preview-group-services={{ $lc.maxPreviewGroupServices }}
         {{- end }}

@@ -227,4 +227,116 @@ func TestPreviewGroupLifecycle_HardeningCapsAndLocalLease(t *testing.T) {
 		assert.NotEqual(t, divergeiov1alpha1.PreviewGroupPhaseFailed, got1.Status.Phase)
 		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, got2.Status.Phase)
 	})
+
+	t.Run("MaxPreviewGroupsPerOwner rejects excess owner group and remains sticky across self-requeue and slot release", func(t *testing.T) {
+		pgOwnerActive := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-1", Finalizers: []string{previewGroupFinalizer}},
+			Spec:       divergeiov1alpha1.PreviewGroupSpec{Owner: "azra-factory-worker"},
+			Status:     divergeiov1alpha1.PreviewGroupStatus{Phase: divergeiov1alpha1.PreviewGroupPhaseRunning, ServiceCount: 1},
+		}
+		pgZeroFootprintFailed := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-badname", Finalizers: []string{previewGroupFinalizer}},
+			Spec:       divergeiov1alpha1.PreviewGroupSpec{Owner: "azra-factory-worker"},
+			Status: divergeiov1alpha1.PreviewGroupStatus{
+				Phase:        divergeiov1alpha1.PreviewGroupPhaseFailed,
+				ServiceCount: 0,
+			},
+		}
+		pgOwnerAllowed := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-2", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Owner:    "azra-factory-worker",
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "api", Image: "api:latest"}},
+			},
+		}
+		pgOwnerExcess := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-3", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-1 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Owner:    "azra-factory-worker",
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "web", Image: "web:latest"}},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pgOwnerActive, pgZeroFootprintFailed, pgOwnerAllowed, pgOwnerExcess)
+		r.Lifecycle = PreviewGroupLifecycleConfig{
+			MaxPreviewGroups:         10,
+			MaxPreviewGroupsPerOwner: 2,
+			FailedTTL:                2 * time.Hour,
+		}
+
+		// Zero-footprint Failed CR must not consume the 2nd owner slot.
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-bot-2"}})
+		require.NoError(t, err)
+		var gotAllowed divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-bot-2"}, &gotAllowed))
+		assert.NotEqual(t, divergeiov1alpha1.PreviewGroupPhaseFailed, gotAllowed.Status.Phase)
+
+		// 3rd active group for azra-factory-worker must be rejected with MaxPreviewGroupsPerOwnerExceeded.
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-bot-3"}})
+		require.NoError(t, err)
+		var gotExcess divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-bot-3"}, &gotExcess))
+		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, gotExcess.Status.Phase)
+		cond := meta.FindStatusCondition(gotExcess.Status.Conditions, "Ready")
+		require.NotNil(t, cond)
+		assert.Equal(t, "MaxPreviewGroupsPerOwnerExceeded", cond.Reason)
+
+		// Self-requeue AND subsequent slot release must NEVER resurrect pg-bot-3 into deploying children.
+		require.NoError(t, c.Delete(ctx, pgOwnerActive))
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-bot-3"}})
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-bot-3"}, &gotExcess))
+		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, gotExcess.Status.Phase)
+		assert.Equal(t, int32(0), gotExcess.Status.ServiceCount)
+	})
+
+	t.Run("Joint two-pass filter prevents over-cap owner burst from starving human PreviewGroups", func(t *testing.T) {
+		// Cluster has 2/3 global slots taken: 1 by bot (at per-owner cap=1), 1 by human-a.
+		// Remaining global slots = 1. Bot bursts an over-cap CR earlier than human-b's CR.
+		// Even if human-b reconciles first, bot's over-cap CR is filtered out in Pass 1 and
+		// must NOT steal the last global slot from human-b.
+		pgBotAdmitted := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-existing", Finalizers: []string{previewGroupFinalizer}},
+			Spec:       divergeiov1alpha1.PreviewGroupSpec{Owner: "azra-factory-worker"},
+			Status:     divergeiov1alpha1.PreviewGroupStatus{Phase: divergeiov1alpha1.PreviewGroupPhaseRunning, ServiceCount: 1},
+		}
+		pgHumanAdmitted := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-alice-existing", Finalizers: []string{previewGroupFinalizer}},
+			Spec:       divergeiov1alpha1.PreviewGroupSpec{Owner: "alice"},
+			Status:     divergeiov1alpha1.PreviewGroupStatus{Phase: divergeiov1alpha1.PreviewGroupPhaseRunning, ServiceCount: 1},
+		}
+		pgBotBurst := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bot-burst", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Owner:    "azra-factory-worker",
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "api", Image: "api:latest"}},
+			},
+		}
+		pgHumanNew := &divergeiov1alpha1.PreviewGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg-bob-new", Finalizers: []string{previewGroupFinalizer}, CreationTimestamp: metav1.NewTime(now.Add(-1 * time.Minute))},
+			Spec: divergeiov1alpha1.PreviewGroupSpec{
+				Owner:    "bob",
+				Services: []divergeiov1alpha1.PreviewGroupServiceSpec{{Name: "web", Image: "web:latest"}},
+			},
+		}
+		r, c := newTestPreviewGroupReconciler(pgBotAdmitted, pgHumanAdmitted, pgBotBurst, pgHumanNew)
+		r.Lifecycle = PreviewGroupLifecycleConfig{
+			MaxPreviewGroups:         3,
+			MaxPreviewGroupsPerOwner: 1,
+		}
+
+		// Reconcile human-b FIRST while pg-bot-burst is still un-admitted with an older timestamp!
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-bob-new"}})
+		require.NoError(t, err)
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "pg-bot-burst"}})
+		require.NoError(t, err)
+
+		var gotHuman, gotBot divergeiov1alpha1.PreviewGroup
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-bob-new"}, &gotHuman))
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "pg-bot-burst"}, &gotBot))
+		assert.NotEqual(t, divergeiov1alpha1.PreviewGroupPhaseFailed, gotHuman.Status.Phase, "human PreviewGroup must not be starved by over-cap bot burst")
+		assert.Equal(t, divergeiov1alpha1.PreviewGroupPhaseFailed, gotBot.Status.Phase)
+		botCond := meta.FindStatusCondition(gotBot.Status.Conditions, "Ready")
+		require.NotNil(t, botCond)
+		assert.Equal(t, "MaxPreviewGroupsPerOwnerExceeded", botCond.Reason)
+	})
 }

@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlopt "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -46,11 +47,16 @@ const (
 // PreviewGroupLifecycleConfig defines lifecycle defaults, hard ceilings, and
 // capacity caps for PreviewGroup resources.
 type PreviewGroupLifecycleConfig struct {
-	DefaultTTL             time.Duration
-	MaxLifetime            time.Duration
-	UnstartedLocalLeaseTTL time.Duration
-	FailedTTL              time.Duration
-	MaxPreviewGroups       int
+	DefaultTTL               time.Duration
+	MaxLifetime              time.Duration
+	UnstartedLocalLeaseTTL   time.Duration
+	FailedTTL                time.Duration
+	MaxPreviewGroups         int
+	MaxPreviewGroupsPerOwner int
+}
+
+func isPreviewGroupQuotaRejectedReason(reason string) bool {
+	return reason == "MaxPreviewGroupsExceeded" || reason == "MaxPreviewGroupsPerOwnerExceeded"
 }
 
 func recordPreviewGroupPhaseChange(pg *divergeiov1alpha1.PreviewGroup, oldPhase divergeiov1alpha1.PreviewGroupPhase, now time.Time) {
@@ -224,6 +230,14 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	// Quota-rejected PreviewGroups remain terminally Failed until FailedTTL reaps them
+	// (never bypassing quota on self-requeue or resurrecting when slots later free up).
+	if pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed {
+		if readyCond := meta.FindStatusCondition(pg.Status.Conditions, "Ready"); readyCond != nil && isPreviewGroupQuotaRejectedReason(readyCond.Reason) {
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
+	}
+
 	// Unstarted local PreviewGroup lease expiry (local provider with no LeaseRenewedAt ever recorded)
 	if pg.Status.LeaseRenewedAt == nil && isLocalPreviewGroup(&pg) && r.Lifecycle.UnstartedLocalLeaseTTL > 0 && pg.Status.CreatedAt != nil {
 		unstartedExp := pg.Status.CreatedAt.Add(r.Lifecycle.UnstartedLocalLeaseTTL)
@@ -309,19 +323,23 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		requeueAfter = shorterRequeueDelay(requeueAfter, clampPositiveRequeue(time.Until(expiration)))
 	}
 
-	// Enforce cluster-wide MaxPreviewGroups cap before provisioning child Environments
-	if r.Lifecycle.MaxPreviewGroups > 0 {
+	// Enforce per-owner and cluster-wide PreviewGroup caps in a joint two-pass filter
+	// before provisioning child Environments so excess bursts from one owner never
+	// consume global rank slots from other owners.
+	if r.Lifecycle.MaxPreviewGroups > 0 || r.Lifecycle.MaxPreviewGroupsPerOwner > 0 {
 		readyCond := meta.FindStatusCondition(pg.Status.Conditions, "Ready")
 		alreadyAdmitted := pg.Status.ServiceCount > 0 ||
 			pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseRunning ||
 			pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDegraded ||
-			(readyCond != nil && readyCond.Reason != "MaxPreviewGroupsExceeded" && pg.Status.Phase != divergeiov1alpha1.PreviewGroupPhasePending && pg.Status.Phase != "")
+			pg.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDeploying ||
+			(readyCond != nil && !isPreviewGroupQuotaRejectedReason(readyCond.Reason) && pg.Status.Phase != divergeiov1alpha1.PreviewGroupPhasePending && pg.Status.Phase != "")
 		if !alreadyAdmitted {
 			var pgList divergeiov1alpha1.PreviewGroupList
 			if err := r.List(ctx, &pgList); err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to list PreviewGroups for capacity check: %w", err)
 			}
-			admittedCount := 0
+			globalAdmitted := 0
+			ownerAdmitted := make(map[string]int)
 			candidates := []*divergeiov1alpha1.PreviewGroup{&pg}
 			for i := range pgList.Items {
 				item := &pgList.Items[i]
@@ -332,15 +350,18 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 					continue
 				}
 				itemReady := meta.FindStatusCondition(item.Status.Conditions, "Ready")
-				itemRejected := itemReady != nil && itemReady.Reason == "MaxPreviewGroupsExceeded"
+				itemRejected := itemReady != nil && isPreviewGroupQuotaRejectedReason(itemReady.Reason)
 				itemAdmitted := item.Status.ServiceCount > 0 ||
 					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseRunning ||
 					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDegraded ||
 					item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseDeploying ||
-					(item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && !itemRejected)
+					(item.Status.Phase == divergeiov1alpha1.PreviewGroupPhaseFailed && !itemRejected && item.Status.ServiceCount > 0)
 				if itemAdmitted {
-					admittedCount++
-				} else {
+					globalAdmitted++
+					if owner := strings.TrimSpace(item.Spec.Owner); owner != "" {
+						ownerAdmitted[owner]++
+					}
+				} else if !itemRejected && item.Status.Phase != divergeiov1alpha1.PreviewGroupPhaseFailed {
 					candidates = append(candidates, item)
 				}
 			}
@@ -352,29 +373,60 @@ func (r *PreviewGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				}
 				return candidates[i].Name < candidates[j].Name
 			})
-			allowedByRank := false
-			remaining := r.Lifecycle.MaxPreviewGroups - admittedCount
-			if remaining > 0 {
-				for rank, c := range candidates {
+
+			var (
+				rejectReason  string
+				rejectMessage string
+			)
+			ownerProjected := make(map[string]int, len(ownerAdmitted))
+			for k, v := range ownerAdmitted {
+				ownerProjected[k] = v
+			}
+			globalCandidates := make([]*divergeiov1alpha1.PreviewGroup, 0, len(candidates))
+			for _, c := range candidates {
+				cOwner := strings.TrimSpace(c.Spec.Owner)
+				if r.Lifecycle.MaxPreviewGroupsPerOwner > 0 && cOwner != "" && ownerProjected[cOwner] >= r.Lifecycle.MaxPreviewGroupsPerOwner {
 					if c.Name == pg.Name {
-						allowedByRank = rank < remaining
-						break
+						rejectReason = "MaxPreviewGroupsPerOwnerExceeded"
+						rejectMessage = fmt.Sprintf("owner quota exceeded: preview groups %d for owner %q exceeds max-preview-groups-per-owner=%d", ownerProjected[cOwner]+1, cOwner, r.Lifecycle.MaxPreviewGroupsPerOwner)
+					}
+					continue
+				}
+				if cOwner != "" {
+					ownerProjected[cOwner]++
+				}
+				globalCandidates = append(globalCandidates, c)
+			}
+
+			if rejectReason == "" && r.Lifecycle.MaxPreviewGroups > 0 {
+				allowedByRank := false
+				remaining := r.Lifecycle.MaxPreviewGroups - globalAdmitted
+				if remaining > 0 {
+					for rank, c := range globalCandidates {
+						if c.Name == pg.Name {
+							allowedByRank = rank < remaining
+							break
+						}
 					}
 				}
+				if !allowedByRank {
+					rejectReason = "MaxPreviewGroupsExceeded"
+					rejectMessage = fmt.Sprintf("cluster quota exceeded: preview groups %d exceeds max-preview-groups=%d", globalAdmitted+1, r.Lifecycle.MaxPreviewGroups)
+				}
 			}
-			if !allowedByRank {
-				msg := fmt.Sprintf("cluster quota exceeded: preview groups %d exceeds max-preview-groups=%d", admittedCount+1, r.Lifecycle.MaxPreviewGroups)
+
+			if rejectReason != "" {
 				pg.Status.Phase = divergeiov1alpha1.PreviewGroupPhaseFailed
 				recordPreviewGroupPhaseChange(&pg, statusBase.Status.Phase, now)
 				meta.SetStatusCondition(&pg.Status.Conditions, metav1.Condition{
 					Type:               "Ready",
 					Status:             metav1.ConditionFalse,
-					Reason:             "MaxPreviewGroupsExceeded",
-					Message:            msg,
+					Reason:             rejectReason,
+					Message:            rejectMessage,
 					ObservedGeneration: pg.Generation,
 				})
 				if r.Recorder != nil {
-					r.Recorder.Event(&pg, "Warning", "QuotaExceeded", msg)
+					r.Recorder.Event(&pg, "Warning", "QuotaExceeded", rejectMessage)
 				}
 				if err := r.Status().Patch(ctx, &pg, client.MergeFrom(statusBase)); err != nil {
 					return ctrl.Result{}, fmt.Errorf("failed to update PreviewGroup status: %w", err)
@@ -1621,6 +1673,7 @@ func (r *PreviewGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 	}
 	return ctrl.NewControllerManagedBy(mgr).
+		WithOptions(ctrlopt.Options{MaxConcurrentReconciles: 4}).
 		For(&divergeiov1alpha1.PreviewGroup{}).
 		Watches(&divergeiov1alpha1.Environment{},
 			handler.EnqueueRequestsFromMapFunc(r.mapEnvironmentToGroup),
