@@ -399,4 +399,77 @@ func TestHelmChart_LintAndServerTemplates(t *testing.T) {
 		assert.Contains(t, argsBackslash, `--oidc-username-prefix=DOMAIN\`)
 		assert.Contains(t, argsBackslash, `--oidc-groups-prefix=CORP\`)
 	})
+
+	t.Run("scheduling fields propagate to all deployments", func(t *testing.T) {
+		deployments := []string{
+			"diverge-controller-manager",
+			"diverge-server",
+			"diverge-proxy",
+			"diverge-activator-proxy",
+		}
+		baseFlags := []string{
+			"server.enabled=true",
+			"proxy.enabled=true",
+			"activatorProxy.enabled=true",
+			"activatorProxy.activatorUrl=http://activator",
+			"activatorProxy.targetSelector=app=test",
+		}
+
+		renderedUnset, err := renderHelmChart(t, baseFlags...)
+		require.NoError(t, err, renderedUnset)
+		docsUnset := parseRenderedDocs(t, renderedUnset)
+		for _, name := range deployments {
+			dep := findResource(docsUnset, "Deployment", name)
+			require.NotNil(t, dep, "expected Deployment %s", name)
+			podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			assert.NotContains(t, podSpec, "nodeSelector", name)
+			assert.NotContains(t, podSpec, "affinity", name)
+			assert.NotContains(t, podSpec, "tolerations", name)
+		}
+
+		setFlags := append(append([]string{}, baseFlags...),
+			`nodeSelector.kubernetes\.io/arch=arm64`,
+			"tolerations[0].key=kubernetes.io/arch",
+			"tolerations[0].operator=Equal",
+			"tolerations[0].value=arm64",
+			"tolerations[0].effect=NoSchedule",
+			`affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=kubernetes.io/arch`,
+			`affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In`,
+			`affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=arm64`,
+		)
+		renderedSet, err := renderHelmChart(t, setFlags...)
+		require.NoError(t, err, renderedSet)
+		docsSet := parseRenderedDocs(t, renderedSet)
+		for _, name := range deployments {
+			dep := findResource(docsSet, "Deployment", name)
+			require.NotNil(t, dep, "expected Deployment %s", name)
+			podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			assert.Equal(t, map[string]any{"kubernetes.io/arch": "arm64"}, podSpec["nodeSelector"], name)
+			assert.Equal(t, []any{
+				map[string]any{
+					"key":      "kubernetes.io/arch",
+					"operator": "Equal",
+					"value":    "arm64",
+					"effect":   "NoSchedule",
+				},
+			}, podSpec["tolerations"], name)
+			assert.Equal(t, map[string]any{
+				"nodeAffinity": map[string]any{
+					"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
+						"nodeSelectorTerms": []any{
+							map[string]any{
+								"matchExpressions": []any{
+									map[string]any{
+										"key":      "kubernetes.io/arch",
+										"operator": "In",
+										"values":   []any{"arm64"},
+									},
+								},
+							},
+						},
+					},
+				},
+			}, podSpec["affinity"], name)
+		}
+	})
 }
