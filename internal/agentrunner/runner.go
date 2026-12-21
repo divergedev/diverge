@@ -1128,7 +1128,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 
 		if r.Config.ProgressSinkURL != "" && r.Config.EgressToken != "" {
-			if statusOut, statusErr := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "status", "--porcelain"); statusErr == nil {
+			statusCtx, statusCancel := context.WithTimeout(ctx, progressHTTPTimeout)
+			statusOut, statusErr := exec.Run(statusCtx, r.Config.WorkspaceDir, nil, "git", "status", "--porcelain")
+			statusCancel()
+			if statusErr == nil {
 				r.emitProgress(ctx, progressEvent{
 					EventType:         "files_touched",
 					Turn:              iter,
