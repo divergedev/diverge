@@ -154,7 +154,9 @@ func (c *KubeTaskClient) Guide(ctx context.Context, namespace, name, message str
 	if err != nil {
 		return err
 	}
-	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted || task.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
+	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseFailed ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
 		return fmt.Errorf("cannot guide task %s in terminal phase %s", name, task.Status.Phase)
 	}
 	if task.Annotations == nil {
@@ -271,7 +273,9 @@ func (m *MockTaskClient) Guide(_ context.Context, namespace, name, message strin
 	if !ok {
 		return fmt.Errorf("agent task %q not found", name)
 	}
-	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted || task.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
+	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseFailed ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
 		return fmt.Errorf("cannot guide task %s in terminal phase %s", name, task.Status.Phase)
 	}
 	if task.Annotations == nil {

@@ -1,6 +1,9 @@
 package agentrunner
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,8 +131,87 @@ func TestHandleInterrupt_UploadsWIPPatchAndWritesTerminationLog(t *testing.T) {
 	assert.Contains(t, gotProgress, `"event_type":"checkpoint_uploaded"`)
 	assert.Contains(t, gotProgress, `"turn":2`)
 
-	// Ensure cancelled parent context triggers handleInterrupt cleanly inside Run.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	assert.Error(t, ctx.Err())
+	// Ensure DIVERGE_UPLOAD_CHECKPOINT_URL is scrubbed from child environments.
+	assert.Contains(t, noPushSanitizedEnv(), "DIVERGE_UPLOAD_CHECKPOINT_URL=")
+
+	// End-to-end Run cancellation test: cancel ctx while AgentCommand runs and assert ErrInterrupted + termination log.
+	runTermLog := filepath.Join(t.TempDir(), "run-termination.json")
+	runWS := t.TempDir()
+	var tarBuf bytes.Buffer
+	gw := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gw)
+	mainContent := []byte("package main\n")
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "main.go", Mode: 0o644, Size: int64(len(mainContent))}))
+	_, err = tw.Write(mainContent)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, gw.Close())
+	baseTarGz := tarBuf.Bytes()
+
+	var runGotPatch []byte
+	runSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/base.tar.gz" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(baseTarGz)
+		case r.URL.Path == "/wip.patch" && r.Method == http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			runGotPatch = b
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer runSrv.Close()
+
+	marker := filepath.Join(runWS, "started.flag")
+	runRunner := NewRunner(&Config{
+		TaskName:            "task-run-cancel",
+		Objective:           "edit then wait for SIGTERM",
+		OrchestrationMode:   "external",
+		PushMode:            "none",
+		WorkspaceDir:        runWS,
+		TarballURL:          runSrv.URL + "/base.tar.gz",
+		UploadPatchURL:      runSrv.URL + "/patch.diff",
+		UploadCheckpointURL: runSrv.URL + "/wip.patch",
+		TerminationLog:      runTermLog,
+		MaxIterations:       1,
+		AgentCommand:        "echo '// run-wip' > run_wip.txt && touch " + marker + " && sleep 30",
+	})
+	runRunner.HTTPClient = runSrv.Client()
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+
+	errCh := make(chan error, 1)
+	resCh := make(chan *RunResult, 1)
+	go func() {
+		rr, rErr := runRunner.Run(runCtx)
+		resCh <- rr
+		errCh <- rErr
+	}()
+
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(marker)
+		return statErr == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	runCancel()
+
+	runErr := <-errCh
+	runRes := <-resCh
+	assert.ErrorIs(t, runErr, ErrInterrupted)
+	require.NotNil(t, runRes)
+	assert.True(t, runRes.Interrupted)
+	require.NotEmpty(t, runGotPatch)
+	runSum := sha256.Sum256(runGotPatch)
+	runWantSHA := hex.EncodeToString(runSum[:])
+	assert.Equal(t, runWantSHA, runRes.CheckpointSHA256)
+
+	runRawTerm, readErr := os.ReadFile(runTermLog)
+	require.NoError(t, readErr)
+	var runRec TerminationRecord
+	require.NoError(t, json.Unmarshal(runRawTerm, &runRec))
+	assert.Equal(t, 143, runRec.ExitCode)
+	assert.True(t, runRec.Interrupted)
+	assert.Equal(t, runWantSHA, runRec.CheckpointSHA256)
 }

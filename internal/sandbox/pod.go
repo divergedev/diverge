@@ -512,6 +512,12 @@ func interruptPodWithCheckpointHold(ctx context.Context, c client.Client, pod *c
 	if pod == nil || podAgentContainerTerminated(pod) {
 		return nil
 	}
+	if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
+		if err := c.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete unscheduled sandbox pod %s for checkpoint: %w", pod.Name, err)
+		}
+		return nil
+	}
 	if !controllerutil.ContainsFinalizer(pod, checkpointCaptureFinalizer) {
 		patch := client.MergeFrom(pod.DeepCopy())
 		controllerutil.AddFinalizer(pod, checkpointCaptureFinalizer)

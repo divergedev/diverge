@@ -24,6 +24,8 @@ type fakeInterruptProvider struct {
 	interruptCalls   []v1alpha1.AgentTaskInterruptMode
 	releaseHoldCalls int
 	teardownCalls    int
+	releaseHoldErr   error
+	teardownErr      error
 }
 
 func (f *fakeInterruptProvider) Provision(_ context.Context, _ *v1alpha1.AgentTask) (*pkgsandbox.SandboxResult, error) {
@@ -31,7 +33,7 @@ func (f *fakeInterruptProvider) Provision(_ context.Context, _ *v1alpha1.AgentTa
 }
 func (f *fakeInterruptProvider) Teardown(_ context.Context, _ *v1alpha1.AgentTask) error {
 	f.teardownCalls++
-	return nil
+	return f.teardownErr
 }
 func (f *fakeInterruptProvider) Status(_ context.Context, _ *v1alpha1.AgentTask) (*pkgsandbox.SandboxStatus, error) {
 	return f.status, nil
@@ -45,7 +47,7 @@ func (f *fakeInterruptProvider) Interrupt(_ context.Context, _ *v1alpha1.AgentTa
 }
 func (f *fakeInterruptProvider) ReleaseInterruptHold(_ context.Context, _ *v1alpha1.AgentTask) error {
 	f.releaseHoldCalls++
-	return nil
+	return f.releaseHoldErr
 }
 
 func withTempSandboxProvider(t *testing.T, name string, prov pkgsandbox.SandboxProvider) {
@@ -208,6 +210,120 @@ func TestAgentTaskReconciler_DeclarativeInterruptCheckpointAndTerminate(t *testi
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: task.Name, Namespace: task.Namespace}})
 		require.NoError(t, err)
 		assert.Equal(t, 1, prov.releaseHoldCalls)
+		assert.Equal(t, 1, prov.teardownCalls)
+	})
+
+	t.Run("Pausing continues to Checkpointed even if spec.interrupt is reset to none", func(t *testing.T) {
+		exit143 := int32(143)
+		prov := &fakeInterruptProvider{
+			status: &pkgsandbox.SandboxStatus{
+				ClaimName:        "sb-p",
+				PodName:          "pod-p",
+				Phase:            "Failed",
+				ExitCode:         &exit143,
+				Interrupted:      true,
+				CheckpointSHA256: "chk-after-clear",
+			},
+		}
+		withTempSandboxProvider(t, "fake-pausing-clear", prov)
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "task-pausing-clear", Namespace: "default", Finalizers: []string{agentTaskFinalizer}},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Test pausing with cleared interrupt",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Interrupt:         v1alpha1.AgentTaskInterruptNone,
+				Sandbox:           v1alpha1.AgentTaskSandbox{Provider: "fake-pausing-clear"},
+			},
+			Status: v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhasePausing, SandboxPodName: "pod-p"},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+		r := &AgentTaskReconciler{Client: c, Scheme: scheme}
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: task.Name, Namespace: task.Namespace}})
+		require.NoError(t, err)
+
+		got := &v1alpha1.AgentTask{}
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: task.Name, Namespace: task.Namespace}, got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseCheckpointed, got.Status.Phase)
+		require.NotNil(t, got.Status.Artifacts)
+		assert.Equal(t, "chk-after-clear", got.Status.Artifacts.CheckpointSHA256)
+		assert.Equal(t, 1, prov.releaseHoldCalls)
+		assert.Equal(t, 1, prov.teardownCalls)
+	})
+
+	t.Run("unassigned claim tears down immediately as Checkpointed", func(t *testing.T) {
+		prov := &fakeInterruptProvider{
+			status: &pkgsandbox.SandboxStatus{
+				ClaimName: "sb-unassigned",
+				PodName:   "",
+				Phase:     "Pending",
+				Message:   "Waiting for sandbox assignment",
+			},
+		}
+		withTempSandboxProvider(t, "fake-unassigned", prov)
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "task-unassigned", Namespace: "default", Finalizers: []string{agentTaskFinalizer}},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Test unassigned claim",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Interrupt:         v1alpha1.AgentTaskInterruptCheckpoint,
+				Sandbox:           v1alpha1.AgentTaskSandbox{Provider: "fake-unassigned"},
+			},
+			Status: v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhaseProvisioning},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+		r := &AgentTaskReconciler{Client: c, Scheme: scheme}
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: task.Name, Namespace: task.Namespace}})
+		require.NoError(t, err)
+
+		got := &v1alpha1.AgentTask{}
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: task.Name, Namespace: task.Namespace}, got))
+		assert.Equal(t, v1alpha1.AgentTaskPhaseCheckpointed, got.Status.Phase)
+		assert.Empty(t, prov.interruptCalls)
+		assert.Equal(t, 1, prov.teardownCalls)
+	})
+
+	t.Run("terminal Checkpointed retries failed hold release and teardown", func(t *testing.T) {
+		exit143 := int32(143)
+		prov := &fakeInterruptProvider{
+			status: &pkgsandbox.SandboxStatus{
+				ClaimName:   "sb-retry",
+				PodName:     "pod-retry",
+				Phase:       "Failed",
+				ExitCode:    &exit143,
+				Interrupted: true,
+			},
+			releaseHoldErr: assert.AnError,
+		}
+		withTempSandboxProvider(t, "fake-retry", prov)
+
+		task := &v1alpha1.AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "task-retry-cleanup", Namespace: "default", Finalizers: []string{agentTaskFinalizer}},
+			Spec: v1alpha1.AgentTaskSpec{
+				Objective:         "Test retryable cleanup",
+				OrchestrationMode: v1alpha1.AgentTaskOrchestrationModeExternal,
+				Interrupt:         v1alpha1.AgentTaskInterruptCheckpoint,
+				Sandbox:           v1alpha1.AgentTaskSandbox{Provider: "fake-retry"},
+			},
+			Status: v1alpha1.AgentTaskStatus{Phase: v1alpha1.AgentTaskPhasePausing, SandboxPodName: "pod-retry"},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+		r := &AgentTaskReconciler{Client: c, Scheme: scheme}
+
+		// First reconcile writes Checkpointed then fails ReleaseInterruptHold.
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: task.Name, Namespace: task.Namespace}})
+		require.Error(t, err)
+		assert.Equal(t, 1, prov.releaseHoldCalls)
+		assert.Equal(t, 0, prov.teardownCalls)
+
+		// Second reconcile enters terminal guard and retries ReleaseInterruptHold + Teardown.
+		prov.releaseHoldErr = nil
+		_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: task.Name, Namespace: task.Namespace}})
+		require.NoError(t, err)
+		assert.Equal(t, 2, prov.releaseHoldCalls)
 		assert.Equal(t, 1, prov.teardownCalls)
 	})
 }

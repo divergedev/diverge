@@ -125,7 +125,10 @@ func (p *AgentSandboxProvider) Interrupt(ctx context.Context, task *v1alpha1.Age
 		}
 		return p.Teardown(ctx, task)
 	}
-	pod := p.resolveBackingPod(ctx, task, task.Status.SandboxPodName)
+	pod, err := p.resolveBackingPodStrict(ctx, task, task.Status.SandboxPodName)
+	if err != nil {
+		return err
+	}
 	if pod == nil {
 		return nil
 	}
@@ -134,7 +137,10 @@ func (p *AgentSandboxProvider) Interrupt(ctx context.Context, task *v1alpha1.Age
 
 // ReleaseInterruptHold removes the checkpoint capture finalizer from the backing Pod if present.
 func (p *AgentSandboxProvider) ReleaseInterruptHold(ctx context.Context, task *v1alpha1.AgentTask) error {
-	pod := p.resolveBackingPod(ctx, task, task.Status.SandboxPodName)
+	pod, err := p.resolveBackingPodStrict(ctx, task, task.Status.SandboxPodName)
+	if err != nil {
+		return err
+	}
 	if pod == nil {
 		return nil
 	}
@@ -397,20 +403,39 @@ func selectAgentContainerName(pod *corev1.Pod) string {
 }
 
 func (p *AgentSandboxProvider) resolveBackingPod(ctx context.Context, task *v1alpha1.AgentTask, podName string) *corev1.Pod {
+	pod, _ := p.resolveBackingPodStrict(ctx, task, podName)
+	return pod
+}
+
+func (p *AgentSandboxProvider) resolveBackingPodStrict(ctx context.Context, task *v1alpha1.AgentTask, podName string) (*corev1.Pod, error) {
 	if p == nil || p.client == nil || task == nil {
-		return nil
+		return nil, nil
 	}
+	var getErr error
 	if name := strings.TrimSpace(podName); name != "" {
 		pod := &corev1.Pod{}
-		if err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: name}, pod); err == nil {
-			return pod
+		err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: name}, pod)
+		if err == nil {
+			return pod, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			getErr = err
 		}
 	}
 	podList := &corev1.PodList{}
 	if err := p.client.List(ctx, podList, client.InNamespace(task.Namespace), client.MatchingLabels{
 		"divergedev.com/agent-task": pkgauth.TaskLabelValue(task.Name),
-	}); err != nil || len(podList.Items) == 0 {
-		return nil
+	}); err != nil {
+		if getErr != nil {
+			return nil, fmt.Errorf("lookup backing pod for %s: get=%v list=%w", task.Name, getErr, err)
+		}
+		return nil, fmt.Errorf("list backing pods for %s: %w", task.Name, err)
+	}
+	if len(podList.Items) == 0 {
+		if getErr != nil {
+			return nil, fmt.Errorf("get backing pod for %s: %w", task.Name, getErr)
+		}
+		return nil, nil
 	}
 	best := &podList.Items[0]
 	for i := range podList.Items[1:] {
@@ -429,7 +454,7 @@ func (p *AgentSandboxProvider) resolveBackingPod(ctx context.Context, task *v1al
 			best = cand
 		}
 	}
-	return best
+	return best, nil
 }
 
 // StreamLogs streams the logs of the sandbox pod.

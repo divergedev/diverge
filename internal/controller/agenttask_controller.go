@@ -283,6 +283,23 @@ func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
 		task.Status.Phase == v1alpha1.AgentTaskPhaseFailed ||
 		task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
+		if task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
+			provider, provErr := r.resolveSandboxProvider(task)
+			if provErr != nil {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, provErr
+			}
+			if provider != nil {
+				if interrupter, ok := provider.(pkgsandbox.SandboxInterrupter); ok {
+					if relErr := interrupter.ReleaseInterruptHold(ctx, task); relErr != nil {
+						return ctrl.Result{RequeueAfter: 2 * time.Second}, relErr
+					}
+				}
+				if tdErr := provider.Teardown(ctx, task); tdErr != nil {
+					return ctrl.Result{RequeueAfter: 2 * time.Second}, tdErr
+				}
+			}
+			_ = r.cleanupTaskSecrets(ctx, task)
+		}
 		if err := r.revokeToken(ctx, task, "task in terminal phase"); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -290,7 +307,10 @@ func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	// 3c. Handle Declarative Interrupt Requests (spec.interrupt: terminate | checkpoint)
-	if task.Spec.Interrupt == v1alpha1.AgentTaskInterruptTerminate || task.Spec.Interrupt == v1alpha1.AgentTaskInterruptCheckpoint {
+	// Also continue an already-initiated Pausing checkpoint even if spec.interrupt is cleared back to none.
+	if task.Spec.Interrupt == v1alpha1.AgentTaskInterruptTerminate ||
+		task.Spec.Interrupt == v1alpha1.AgentTaskInterruptCheckpoint ||
+		task.Status.Phase == v1alpha1.AgentTaskPhasePausing {
 		provider, provErr := r.resolveSandboxProvider(task)
 		if provErr != nil {
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, provErr
@@ -895,7 +915,9 @@ func (r *AgentTaskReconciler) reconcileInterrupt(ctx context.Context, task *v1al
 					return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
 				}
 			}
-			_ = provider.Teardown(ctx, task)
+			if err := provider.Teardown(ctx, task); err != nil {
+				return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
+			}
 		}
 		_ = r.cleanupTaskSecrets(ctx, task)
 		if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
@@ -907,8 +929,9 @@ func (r *AgentTaskReconciler) reconcileInterrupt(ctx context.Context, task *v1al
 		return true, ttlRes, ttlErr
 	}
 
-	// Active sandbox exists: attach checkpoint hold + SIGTERM with 30s grace, transition to Pausing, and poll quickly.
-	if sbStatus != nil && (sbStatus.PodName != "" || sbStatus.ClaimName != "") &&
+	// Active backing Pod exists: attach checkpoint hold + SIGTERM with 30s grace, transition to Pausing, and poll quickly.
+	// Unassigned claims (ClaimName != "" with empty PodName) fall through to immediate cancellation below.
+	if sbStatus != nil && sbStatus.PodName != "" &&
 		sbStatus.Phase != "" && sbStatus.Phase != "NotFound" &&
 		!strings.Contains(strings.ToLower(sbStatus.Message), "not found") {
 		if provider != nil {
@@ -935,9 +958,11 @@ func (r *AgentTaskReconciler) reconcileInterrupt(ctx context.Context, task *v1al
 		return true, ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
-	// Sandbox was never created or is already gone: finalize as Checkpointed immediately.
+	// Sandbox was never created, is an unassigned claim, or is already gone: cancel and finalize as Checkpointed immediately.
 	if provider != nil {
-		_ = provider.Teardown(ctx, task)
+		if err := provider.Teardown(ctx, task); err != nil {
+			return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
+		}
 	}
 	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	oldPhase := task.Status.Phase

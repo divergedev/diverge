@@ -405,6 +405,9 @@ func (e OSCommandExecutor) Run(ctx context.Context, dir string, env []string, na
 		cmd.Env = append(os.Environ(), env...)
 	}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		cleanupCommandProcessGroup(cmd)
+	}
 	if err != nil {
 		return string(out), fmt.Errorf("command %s %s failed: %w (output: %s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -1070,6 +1073,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				}
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return r.handleInterrupt(exec, iter-1)
+				}
 				if pushNone {
 					r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, err)
 				}
@@ -1166,6 +1172,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 
 		if err := r.CheckPreviewHealth(ctx); err != nil {
+			if ctx.Err() != nil {
+				return r.handleInterrupt(exec, iter)
+			}
 			lastFailure = err.Error()
 			r.logf("iteration %d preview health check failed: %v", iter, err)
 			continue
@@ -1204,6 +1213,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		if pushNone {
 			committed, patchSHA, metaSHA, err := r.publishPatchArtifacts(ctx, exec, iter, startTime, totalUsage)
 			if err != nil {
+				if ctx.Err() != nil {
+					return r.handleInterrupt(exec, iter)
+				}
 				r.writeTerminationRecord(TerminationRecord{
 					ExitCode:    1,
 					PatchSHA256: patchSHA,
@@ -1355,6 +1367,7 @@ func noPushSanitizedEnv() []string {
 		"DIVERGE_TARBALL_URL=",
 		"DIVERGE_UPLOAD_PATCH_URL=",
 		"DIVERGE_UPLOAD_META_URL=",
+		"DIVERGE_UPLOAD_CHECKPOINT_URL=",
 		"DIVERGE_SECRETS_DIR=",
 		"DIVERGE_EGRESS_TOKEN=",
 		"CONVERGE_EGRESS_TOKEN=",
