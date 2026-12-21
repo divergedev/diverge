@@ -281,6 +281,7 @@ func (h *LLMMeterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if task.Spec.Suspended ||
 			task.Status.Phase == v1alpha1.AgentTaskPhasePaused ||
+			task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed ||
 			task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
 			task.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
 			return errTaskNotActive

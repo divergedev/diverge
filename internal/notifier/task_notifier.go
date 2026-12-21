@@ -198,6 +198,12 @@ func (n *SCMTaskNotifier) NotifyPhaseChange(ctx context.Context, task *v1alpha1.
 			reason = task.Status.Message
 		}
 		return n.upsertTaskComment(ctx, task, "⏸️ Paused", reason)
+	case v1alpha1.AgentTaskPhaseCheckpointed:
+		reason := ""
+		if task != nil {
+			reason = task.Status.Message
+		}
+		return n.upsertTaskComment(ctx, task, "⏸️ Checkpointed", reason)
 	default:
 		return nil
 	}
@@ -223,6 +229,8 @@ func FormatAgentTaskComment(task *v1alpha1.AgentTask, phaseBadge, reason string)
 			phaseBadge = "❌ Failed"
 		case v1alpha1.AgentTaskPhasePaused:
 			phaseBadge = "⏸️ Paused"
+		case v1alpha1.AgentTaskPhaseCheckpointed:
+			phaseBadge = "⏸️ Checkpointed"
 		default:
 			phaseBadge = "🚀 Running"
 		}

@@ -103,6 +103,16 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		))
 	}
 
+	switch task.Spec.Interrupt {
+	case "", AgentTaskInterruptNone, AgentTaskInterruptCheckpoint, AgentTaskInterruptTerminate:
+	default:
+		allErrs = append(allErrs, field.Invalid(
+			specPath.Child("interrupt"),
+			task.Spec.Interrupt,
+			`must be "none", "checkpoint", or "terminate"`,
+		))
+	}
+
 	// Validate repository configuration according to pushMode
 	repoURLPath := specPath.Child("repository", "url")
 	repoURL := strings.TrimSpace(task.Spec.Repository.URL)
@@ -150,6 +160,13 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 				"must be a valid https:// URL",
 			))
 		}
+		if chkURL := strings.TrimSpace(task.Spec.Repository.UploadCheckpointURL); chkURL != "" && !isValidSignedHTTPURL(chkURL) {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("repository", "uploadCheckpointURL"),
+				task.Spec.Repository.UploadCheckpointURL,
+				"must be a valid https:// URL",
+			))
+		}
 		if strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]) != "" {
 			allErrs = append(allErrs, field.Forbidden(
 				field.NewPath("metadata", "annotations", "divergedev.com/scm-secret"),
@@ -166,6 +183,12 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 			}
 		}
 	} else {
+		if strings.TrimSpace(task.Spec.Repository.UploadCheckpointURL) != "" {
+			allErrs = append(allErrs, field.Forbidden(
+				specPath.Child("repository", "uploadCheckpointURL"),
+				`uploadCheckpointURL is only supported when repository.pushMode is "none"`,
+			))
+		}
 		if repoURL == "" {
 			allErrs = append(allErrs, field.Required(repoURLPath, "repository URL is required"))
 		} else if !isValidRepoURL(repoURL) {

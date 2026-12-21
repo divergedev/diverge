@@ -33,6 +33,9 @@ func buildTaskSecretData(task *v1alpha1.AgentTask) (map[string][]byte, error) {
 		if u := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); u != "" {
 			data["upload_meta_url"] = []byte(u)
 		}
+		if u := strings.TrimSpace(task.Spec.Repository.UploadCheckpointURL); u != "" {
+			data["upload_checkpoint_url"] = []byte(u)
+		}
 	}
 	for k, v := range task.Spec.Sandbox.SecretEnv {
 		trimmedKey := strings.TrimSpace(k)

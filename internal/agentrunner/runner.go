@@ -51,6 +51,13 @@ var (
 	ErrModelDisallowed = errors.New("agent task model disallowed")
 	// ErrMaxIterationsReached is returned when the agent loop exhausts MaxIterations without passing verification.
 	ErrMaxIterationsReached = errors.New("max iterations reached without passing verification")
+	// ErrInterrupted is returned when the runner catches SIGINT/SIGTERM and finishes graceful interrupt handling.
+	ErrInterrupted = errors.New("agent task interrupted")
+)
+
+const (
+	maxCheckpointPatchBytes = 10 << 20 // 10 MiB cap for wip.patch checkpoints
+	checkpointGraceTimeout  = 20 * time.Second
 )
 
 // Config holds the runtime configuration for the autonomous agent runner.
@@ -68,6 +75,7 @@ type Config struct {
 	BaseSHA             string
 	UploadPatchURL      string
 	UploadMetaURL       string
+	UploadCheckpointURL string
 	OutDir              string
 	SCMToken            string
 	GitHubToken         string
@@ -101,10 +109,13 @@ type Config struct {
 // TerminationRecord is written as compact JSON to /dev/termination-log (or Config.TerminationLog)
 // so controllers can extract artifact digests and failure reasons directly from container state.
 type TerminationRecord struct {
-	ExitCode    int    `json:"exitCode"`
-	PatchSHA256 string `json:"patchSha256,omitempty"`
-	MetaSHA256  string `json:"metaSha256,omitempty"`
-	Error       string `json:"error,omitempty"`
+	ExitCode         int    `json:"exitCode"`
+	Interrupted      bool   `json:"interrupted,omitempty"`
+	PatchSHA256      string `json:"patchSha256,omitempty"`
+	MetaSHA256       string `json:"metaSha256,omitempty"`
+	CheckpointSHA256 string `json:"checkpointSha256,omitempty"`
+	DiffBytes        int    `json:"diffBytes,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 // BuilderMeta captures deterministic execution metadata uploaded to UploadMetaURL in PushMode=none.
@@ -163,6 +174,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	baseSHA := firstNonEmpty(getenv("DIVERGE_BASE_SHA"), getenv("CONVERGE_BASE_SHA"))
 	uploadPatchURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_PATCH_URL", "upload_patch_url")
 	uploadMetaURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_META_URL", "upload_meta_url")
+	uploadCheckpointURL := resolveEnvOrSecretFile(getenv, secretsDir, "DIVERGE_UPLOAD_CHECKPOINT_URL", "upload_checkpoint_url")
 	outDir := strings.TrimSpace(getenv("DIVERGE_OUT_DIR"))
 	if outDir == "" {
 		outDir = DefaultOutDir
@@ -318,6 +330,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		BaseSHA:             baseSHA,
 		UploadPatchURL:      uploadPatchURL,
 		UploadMetaURL:       uploadMetaURL,
+		UploadCheckpointURL: uploadCheckpointURL,
 		OutDir:              outDir,
 		SCMToken:            scmToken,
 		GitHubToken:         githubToken,
@@ -384,6 +397,7 @@ type OSCommandExecutor struct{}
 // Run executes a command with context, working directory, and additional environment variables.
 func (e OSCommandExecutor) Run(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureCommandProcessGroup(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -399,15 +413,17 @@ func (e OSCommandExecutor) Run(ctx context.Context, dir string, env []string, na
 
 // RunResult summarizes the outcome of an autonomous agent runner execution.
 type RunResult struct {
-	Succeeded       bool
-	Iterations      int
-	Committed       bool
-	WorkingBranch   string
-	PRURL           string
-	PatchSHA256     string
-	MetaSHA256      string
-	TotalTokensUsed int64
-	TotalCostUSD    float64
+	Succeeded        bool
+	Iterations       int
+	Committed        bool
+	WorkingBranch    string
+	PRURL            string
+	PatchSHA256      string
+	MetaSHA256       string
+	CheckpointSHA256 string
+	Interrupted      bool
+	TotalTokensUsed  int64
+	TotalCostUSD     float64
 }
 
 // Runner orchestrates the autonomous agent loop inside a Diverge sandbox pod.
@@ -1006,6 +1022,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	}
 
 	for iter := 1; iter <= maxIter; iter++ {
+		if ctx.Err() != nil {
+			return r.handleInterrupt(exec, iter-1)
+		}
 		r.logf("starting iteration %d/%d", iter, maxIter)
 		r.emitProgress(ctx, progressEvent{
 			EventType: "turn_started",
@@ -1110,6 +1129,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					}
 				}
 				if err != nil {
+					if ctx.Err() != nil {
+						return r.handleInterrupt(exec, iter)
+					}
 					runErr := fmt.Errorf("agent driver %s failed on iteration %d: %w", r.Config.AgentDriver, iter, err)
 					if pushNone {
 						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
@@ -1118,6 +1140,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				}
 			} else {
 				if _, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, "sh", "-c", r.Config.AgentCommand); err != nil {
+					if ctx.Err() != nil {
+						return r.handleInterrupt(exec, iter)
+					}
 					runErr := fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
 					if pushNone {
 						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
@@ -1156,6 +1181,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				verifyEnv = append(verifyEnv, noPushSanitizedEnv()...)
 			}
 			verifyOut, err := exec.Run(ctx, r.Config.WorkspaceDir, verifyEnv, "sh", "-c", r.Config.VerifyCommand)
+			if err != nil && ctx.Err() != nil {
+				return r.handleInterrupt(exec, iter)
+			}
 			exitCode := extractExitCode(err)
 			r.emitProgress(ctx, progressEvent{
 				EventType:    "test_completed",
@@ -1642,6 +1670,80 @@ func (r *Runner) uploadBuilderMeta(ctx context.Context, meta BuilderMeta) (strin
 		return metaSHA, fmt.Errorf("upload builder_meta.json: %w", err)
 	}
 	return metaSHA, nil
+}
+
+func (r *Runner) handleInterrupt(exec CommandExecutor, iter int) (*RunResult, error) {
+	chkCtx, cancel := context.WithTimeout(context.Background(), checkpointGraceTimeout)
+	defer cancel()
+
+	var (
+		checkpointSHA string
+		diffBytes     int
+		chkErrMsg     string
+	)
+	pushNone := r.Config != nil && r.Config.PushMode == "none"
+	chkURL := ""
+	if r.Config != nil {
+		chkURL = strings.TrimSpace(r.Config.UploadCheckpointURL)
+	}
+
+	if pushNone && chkURL != "" && r.Config.WorkspaceDir != "" {
+		if info, statErr := os.Stat(filepath.Join(r.Config.WorkspaceDir, ".git")); statErr == nil && info.IsDir() {
+			if _, err := exec.Run(chkCtx, r.Config.WorkspaceDir, nil, "git", "add", "-N", "."); err != nil {
+				chkErrMsg = fmt.Sprintf("checkpoint git add -N: %v", err)
+			} else {
+				baseRef := r.baselineRef
+				if baseRef == "" {
+					baseRef = "HEAD"
+				}
+				patchOut, err := exec.Run(chkCtx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", baseRef)
+				if err != nil {
+					chkErrMsg = fmt.Sprintf("checkpoint git diff: %v", err)
+				} else {
+					patchBytes := []byte(patchOut)
+					if len(patchBytes) > maxCheckpointPatchBytes {
+						chkErrMsg = fmt.Sprintf("checkpoint patch exceeds %d bytes (%d)", maxCheckpointPatchBytes, len(patchBytes))
+					} else {
+						diffBytes = len(patchBytes)
+						sum := sha256.Sum256(patchBytes)
+						sha := hex.EncodeToString(sum[:])
+
+						outDir := r.Config.OutDir
+						if outDir == "" {
+							outDir = DefaultOutDir
+						}
+						if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
+							_ = os.WriteFile(filepath.Join(outDir, "wip.patch"), patchBytes, 0600)
+						}
+						if putErr := r.putSignedURL(chkCtx, chkURL, "text/x-diff", patchBytes); putErr != nil {
+							chkErrMsg = fmt.Sprintf("upload wip.patch: %v", putErr)
+						} else {
+							checkpointSHA = sha
+							r.emitProgress(chkCtx, progressEvent{
+								EventType: "checkpoint_uploaded",
+								Turn:      iter,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	r.writeTerminationRecord(TerminationRecord{
+		ExitCode:         143,
+		Interrupted:      true,
+		CheckpointSHA256: checkpointSHA,
+		DiffBytes:        diffBytes,
+		Error:            chkErrMsg,
+	})
+	return &RunResult{
+		Succeeded:        false,
+		Interrupted:      true,
+		CheckpointSHA256: checkpointSHA,
+		Iterations:       iter,
+		WorkingBranch:    r.Config.WorkingBranch,
+	}, ErrInterrupted
 }
 
 func (r *Runner) writeTerminationRecord(rec TerminationRecord) {

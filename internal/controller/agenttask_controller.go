@@ -203,6 +203,12 @@ func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 
 			provider, err := r.resolveSandboxProvider(task)
 			if err == nil && provider != nil {
+				if interrupter, ok := provider.(pkgsandbox.SandboxInterrupter); ok {
+					if relErr := interrupter.ReleaseInterruptHold(ctx, task); relErr != nil {
+						logger.Error(relErr, "Failed to release checkpoint interrupt hold")
+						return ctrl.Result{RequeueAfter: 5 * time.Second}, relErr
+					}
+				}
 				if err := provider.Teardown(ctx, task); err != nil {
 					logger.Error(err, "Failed to teardown sandbox")
 					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
@@ -274,11 +280,24 @@ func (r *AgentTaskReconciler) reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	// 3b. Handle Terminal Phases before suspension controls or provider resolution.
-	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted || task.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
+	if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseFailed ||
+		task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
 		if err := r.revokeToken(ctx, task, "task in terminal phase"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.reconcileTerminalTTL(ctx, task)
+	}
+
+	// 3c. Handle Declarative Interrupt Requests (spec.interrupt: terminate | checkpoint)
+	if task.Spec.Interrupt == v1alpha1.AgentTaskInterruptTerminate || task.Spec.Interrupt == v1alpha1.AgentTaskInterruptCheckpoint {
+		provider, provErr := r.resolveSandboxProvider(task)
+		if provErr != nil {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, provErr
+		}
+		if handled, res, intErr := r.reconcileInterrupt(ctx, task, provider); handled {
+			return res, intErr
+		}
 	}
 
 	// 4. Handle Suspended State
@@ -767,12 +786,185 @@ func applySandboxStatus(task *v1alpha1.AgentTask, sbStatus *pkgsandbox.SandboxSt
 	if sbStatus.TerminationReason != "" {
 		task.Status.TerminationReason = sbStatus.TerminationReason
 	}
-	if sbStatus.PatchSHA256 != "" || sbStatus.MetaSHA256 != "" {
-		task.Status.Artifacts = &v1alpha1.AgentTaskArtifacts{
-			PatchSHA256: sbStatus.PatchSHA256,
-			MetaSHA256:  sbStatus.MetaSHA256,
+	if sbStatus.PatchSHA256 != "" || sbStatus.MetaSHA256 != "" || sbStatus.CheckpointSHA256 != "" {
+		existing := task.Status.Artifacts
+		if existing == nil {
+			existing = &v1alpha1.AgentTaskArtifacts{}
+		}
+		if sbStatus.PatchSHA256 != "" {
+			existing.PatchSHA256 = sbStatus.PatchSHA256
+		}
+		if sbStatus.MetaSHA256 != "" {
+			existing.MetaSHA256 = sbStatus.MetaSHA256
+		}
+		if sbStatus.CheckpointSHA256 != "" {
+			existing.CheckpointSHA256 = sbStatus.CheckpointSHA256
+		}
+		task.Status.Artifacts = existing
+	}
+}
+
+func (r *AgentTaskReconciler) reconcileInterrupt(ctx context.Context, task *v1alpha1.AgentTask, provider pkgsandbox.SandboxProvider) (bool, ctrl.Result, error) {
+	if task.Spec.Interrupt == v1alpha1.AgentTaskInterruptTerminate {
+		if provider != nil {
+			if interrupter, ok := provider.(pkgsandbox.SandboxInterrupter); ok {
+				if err := interrupter.ReleaseInterruptHold(ctx, task); err != nil {
+					return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+				}
+			}
+			if err := provider.Teardown(ctx, task); err != nil {
+				return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+			}
+		}
+		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		oldPhase := task.Status.Phase
+		now := metav1.Now()
+		task.Status.Phase = v1alpha1.AgentTaskPhaseFailed
+		task.Status.TerminationReason = "Terminated"
+		task.Status.Message = "Task terminated by spec.interrupt"
+		if task.Status.CompletionTime == nil {
+			task.Status.CompletionTime = &now
+		}
+		if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+			if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+				return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+			}
+		}
+		if err := r.Status().Patch(ctx, task, patch); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		r.recordEvent(task, corev1.EventTypeWarning, "TaskTerminated", task.Status.Message)
+		r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+		_ = r.cleanupTaskSecrets(ctx, task)
+		if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+			if err := r.revokeToken(ctx, task, "task terminated"); err != nil {
+				return true, ctrl.Result{}, err
+			}
+		}
+		ttlRes, ttlErr := r.reconcileTerminalTTL(ctx, task)
+		return true, ttlRes, ttlErr
+	}
+
+	// AgentTaskInterruptCheckpoint
+	var sbStatus *pkgsandbox.SandboxStatus
+	if provider != nil {
+		var err error
+		sbStatus, err = provider.Status(ctx, task)
+		if err != nil {
+			return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
 		}
 	}
+
+	// Container has terminated (or exited with termination log): harvest status before releasing hold.
+	if sbStatus != nil && (sbStatus.Phase == "Succeeded" || sbStatus.Phase == "Failed" || sbStatus.ExitCode != nil) {
+		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		oldPhase := task.Status.Phase
+		applySandboxStatus(task, sbStatus)
+		now := metav1.Now()
+		if task.Status.CompletionTime == nil {
+			task.Status.CompletionTime = &now
+		}
+		if sbStatus.Phase == "Succeeded" && !sbStatus.Interrupted && sbStatus.PatchSHA256 != "" {
+			task.Status.Phase = v1alpha1.AgentTaskPhaseCompleted
+			task.Status.Message = "Agent task completed successfully"
+		} else {
+			task.Status.Phase = v1alpha1.AgentTaskPhaseCheckpointed
+			if sbStatus.CheckpointSHA256 != "" {
+				task.Status.Message = "Sandbox checkpointed on spec.interrupt"
+			} else {
+				task.Status.Message = "Sandbox interrupted without checkpoint artifact"
+			}
+		}
+		if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+			if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+				return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+			}
+		}
+		if err := r.Status().Patch(ctx, task, patch); err != nil {
+			return true, ctrl.Result{}, err
+		}
+		if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted {
+			r.recordEvent(task, corev1.EventTypeNormal, "TaskCompleted", task.Status.Message)
+		} else {
+			r.recordEvent(task, corev1.EventTypeNormal, "TaskCheckpointed", task.Status.Message)
+		}
+		r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+		if provider != nil {
+			if interrupter, ok := provider.(pkgsandbox.SandboxInterrupter); ok {
+				if err := interrupter.ReleaseInterruptHold(ctx, task); err != nil {
+					return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
+				}
+			}
+			_ = provider.Teardown(ctx, task)
+		}
+		_ = r.cleanupTaskSecrets(ctx, task)
+		if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+			if err := r.revokeToken(ctx, task, "task checkpointed"); err != nil {
+				return true, ctrl.Result{}, err
+			}
+		}
+		ttlRes, ttlErr := r.reconcileTerminalTTL(ctx, task)
+		return true, ttlRes, ttlErr
+	}
+
+	// Active sandbox exists: attach checkpoint hold + SIGTERM with 30s grace, transition to Pausing, and poll quickly.
+	if sbStatus != nil && (sbStatus.PodName != "" || sbStatus.ClaimName != "") &&
+		sbStatus.Phase != "" && sbStatus.Phase != "NotFound" &&
+		!strings.Contains(strings.ToLower(sbStatus.Message), "not found") {
+		if provider != nil {
+			if interrupter, ok := provider.(pkgsandbox.SandboxInterrupter); ok {
+				if err := interrupter.Interrupt(ctx, task, v1alpha1.AgentTaskInterruptCheckpoint); err != nil {
+					return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
+				}
+			} else {
+				if err := provider.Teardown(ctx, task); err != nil {
+					return true, ctrl.Result{RequeueAfter: 2 * time.Second}, err
+				}
+			}
+		}
+		if task.Status.Phase != v1alpha1.AgentTaskPhasePausing {
+			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			oldPhase := task.Status.Phase
+			task.Status.Phase = v1alpha1.AgentTaskPhasePausing
+			task.Status.Message = "Checkpointing sandbox on spec.interrupt"
+			if err := r.Status().Patch(ctx, task, patch); err != nil {
+				return true, ctrl.Result{}, err
+			}
+			r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+		}
+		return true, ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
+	// Sandbox was never created or is already gone: finalize as Checkpointed immediately.
+	if provider != nil {
+		_ = provider.Teardown(ctx, task)
+	}
+	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	oldPhase := task.Status.Phase
+	now := metav1.Now()
+	task.Status.Phase = v1alpha1.AgentTaskPhaseCheckpointed
+	task.Status.Message = "Sandbox interrupted before execution or already absent"
+	if task.Status.CompletionTime == nil {
+		task.Status.CompletionTime = &now
+	}
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal || (task.Spec.Preview != nil && task.Spec.Preview.Enabled) {
+		if err := r.setLinkedPreviewEnvironmentHibernated(ctx, task, true); err != nil {
+			return true, ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+	}
+	if err := r.Status().Patch(ctx, task, patch); err != nil {
+		return true, ctrl.Result{}, err
+	}
+	r.recordEvent(task, corev1.EventTypeNormal, "TaskCheckpointed", task.Status.Message)
+	r.notifyPhaseChange(ctx, task, oldPhase, task.Status.Phase)
+	_ = r.cleanupTaskSecrets(ctx, task)
+	if task.Spec.OrchestrationMode != v1alpha1.AgentTaskOrchestrationModeExternal {
+		if err := r.revokeToken(ctx, task, "task checkpointed"); err != nil {
+			return true, ctrl.Result{}, err
+		}
+	}
+	ttlRes, ttlErr := r.reconcileTerminalTTL(ctx, task)
+	return true, ttlRes, ttlErr
 }
 
 func (r *AgentTaskReconciler) handleTerminalSandboxPhase(ctx context.Context, task *v1alpha1.AgentTask, sbStatus *pkgsandbox.SandboxStatus) (bool, ctrl.Result, error) {
@@ -1124,7 +1316,7 @@ func (r *AgentTaskReconciler) checkNamespaceAgentTaskQuota(ctx context.Context, 
 			continue
 		}
 		switch item.Status.Phase {
-		case v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed:
+		case v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed, v1alpha1.AgentTaskPhaseCheckpointed:
 			continue
 		case "", v1alpha1.AgentTaskPhasePending:
 			pendingTasks = append(pendingTasks, item)

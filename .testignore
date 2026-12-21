@@ -52,6 +52,7 @@ internal/routing/noop.go
 internal/testing/noop.go
 
 # --- Embed / generated / platform-specific ---
+internal/agentrunner/exec_other.go
 internal/server/dashboard/embed.go
 internal/cli/process_windows.go
 internal/proxy/pages.go
