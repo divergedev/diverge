@@ -917,6 +917,9 @@ func BuildSandboxClaimSpec(task *v1alpha1.AgentTask) map[string]interface{} {
 	if rc := resolvedRuntimeClass(task); rc != "" {
 		podSpec["runtimeClassName"] = rc
 	}
+	if pc := strings.TrimSpace(task.Spec.Sandbox.PriorityClassName); pc != "" {
+		podSpec["priorityClassName"] = pc
+	}
 	if len(task.Spec.Sandbox.ImagePullSecrets) > 0 {
 		pullSecrets := make([]interface{}, 0, len(task.Spec.Sandbox.ImagePullSecrets))
 		for _, ips := range task.Spec.Sandbox.ImagePullSecrets {

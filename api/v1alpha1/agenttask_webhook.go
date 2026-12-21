@@ -250,6 +250,9 @@ func ValidateAgentTask(task *AgentTask) field.ErrorList {
 		if strings.TrimSpace(task.Spec.Sandbox.RuntimeClassName) != "" {
 			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("runtimeClassName"), task.Spec.Sandbox.RuntimeClassName, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
 		}
+		if strings.TrimSpace(task.Spec.Sandbox.PriorityClassName) != "" {
+			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("priorityClassName"), task.Spec.Sandbox.PriorityClassName, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
+		}
 		if len(task.Spec.Sandbox.NodeSelector) > 0 {
 			allErrs = append(allErrs, field.Invalid(sandboxPath.Child("nodeSelector"), task.Spec.Sandbox.NodeSelector, "must be configured on the referenced SandboxTemplate when poolRef or templateRef is set"))
 		}

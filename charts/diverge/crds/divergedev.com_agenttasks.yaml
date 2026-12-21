@@ -446,6 +446,10 @@ spec:
                       PreviewNamespace selects the namespace hosting linked preview Environment pods for preview-verify NetworkPolicies.
                       Defaults to the AgentTask namespace when empty.
                     type: string
+                  priorityClassName:
+                    description: PriorityClassName specifies the Kubernetes PriorityClass
+                      for the sandbox pod.
+                    type: string
                   provider:
                     default: agent-sandbox
                     description: Provider defines the sandbox provider kind. Defaults

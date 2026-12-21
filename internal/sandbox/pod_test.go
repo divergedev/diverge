@@ -637,3 +637,37 @@ func TestPodSandboxProvider_SecretRefPullSecretsPodLabelsAndFastFail(t *testing.
 	assert.Equal(t, "Failed", st.Phase)
 	assert.Equal(t, "CreateContainerConfigError", st.TerminationReason)
 }
+
+func TestPodSandboxProvider_PriorityClassName(t *testing.T) {
+	ctx := context.Background()
+	scheme := buildPodTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	p := NewPodSandboxProvider(c, nil, scheme)
+
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-p0", Namespace: "default"},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective: "priority test",
+			Sandbox:   v1alpha1.AgentTaskSandbox{PriorityClassName: "  sandbox-p0  "},
+		},
+	}
+	_, err := p.Provision(ctx, task)
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: SandboxPodName(task.Name)}, pod))
+	assert.Equal(t, "sandbox-p0", pod.Spec.PriorityClassName)
+
+	taskEmpty := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-default-prio", Namespace: "default"},
+		Spec: v1alpha1.AgentTaskSpec{
+			Objective: "default priority test",
+		},
+	}
+	_, err = p.Provision(ctx, taskEmpty)
+	require.NoError(t, err)
+
+	podEmpty := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: SandboxPodName(taskEmpty.Name)}, podEmpty))
+	assert.Empty(t, podEmpty.Spec.PriorityClassName)
+}

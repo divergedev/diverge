@@ -255,6 +255,10 @@ type AgentTaskSandbox struct {
 	// PodLabels defines optional additional labels propagated to provisioned sandbox pods and claims.
 	// +optional
 	PodLabels map[string]string `json:"podLabels,omitempty"`
+
+	// PriorityClassName specifies the Kubernetes PriorityClass for the sandbox pod.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
 }
 
 // AgentTaskSpec defines the desired execution state of an AgentTask.

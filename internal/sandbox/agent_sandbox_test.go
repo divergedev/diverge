@@ -478,6 +478,7 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 			Sandbox: v1alpha1.AgentTaskSandbox{
 				Image:              "ghcr.io/divergedev/converge-builder:v0.5.0",
 				RuntimeClassName:   "gvisor",
+				PriorityClassName:  "  sandbox-p0  ",
 				NodeSelector:       map[string]string{"example.com/pool": "sandbox"},
 				SecretRef:          "run-secret-123",
 				ImagePullSecrets:   []corev1.LocalObjectReference{{Name: "registry-pull"}},
@@ -500,6 +501,7 @@ func TestBuildSandboxClaimSpec_InlineExternalHardening(t *testing.T) {
 	assert.Equal(t, int64(10001), secCtx["runAsGroup"])
 	assert.Equal(t, int64(10001), secCtx["fsGroup"])
 	assert.Equal(t, "gvisor", podSpec["runtimeClassName"])
+	assert.Equal(t, "sandbox-p0", podSpec["priorityClassName"])
 	assert.Equal(t, map[string]interface{}{"example.com/pool": "sandbox"}, podSpec["nodeSelector"])
 	assert.Equal(t, []interface{}{map[string]interface{}{"name": "registry-pull"}}, podSpec["imagePullSecrets"])
 	assert.Len(t, podSpec["tolerations"].([]interface{}), 1)

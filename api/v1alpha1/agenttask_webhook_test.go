@@ -375,6 +375,41 @@ func TestValidateAgentTask(t *testing.T) {
 			wantErrs: 0,
 		},
 		{
+			name: "poolRef rejects priorityClassName override",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pool-priority-conflict",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Run p0 task in warm pool",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						PoolRef:           "factory-sandbox-go",
+						PriorityClassName: "sandbox-p0",
+					},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "inline sandbox allows priorityClassName",
+			task: &AgentTask{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "inline-priority-ok",
+					Namespace: "factory-sandboxes",
+				},
+				Spec: AgentTaskSpec{
+					Objective:  "Run p0 inline task",
+					Repository: AgentTaskRepository{URL: "https://github.com/org/repo"},
+					Sandbox: AgentTaskSandbox{
+						PriorityClassName: "sandbox-p0",
+					},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
 			name: "valid networkProfile, allowedEgressCIDRs, and secretEnv",
 			task: &AgentTask{
 				ObjectMeta: metav1.ObjectMeta{
