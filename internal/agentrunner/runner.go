@@ -88,6 +88,7 @@ type Config struct {
 	CodemodOnly         bool
 	EgressURL           string
 	EgressToken         string
+	ProgressSinkURL     string
 	TerminationLog      string
 	VerifyCommand       string
 	Guidance            string
@@ -283,6 +284,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	if egressToken == "" {
 		egressToken = resolveEnvOrSecretFile(getenv, secretsDir, "CONVERGE_EGRESS_TOKEN", "CONVERGE_EGRESS_TOKEN")
 	}
+	progressSinkURL := firstNonEmpty(getenv("DIVERGE_PROGRESS_SINK_URL"), getenv("CONVERGE_PROGRESS_SINK_URL"))
 
 	tokensPerIteration := DefaultTokensPerIteration
 	if rawTokens := strings.TrimSpace(getenv("DIVERGE_TOKENS_PER_ITERATION")); rawTokens != "" {
@@ -336,6 +338,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		CodemodOnly:         codemodOnly,
 		EgressURL:           egressURL,
 		EgressToken:         egressToken,
+		ProgressSinkURL:     progressSinkURL,
 		TerminationLog:      terminationLog,
 		VerifyCommand:       strings.TrimSpace(getenv("DIVERGE_VERIFY_CMD")),
 		Guidance:            strings.TrimSpace(getenv("DIVERGE_GUIDANCE")),
@@ -1004,6 +1007,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 
 	for iter := 1; iter <= maxIter; iter++ {
 		r.logf("starting iteration %d/%d", iter, maxIter)
+		r.emitProgress(ctx, progressEvent{
+			EventType: "turn_started",
+			Turn:      iter,
+		})
 
 		failedResult := func() *RunResult {
 			return &RunResult{
@@ -1092,6 +1099,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				out, err := exec.Run(ctx, r.Config.WorkspaceDir, agentEnv, argv[0], argv[1:]...)
 				if u, parseErr := ParseStreamJSONUsage(strings.NewReader(out)); parseErr == nil {
 					totalUsage.Add(u)
+					if u.InputTokens > 0 || u.OutputTokens > 0 {
+						r.emitProgress(ctx, progressEvent{
+							EventType:      "budget_update",
+							Turn:           iter,
+							InputTokens:    u.InputTokens,
+							OutputTokens:   u.OutputTokens,
+							CacheReadRatio: computeCacheReadRatio(u),
+						})
+					}
 				}
 				if err != nil {
 					runErr := fmt.Errorf("agent driver %s failed on iteration %d: %w", r.Config.AgentDriver, iter, err)
@@ -1111,6 +1127,16 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 		}
 
+		if r.Config.ProgressSinkURL != "" && r.Config.EgressToken != "" {
+			if statusOut, statusErr := exec.Run(ctx, r.Config.WorkspaceDir, nil, "git", "status", "--porcelain"); statusErr == nil {
+				r.emitProgress(ctx, progressEvent{
+					EventType:         "files_touched",
+					Turn:              iter,
+					FilesTouchedCount: countPorcelainLines(statusOut),
+				})
+			}
+		}
+
 		if err := r.CheckPreviewHealth(ctx); err != nil {
 			lastFailure = err.Error()
 			r.logf("iteration %d preview health check failed: %v", iter, err)
@@ -1126,7 +1152,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			if pushNone {
 				verifyEnv = append(verifyEnv, noPushSanitizedEnv()...)
 			}
-			if verifyOut, err := exec.Run(ctx, r.Config.WorkspaceDir, verifyEnv, "sh", "-c", r.Config.VerifyCommand); err != nil {
+			verifyOut, err := exec.Run(ctx, r.Config.WorkspaceDir, verifyEnv, "sh", "-c", r.Config.VerifyCommand)
+			exitCode := extractExitCode(err)
+			r.emitProgress(ctx, progressEvent{
+				EventType:    "test_completed",
+				Turn:         iter,
+				CommandClass: classifyVerifyCommand(r.Config.VerifyCommand),
+				ExitCode:     &exitCode,
+			})
+			if err != nil {
 				lastFailure = strings.TrimSpace(verifyOut)
 				if lastFailure == "" {
 					lastFailure = err.Error()

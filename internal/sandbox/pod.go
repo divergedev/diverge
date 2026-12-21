@@ -248,6 +248,7 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			RestartPolicy:                corev1.RestartPolicyNever,
 			ActiveDeadlineSeconds:        ptr(timeoutSec),
 			RuntimeClassName:             runtimeClassName,
+			PriorityClassName:            strings.TrimSpace(task.Spec.Sandbox.PriorityClassName),
 			ImagePullSecrets:             pullSecrets,
 			NodeSelector:                 task.Spec.Sandbox.NodeSelector,
 			Tolerations:                  task.Spec.Sandbox.Tolerations,
