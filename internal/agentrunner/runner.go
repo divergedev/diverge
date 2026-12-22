@@ -1801,7 +1801,22 @@ func captureBoundedCheckpointDiff(ctx context.Context, cmdExec CommandExecutor, 
 		return nil, false, fmt.Errorf("start git diff: %w", err)
 	}
 
+	readDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-diffCtx.Done():
+			_ = stdout.Close()
+			cleanupCommandProcessGroup(cmd)
+		case <-readDone:
+		}
+	}()
+
 	patchBytes, readErr := io.ReadAll(io.LimitReader(stdout, int64(maxBytes)+1))
+	close(readDone)
+	<-watchDone
+
 	overflow := len(patchBytes) > maxBytes
 	if overflow {
 		diffCancel()
@@ -1814,6 +1829,7 @@ func captureBoundedCheckpointDiff(ctx context.Context, cmdExec CommandExecutor, 
 	waitErr := cmd.Wait()
 	if diffCtx.Err() != nil {
 		cleanupCommandProcessGroup(cmd)
+		return nil, false, fmt.Errorf("git diff canceled: %w", diffCtx.Err())
 	}
 	if readErr != nil {
 		return nil, false, fmt.Errorf("read git diff: %w", readErr)
