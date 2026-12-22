@@ -104,6 +104,9 @@ type Config struct {
 	RunID               string
 	TokensPerIteration  int64
 	CostPerIterationUSD float64
+	// LogTranscript prints the driver's output of every iteration, not only of a
+	// failed one, with the run's own credentials redacted.
+	LogTranscript bool
 }
 
 // TerminationRecord is written as compact JSON to /dev/termination-log (or Config.TerminationLog)
@@ -359,6 +362,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		RunID:               firstNonEmpty(getenv("DIVERGE_RUN_ID"), getenv("CONVERGE_RUN_ID")),
 		TokensPerIteration:  tokensPerIteration,
 		CostPerIterationUSD: costPerIterationUSD,
+		LogTranscript:       strings.EqualFold(strings.TrimSpace(getenv("DIVERGE_LOG_TRANSCRIPT")), "true"),
 	}, nil
 }
 
@@ -493,6 +497,41 @@ func (r *Runner) ResolveToken() (string, error) {
 		return "", fmt.Errorf("capability token file %s is empty", r.Config.TokenFile)
 	}
 	return token, nil
+}
+
+// logTranscript writes a driver's output line by line, so that a log collector
+// keeps each stream-json event as one entry.
+func (r *Runner) logTranscript(out string) {
+	if !r.Config.LogTranscript {
+		return
+	}
+	secrets := r.transcriptSecrets()
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		for _, secret := range secrets {
+			line = redactSecret(line, secret)
+		}
+		r.logf("%s", line)
+	}
+}
+
+// transcriptSecrets returns the run's credentials as they can appear in a
+// transcript: verbatim, and with the "&" of a signed URL escaped by a JSON encoder.
+func (r *Runner) transcriptSecrets() []string {
+	taskToken, _ := r.ResolveToken() // A run without a task token has none to redact.
+	var secrets []string
+	for _, secret := range []string{
+		taskToken, r.Config.EgressToken, r.Config.SCMToken, r.Config.GitHubToken, r.Config.GitLabToken,
+		r.Config.TarballURL, r.Config.UploadPatchURL, r.Config.UploadMetaURL, r.Config.UploadCheckpointURL,
+	} {
+		secrets = append(secrets, secret)
+		if escaped := strings.ReplaceAll(secret, "&", `\u0026`); escaped != secret {
+			secrets = append(secrets, escaped)
+		}
+	}
+	return secrets
 }
 
 // ReportUsage reports token and cost consumption for an iteration to the Diverge metering endpoint.
@@ -1133,6 +1172,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 							CacheReadRatio: computeCacheReadRatio(u),
 						})
 					}
+				}
+				// A failure already carries the output in its error.
+				if err == nil || ctx.Err() != nil {
+					r.logTranscript(out)
 				}
 				if err != nil {
 					if ctx.Err() != nil {
