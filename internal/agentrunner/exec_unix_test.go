@@ -7,9 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,28 +27,20 @@ func TestConfigureCommandProcessGroup(t *testing.T) {
 }
 
 func TestOSCommandExecutor_KillsSigtermIgnoringDescendantsOnCancel(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	tickFile := filepath.Join(t.TempDir(), "ticks.log")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := OSCommandExecutor{}.Run(ctx, "", nil, "sh", "-c", "sh -c 'trap \"\" TERM; sleep 60' & echo $! > "+pidFile+"; wait")
+		script := "sh -c 'trap \"\" TERM; while :; do echo tick >> " + tickFile + "; sleep 0.02; done' & wait"
+		_, err := OSCommandExecutor{}.Run(ctx, "", nil, "sh", "-c", script)
 		done <- err
 	}()
 
-	var childPID int
 	require.Eventually(t, func() bool {
-		b, err := os.ReadFile(pidFile)
-		if err != nil {
-			return false
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || pid <= 0 {
-			return false
-		}
-		childPID = pid
-		return true
+		info, err := os.Stat(tickFile)
+		return err == nil && info.Size() > 0
 	}, 3*time.Second, 20*time.Millisecond)
 
 	cancel()
@@ -62,5 +51,13 @@ func TestOSCommandExecutor_KillsSigtermIgnoringDescendantsOnCancel(t *testing.T)
 		t.Fatal("command did not exit after cancel")
 	}
 
-	assert.ErrorIs(t, syscall.Kill(childPID, 0), syscall.ESRCH, "SIGTERM-ignoring descendant must be stopped before Run returns")
+	// Verify the SIGTERM-ignoring descendant can no longer execute even if an init
+	// process has not reaped a stopped zombie yet.
+	infoAfter, err := os.Stat(tickFile)
+	require.NoError(t, err)
+	sizeAfter := infoAfter.Size()
+	time.Sleep(150 * time.Millisecond)
+	infoLater, err := os.Stat(tickFile)
+	require.NoError(t, err)
+	assert.Equal(t, sizeAfter, infoLater.Size(), "SIGTERM-ignoring descendant continued executing after Run returned")
 }

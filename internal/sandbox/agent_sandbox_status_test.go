@@ -35,6 +35,7 @@ func TestAgentSandboxProvider_StatusConditionsAndPodDetails(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
 
 	task := &v1alpha1.AgentTask{
 		ObjectMeta: metav1.ObjectMeta{

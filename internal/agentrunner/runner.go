@@ -1709,34 +1709,31 @@ func (r *Runner) handleInterrupt(exec CommandExecutor, iter int) (*RunResult, er
 				if baseRef == "" {
 					baseRef = "HEAD"
 				}
-				patchOut, err := exec.Run(chkCtx, r.Config.WorkspaceDir, nil, "git", "diff", "--binary", baseRef)
+				patchBytes, overflow, err := captureBoundedCheckpointDiff(chkCtx, exec, r.Config.WorkspaceDir, baseRef, maxCheckpointPatchBytes)
 				if err != nil {
 					chkErrMsg = fmt.Sprintf("checkpoint git diff: %v", err)
+				} else if overflow {
+					chkErrMsg = fmt.Sprintf("checkpoint patch exceeds %d bytes", maxCheckpointPatchBytes)
 				} else {
-					patchBytes := []byte(patchOut)
-					if len(patchBytes) > maxCheckpointPatchBytes {
-						chkErrMsg = fmt.Sprintf("checkpoint patch exceeds %d bytes (%d)", maxCheckpointPatchBytes, len(patchBytes))
-					} else {
-						diffBytes = len(patchBytes)
-						sum := sha256.Sum256(patchBytes)
-						sha := hex.EncodeToString(sum[:])
+					diffBytes = len(patchBytes)
+					sum := sha256.Sum256(patchBytes)
+					sha := hex.EncodeToString(sum[:])
 
-						outDir := r.Config.OutDir
-						if outDir == "" {
-							outDir = DefaultOutDir
-						}
-						if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
-							_ = os.WriteFile(filepath.Join(outDir, "wip.patch"), patchBytes, 0600)
-						}
-						if putErr := r.putSignedURL(chkCtx, chkURL, "text/x-diff", patchBytes); putErr != nil {
-							chkErrMsg = fmt.Sprintf("upload wip.patch: %v", putErr)
-						} else {
-							checkpointSHA = sha
-							r.emitProgress(chkCtx, progressEvent{
-								EventType: "checkpoint_uploaded",
-								Turn:      iter,
-							})
-						}
+					outDir := r.Config.OutDir
+					if outDir == "" {
+						outDir = DefaultOutDir
+					}
+					if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
+						_ = os.WriteFile(filepath.Join(outDir, "wip.patch"), patchBytes, 0600)
+					}
+					if putErr := r.putSignedURL(chkCtx, chkURL, "text/x-diff", patchBytes); putErr != nil {
+						chkErrMsg = fmt.Sprintf("upload wip.patch: %v", putErr)
+					} else {
+						checkpointSHA = sha
+						r.emitProgress(chkCtx, progressEvent{
+							EventType: "checkpoint_uploaded",
+							Turn:      iter,
+						})
 					}
 				}
 			}
@@ -1757,6 +1754,74 @@ func (r *Runner) handleInterrupt(exec CommandExecutor, iter int) (*RunResult, er
 		Iterations:       iter,
 		WorkingBranch:    r.Config.WorkingBranch,
 	}, ErrInterrupted
+}
+
+type boundedDiscardBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedDiscardBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) <= rem {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func captureBoundedCheckpointDiff(ctx context.Context, cmdExec CommandExecutor, dir, baseRef string, maxBytes int) ([]byte, bool, error) {
+	if _, isOS := cmdExec.(OSCommandExecutor); !isOS {
+		out, err := cmdExec.Run(ctx, dir, nil, "git", "diff", "--binary", baseRef)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(out) > maxBytes {
+			return nil, true, nil
+		}
+		return []byte(out), false, nil
+	}
+
+	diffCtx, diffCancel := context.WithCancel(ctx)
+	defer diffCancel()
+
+	cmd := exec.CommandContext(diffCtx, "git", "diff", "--binary", baseRef)
+	configureCommandProcessGroup(cmd)
+	cmd.Dir = dir
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderr := &boundedDiscardBuffer{max: 64 * 1024}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, false, fmt.Errorf("start git diff: %w", err)
+	}
+
+	patchBytes, readErr := io.ReadAll(io.LimitReader(stdout, int64(maxBytes)+1))
+	overflow := len(patchBytes) > maxBytes
+	if overflow {
+		diffCancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		cleanupCommandProcessGroup(cmd)
+		return nil, true, nil
+	}
+
+	waitErr := cmd.Wait()
+	if diffCtx.Err() != nil {
+		cleanupCommandProcessGroup(cmd)
+	}
+	if readErr != nil {
+		return nil, false, fmt.Errorf("read git diff: %w", readErr)
+	}
+	if waitErr != nil {
+		return nil, false, fmt.Errorf("git diff failed: %w (stderr: %s)", waitErr, strings.TrimSpace(stderr.buf.String()))
+	}
+	return patchBytes, false, nil
 }
 
 func (r *Runner) writeTerminationRecord(rec TerminationRecord) {

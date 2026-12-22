@@ -306,7 +306,10 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			out.StartedAt = &t
 		}
 	}
-	pod := p.resolveBackingPod(ctx, task, podName)
+	pod, lookupErr := p.resolveBackingPodStrict(ctx, task, podName)
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	if task != nil && task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone && rawPhase == "Succeeded" {
 		lookupName := strings.TrimSpace(podName)
 		if pod != nil && pod.Name != "" {

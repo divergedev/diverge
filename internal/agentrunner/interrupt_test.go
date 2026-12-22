@@ -215,3 +215,59 @@ func TestHandleInterrupt_UploadsWIPPatchAndWritesTerminationLog(t *testing.T) {
 	assert.True(t, runRec.Interrupted)
 	assert.Equal(t, runWantSHA, runRec.CheckpointSHA256)
 }
+
+func TestHandleInterrupt_OversizedDiffAbortsBoundedWithoutUpload(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, exec.Command("git", "init", ws).Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.email", "test@example.com").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.name", "Test").Run())
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, exec.Command("git", "-C", ws, "add", ".").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "commit", "-m", "init").Run())
+
+	// Create a >10 MiB untracked text file so git diff --binary exceeds maxCheckpointPatchBytes.
+	big := bytes.Repeat([]byte("a"), maxCheckpointPatchBytes+1024)
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "big.txt"), big, 0644))
+
+	uploaded := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wip.patch" && r.Method == http.MethodPut {
+			uploaded = true
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	termLog := filepath.Join(t.TempDir(), "term.json")
+	outDir := t.TempDir()
+	r := NewRunner(&Config{
+		TaskName:            "task-oversized",
+		Objective:           "cap diff",
+		OrchestrationMode:   "external",
+		PushMode:            "none",
+		WorkspaceDir:        ws,
+		OutDir:              outDir,
+		UploadCheckpointURL: srv.URL + "/wip.patch",
+		TerminationLog:      termLog,
+	})
+	r.HTTPClient = srv.Client()
+
+	res, err := r.handleInterrupt(OSCommandExecutor{}, 1)
+	assert.ErrorIs(t, err, ErrInterrupted)
+	require.NotNil(t, res)
+	assert.True(t, res.Interrupted)
+	assert.Empty(t, res.CheckpointSHA256)
+	assert.False(t, uploaded, "oversized checkpoint must not be uploaded")
+
+	_, statErr := os.Stat(filepath.Join(outDir, "wip.patch"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+	rawTerm, readErr := os.ReadFile(termLog)
+	require.NoError(t, readErr)
+	var rec TerminationRecord
+	require.NoError(t, json.Unmarshal(rawTerm, &rec))
+	assert.Equal(t, 143, rec.ExitCode)
+	assert.True(t, rec.Interrupted)
+	assert.Empty(t, rec.CheckpointSHA256)
+	assert.Contains(t, rec.Error, "exceeds")
+}

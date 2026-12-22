@@ -124,9 +124,14 @@ func TestInterruptPodWithCheckpointHold_UnscheduledPendingDeletesDirectly(t *tes
 	require.NoError(t, corev1.AddToScheme(scheme))
 
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "unsched-pod", Namespace: "sandboxes"},
-		Spec:       corev1.PodSpec{NodeName: ""},
-		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "unsched-pod",
+			Namespace:       "sandboxes",
+			UID:             "uid-unsched-1",
+			ResourceVersion: "42",
+		},
+		Spec:   corev1.PodSpec{NodeName: ""},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
 
@@ -134,6 +139,40 @@ func TestInterruptPodWithCheckpointHold_UnscheduledPendingDeletesDirectly(t *tes
 	got := &corev1.Pod{}
 	err := c.Get(ctx, client.ObjectKey{Namespace: "sandboxes", Name: "unsched-pod"}, got)
 	assert.True(t, err != nil, "unscheduled Pending pod should be deleted without checkpoint finalizer hold")
+}
+
+func TestAgentSandboxProvider_StatusPropagatesBackingPodLookupError(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	boom := errors.New("pod list unavailable")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			// Return an existing SandboxClaim with empty podName so Status falls through to List.
+			if u, ok := obj.(interface{ SetUnstructuredContent(map[string]any) }); ok {
+				u.SetUnstructuredContent(map[string]any{
+					"apiVersion": "agents.x-k8s.io/v1alpha1",
+					"kind":       "SandboxClaim",
+					"metadata":   map[string]any{"name": "sb-claim-task-status-err", "namespace": "sandboxes"},
+					"status":     map[string]any{},
+				})
+				return nil
+			}
+			return boom
+		},
+		List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+			return boom
+		},
+	}).Build()
+
+	prov := NewAgentSandboxProvider(c, nil, scheme)
+	task := &v1alpha1.AgentTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-status-err", Namespace: "sandboxes"},
+	}
+	_, err := prov.Status(ctx, task)
+	require.ErrorIs(t, err, boom)
 }
 
 func TestAgentSandboxProvider_InterruptAndReleaseHoldPropagateLookupErrors(t *testing.T) {

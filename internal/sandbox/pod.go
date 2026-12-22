@@ -513,7 +513,20 @@ func interruptPodWithCheckpointHold(ctx context.Context, c client.Client, pod *c
 		return nil
 	}
 	if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
-		if err := c.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+		var opts []client.DeleteOption
+		if pod.UID != "" || pod.ResourceVersion != "" {
+			pre := client.Preconditions{}
+			if pod.UID != "" {
+				uid := pod.UID
+				pre.UID = &uid
+			}
+			if pod.ResourceVersion != "" {
+				rv := pod.ResourceVersion
+				pre.ResourceVersion = &rv
+			}
+			opts = append(opts, pre)
+		}
+		if err := c.Delete(ctx, pod, opts...); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete unscheduled sandbox pod %s for checkpoint: %w", pod.Name, err)
 		}
 		return nil
