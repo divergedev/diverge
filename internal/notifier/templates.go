@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"bytes"
+	"net/url"
 	"regexp"
 	"strings"
 	"text/template"
@@ -62,11 +63,69 @@ func shellArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func setRawQueryParam(rawQuery, key, value string) string {
+	var parts []string
+	if rawQuery != "" {
+		for _, part := range strings.Split(rawQuery, "&") {
+			if part == "" {
+				continue
+			}
+			k := part
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				k = part[:eq]
+			}
+			if decoded, err := url.QueryUnescape(k); err == nil && decoded == key {
+				continue
+			}
+			if k == key {
+				continue
+			}
+			parts = append(parts, part)
+		}
+	}
+	parts = append(parts, url.QueryEscape(key)+"="+url.QueryEscape(value))
+	return strings.Join(parts, "&")
+}
+
+func buildDivergeEnvLink(rawURL, headerValue, fallbackName string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	envVal := strings.TrimSpace(headerValue)
+	if envVal == "" {
+		envVal = fallbackName
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
+	}
+	if envVal != "" {
+		parsed.RawQuery = setRawQueryParam(parsed.RawQuery, "_diverge_env", envVal)
+	}
+	return parsed.String()
+}
+
+func buildDivergeExitLink(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
+	}
+	parsed.RawQuery = setRawQueryParam(parsed.RawQuery, "_diverge_env", "clear")
+	return parsed.String()
+}
+
 var funcMap = template.FuncMap{
 	"sanitize":               sanitizeMarkdown,
 	"shellEscape":            shellEscape,
 	"shellDoubleQuoteEscape": shellDoubleQuoteEscape,
 	"shellArg":               shellArg,
+	"magicLink":              buildDivergeEnvLink,
+	"exitLink":               buildDivergeExitLink,
 }
 
 var (
@@ -97,7 +156,9 @@ const readyTmplStr = `## 🟢 Diverge Preview Environment — Ready!
 | Field | Value |
 |-------|-------|
 | **Status** | ✅ Running |
-| **URL** | [🔗 Open Preview]({{.URL}}){{if .BaseURL}} • [✨ 1-Click Magic Link]({{.BaseURL}}?_diverge_env={{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}) ([Exit Preview]({{.BaseURL}}?_diverge_env=clear)){{else if .URL}} • [✨ 1-Click Magic Link]({{.URL}}?_diverge_env={{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}) ([Exit Preview]({{.URL}}?_diverge_env=clear)){{end}} |
+{{- if .URL}}
+| **URL** | [🔗 Open Preview]({{.URL}}){{if .BaseURL}} • [✨ 1-Click Magic Link]({{magicLink .BaseURL .HeaderValue .Name}}) ([Exit Preview]({{exitLink .BaseURL}})){{else if .URL}} • [✨ 1-Click Magic Link]({{magicLink .URL .HeaderValue .Name}}) ([Exit Preview]({{exitLink .URL}})){{end}} |
+{{- end}}
 | **Environment** | ` + "`{{.Name | sanitize}}`" + ` |
 | **Branch** | ` + "`{{.Branch | sanitize}}`" + ` |
 | **Deploy Mode** | {{.Mode | sanitize}} ({{.NumServices}} services deployed) |
@@ -125,7 +186,7 @@ const readyTmplStr = `## 🟢 Diverge Preview Environment — Ready!
 diverge verify {{.Name | shellArg}} --compare-baseline
 diverge open {{.Name | shellArg}} --magic
 ` + "```\n" + `
-> 💡 **Tip:** Open via 1-click [Magic Link]({{.BaseURL}}?_diverge_env={{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}) ([Exit Preview]({{.BaseURL}}?_diverge_env=clear)), use the Diverge browser extension, or add the header ` + "`{{.HeaderKey | sanitize}}: {{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}`" + ` to route traffic to this preview.
+> 💡 **Tip:** Open via 1-click [Magic Link]({{magicLink .BaseURL .HeaderValue .Name}}) ([Exit Preview]({{exitLink .BaseURL}})), use the Diverge browser extension, or add the header ` + "`{{.HeaderKey | sanitize}}: {{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}`" + ` to route traffic to this preview.
 {{end}}
 ---
 _Powered by [Diverge](https://github.com/divergedev/diverge) • Expires {{.ExpiryTime}}_`

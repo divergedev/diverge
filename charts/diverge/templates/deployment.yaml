@@ -69,6 +69,9 @@ spec:
         - --enable-previewgroups=false
         {{- end }}
         {{- if .Values.controller }}
+        {{- if .Values.controller.waitForServicesReady }}
+        - --wait-for-services-ready
+        {{- end }}
         {{- if .Values.controller.webhookPolicy }}
         {{- $wp := .Values.controller.webhookPolicy }}
         {{- if $wp.mrMode }}
@@ -97,6 +100,9 @@ spec:
         {{- end }}
         {{- if $wp.defaultHibernateAfter }}
         - --webhook-default-hibernate-after={{ $wp.defaultHibernateAfter }}
+        {{- end }}
+        {{- if $wp.defaultExternalUrl }}
+        - --webhook-default-external-url={{ $wp.defaultExternalUrl }}
         {{- end }}
         {{- end }}
         {{- if .Values.controller.lifecycle }}

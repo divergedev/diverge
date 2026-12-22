@@ -74,6 +74,7 @@ func WithClusterClients(resolver multicluster.Resolver) DirectDeployerOption {
 // via Server-Side Apply, without requiring ArgoCD.
 type DirectDeployer struct {
 	Client             client.Client
+	APIReader          client.Reader
 	Fetcher            ManifestFetcher
 	ClusterClients     multicluster.Resolver
 	AllowedKinds       map[string]bool
@@ -682,7 +683,7 @@ func isControllerDeferredSecret(env *v1alpha1.Environment, name string) bool {
 
 // Status returns the deployment status of resources managed by this deployer.
 func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) ([]ServiceStatus, error) {
-	targetClient, _, err := d.resolveClient(ctx, env)
+	targetClient, isRemote, err := d.resolveClient(ctx, env)
 	if err != nil {
 		if !env.DeletionTimestamp.IsZero() {
 			if _, isVal := multicluster.IsValidationError(err); isVal && !multicluster.HasConfirmedRemoteTarget(env) {
@@ -713,12 +714,19 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 	); err != nil {
 		return nil, fmt.Errorf("failed to list deployments: %w", err)
 	}
-	for _, dep := range deployList.Items {
+	for i := range deployList.Items {
+		dep := &deployList.Items[i]
+		health := deploymentHealth(dep)
+		var msg string
+		if health != "Healthy" {
+			msg = deploymentStatusMessage(ctx, targetClient, env, targetNS, dep)
+		}
 		result = append(result, ServiceStatus{
 			Name:       dep.Name,
 			Service:    dep.Labels["divergedev.com/service"],
 			SyncStatus: "Applied",
-			Health:     deploymentHealth(&dep),
+			Health:     health,
+			Message:    msg,
 		})
 	}
 
@@ -737,6 +745,45 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 			SyncStatus: "Applied",
 			Health:     statefulSetHealth(&sts),
 		})
+	}
+
+	// Check DaemonSets during active readiness checks using an uncached reader
+	// (skip on teardown and never register a DaemonSet informer on the cached
+	// hub client, since shipped RBAC roles omit DaemonSet watch permissions).
+	if env.DeletionTimestamp.IsZero() {
+		var dsReader client.Reader
+		if isRemote {
+			dsReader = targetClient
+		} else if d.APIReader != nil {
+			dsReader = d.APIReader
+		}
+		if dsReader != nil {
+			var dsList appsv1.DaemonSetList
+			if err := dsReader.List(ctx, &dsList,
+				client.InNamespace(targetNS),
+				client.MatchingLabelsSelector{Selector: selector},
+			); err != nil {
+				if !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
+					return nil, fmt.Errorf("failed to list daemonsets: %w", err)
+				}
+			} else {
+				for i := range dsList.Items {
+					ds := &dsList.Items[i]
+					health := daemonSetHealth(ds)
+					var msg string
+					if health != "Healthy" {
+						msg = fmt.Sprintf("%s: %d/%d ready", ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+					}
+					result = append(result, ServiceStatus{
+						Name:       ds.Name,
+						Service:    ds.Labels["divergedev.com/service"],
+						SyncStatus: "Applied",
+						Health:     health,
+						Message:    msg,
+					})
+				}
+			}
+		}
 	}
 
 	// During teardown, keep the drain gate closed while managed Jobs or preview Pods
@@ -793,6 +840,87 @@ func isCloneBaselineEnv(env *v1alpha1.Environment) bool {
 	return env != nil && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline
 }
 
+func deploymentStatusMessage(ctx context.Context, targetClient client.Client, env *v1alpha1.Environment, targetNS string, dep *appsv1.Deployment) string {
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	parts := []string{fmt.Sprintf("%s: %d/%d ready", dep.Name, dep.Status.ReadyReplicas, desired)}
+
+	for _, cond := range dep.Status.Conditions {
+		if (cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == corev1.ConditionTrue) ||
+			(cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse) {
+			switch {
+			case cond.Reason != "" && cond.Message != "":
+				parts = append(parts, fmt.Sprintf("%s: %s", cond.Reason, cond.Message))
+			case cond.Message != "":
+				parts = append(parts, cond.Message)
+			case cond.Reason != "":
+				parts = append(parts, cond.Reason)
+			}
+		}
+	}
+
+	var podSelector labels.Selector
+	if dep.Spec.Selector != nil && (len(dep.Spec.Selector.MatchLabels) > 0 || len(dep.Spec.Selector.MatchExpressions) > 0) {
+		if sel, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector); err == nil {
+			podSelector = sel
+		}
+	}
+	if podSelector == nil && env != nil {
+		selSet := map[string]string{
+			"divergedev.com/environment": env.Name,
+		}
+		if svc := dep.Labels["divergedev.com/service"]; svc != "" {
+			selSet["divergedev.com/service"] = svc
+		}
+		if isCloneBaselineEnv(env) {
+			selSet[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+		}
+		podSelector = labels.SelectorFromSet(selSet)
+	}
+
+	if podSelector != nil && targetClient != nil {
+		var podList corev1.PodList
+		if err := targetClient.List(ctx, &podList,
+			client.InNamespace(targetNS),
+			client.MatchingLabelsSelector{Selector: podSelector},
+		); err == nil {
+			seen := make(map[string]bool)
+			var reasons []string
+			addReason := func(reason string) {
+				if reason == "" || seen[reason] {
+					return
+				}
+				seen[reason] = true
+				reasons = append(reasons, reason)
+			}
+			for i := range podList.Items {
+				pod := &podList.Items[i]
+				for _, cs := range pod.Status.InitContainerStatuses {
+					if cs.State.Waiting != nil {
+						addReason(cs.State.Waiting.Reason)
+					} else if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+						addReason(cs.State.Terminated.Reason)
+					}
+				}
+				for _, cs := range pod.Status.ContainerStatuses {
+					if cs.State.Waiting != nil {
+						addReason(cs.State.Waiting.Reason)
+					} else if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+						addReason(cs.State.Terminated.Reason)
+					}
+				}
+			}
+			if len(reasons) > 0 {
+				parts = append(parts, strings.Join(reasons, ", "))
+			}
+		}
+	}
+
+	return strings.Join(parts, "; ")
+}
+
 // deploymentHealth determines the health of a Deployment based on its rollout status.
 // CR3: Checks ObservedGeneration and terminal failure conditions.
 func deploymentHealth(dep *appsv1.Deployment) string {
@@ -801,7 +929,13 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 		desired = *dep.Spec.Replicas
 	}
 
-	// Check for terminal rollout failure conditions first
+	// Don't report healthy or stale terminal failures before the controller
+	// observes the latest Deployment generation.
+	if dep.Status.ObservedGeneration < dep.Generation {
+		return "Progressing"
+	}
+
+	// Check for terminal rollout failure conditions
 	for _, cond := range dep.Status.Conditions {
 		if cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == "True" {
 			return "Degraded"
@@ -811,12 +945,21 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 		}
 	}
 
-	// Don't report healthy if the controller hasn't observed the latest generation
-	if dep.Status.ObservedGeneration < dep.Generation {
+	if dep.Status.Replicas == dep.Status.UpdatedReplicas &&
+		dep.Status.UpdatedReplicas >= desired &&
+		dep.Status.AvailableReplicas >= dep.Status.UpdatedReplicas {
+		return "Healthy"
+	}
+	return "Progressing"
+}
+
+// daemonSetHealth determines the health of a DaemonSet based on its rollout status.
+func daemonSetHealth(ds *appsv1.DaemonSet) string {
+	if ds.Status.ObservedGeneration < ds.Generation {
 		return "Progressing"
 	}
-
-	if dep.Status.AvailableReplicas >= desired && dep.Status.UpdatedReplicas >= desired {
+	if ds.Status.DesiredNumberScheduled == ds.Status.UpdatedNumberScheduled &&
+		ds.Status.NumberAvailable >= ds.Status.DesiredNumberScheduled {
 		return "Healthy"
 	}
 	return "Progressing"
@@ -824,6 +967,9 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 
 // statefulSetHealth determines the health of a StatefulSet.
 // CR3: Checks ObservedGeneration before declaring healthy.
+// Zero ready replicas during a template update (Generation > 1) stays
+// Progressing so normal single-replica pod replacement does not trigger a
+// premature failure before the replacement Pod starts.
 func statefulSetHealth(sts *appsv1.StatefulSet) string {
 	desired := int32(1)
 	if sts.Spec.Replicas != nil {
@@ -837,9 +983,6 @@ func statefulSetHealth(sts *appsv1.StatefulSet) string {
 
 	if sts.Status.ReadyReplicas >= desired && sts.Status.UpdatedReplicas >= desired {
 		return "Healthy"
-	}
-	if sts.Status.ReadyReplicas == 0 && sts.Generation > 1 {
-		return "Degraded"
 	}
 	return "Progressing"
 }

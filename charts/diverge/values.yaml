@@ -97,6 +97,8 @@ extraEnv: []
 
 # -- Controller-wide webhook admission, lifecycle enforcement, and AgentTask hardening defaults.
 controller:
+  # -- Wait for deployer.Status to report all services Healthy before marking ServicesReady=True and Phase=Running
+  waitForServicesReady: true
   webhookPolicy:
     # -- Webhook MR/PR preview creation policy: auto | non-draft | opt-in
     mrMode: "auto"
@@ -116,6 +118,8 @@ controller:
     defaultTTL: ""
     # -- Default hibernate-after duration stamped on webhook-created Environments (e.g. "30m")
     defaultHibernateAfter: ""
+    # -- Default spec.routing.externalUrl applied to webhook-created Environments when .diverge.yaml omits routing.externalUrl (supports "{env}")
+    defaultExternalUrl: ""
   lifecycle:
     # -- Default TTL enforced when Spec.Lifecycle.TTL is unset (e.g. "24h")
     defaultEnvironmentTTL: ""

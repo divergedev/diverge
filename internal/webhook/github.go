@@ -43,6 +43,7 @@ type GitHubWebhookHandler struct {
 	Policy                WebhookAdmissionPolicy
 	DefaultTTL            time.Duration
 	DefaultHibernateAfter time.Duration
+	DefaultExternalURL    string
 }
 
 type GitHubPRPayload struct {
@@ -469,6 +470,9 @@ func (h *GitHubWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 					env.Spec.ServiceConfig = nil
 					env.Spec.Deploy.ChangedServices = nil
 					env.Spec.Routing.HeaderKey = ""
+					if h.DefaultExternalURL != "" {
+						env.Spec.Routing.ExternalURL = h.DefaultExternalURL
+					}
 				} else {
 					return err
 				}
@@ -483,11 +487,21 @@ func (h *GitHubWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 				env.Spec.Deploy.ChangedServices = []string{cfg.Spec.ServiceName}
 				env.Spec.Deploy.Namespace = "same"
 				env.Spec.Routing.HeaderKey = cfg.Spec.Routing.HeaderKey
+				resolvedExternalURL := cfg.Spec.Routing.ExternalURL
+				if resolvedExternalURL == "" {
+					resolvedExternalURL = h.DefaultExternalURL
+				}
+				if resolvedExternalURL != "" {
+					env.Spec.Routing.ExternalURL = resolvedExternalURL
+				}
 			}
 		} else {
 			env.Spec.ServiceConfig = nil
 			env.Spec.Deploy.ChangedServices = nil
 			env.Spec.Routing.HeaderKey = ""
+			if h.DefaultExternalURL != "" {
+				env.Spec.Routing.ExternalURL = h.DefaultExternalURL
+			}
 		}
 
 		return nil

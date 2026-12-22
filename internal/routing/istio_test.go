@@ -154,9 +154,22 @@ func TestIstioRouter_Teardown(t *testing.T) {
 
 func TestIstioRouter_GetExternalURL(t *testing.T) {
 	router := &IstioRouter{}
-	env := &v1alpha1.Environment{}
-	url := router.GetExternalURL(env)
-	assert.Equal(t, "", url)
+	assert.Equal(t, "", router.GetExternalURL(nil))
+	assert.Equal(t, "", router.GetExternalURL(&v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-7"},
+	}))
+	assert.Equal(t, "https://previews.example.com", router.GetExternalURL(&v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-7"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Routing: v1alpha1.EnvironmentRouting{ExternalURL: "https://previews.example.com"},
+		},
+	}))
+	assert.Equal(t, "https://mr-7.previews.example.com", router.GetExternalURL(&v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-7"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Routing: v1alpha1.EnvironmentRouting{ExternalURL: "https://{env}.previews.example.com"},
+		},
+	}))
 }
 
 func TestIstioRouter_Reconcile_IPv6AndSeparateNamespace(t *testing.T) {

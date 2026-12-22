@@ -35,6 +35,7 @@ import (
 type mockDeployer struct {
 	deployErr      error
 	teardownErr    error
+	statusErr      error
 	status         []deployer.ServiceStatus
 	deployCalled   bool
 	teardownCalled bool
@@ -51,7 +52,7 @@ func (m *mockDeployer) Teardown(ctx context.Context, env *divergeiov1alpha1.Envi
 	return m.teardownErr
 }
 func (m *mockDeployer) Status(ctx context.Context, env *divergeiov1alpha1.Environment) ([]deployer.ServiceStatus, error) {
-	return m.status, nil
+	return m.status, m.statusErr
 }
 
 type mockRouter struct {

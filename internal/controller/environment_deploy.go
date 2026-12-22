@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -78,6 +79,90 @@ func (r *EnvironmentReconciler) reconcileDeploy(ctx context.Context, env *diverg
 		}
 		if injectedInitialFP {
 			delete(env.Annotations, AnnotationBaselineFingerprint)
+		}
+	}
+
+	if r.WaitForServicesReady && r.Deployer != nil {
+		tCtxS, cancelS := context.WithTimeout(ctx, 15*time.Second)
+		statuses, statusErr := r.Deployer.Status(tCtxS, env)
+		cancelS()
+		if statusErr != nil {
+			if res, expired, reapErr := r.reapIfTTLExpired(ctx, env, time.Now()); expired || reapErr != nil {
+				return res, true, reapErr
+			}
+			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+				Type:               "ServicesReady",
+				Status:             metav1.ConditionUnknown,
+				ObservedGeneration: env.Generation,
+				Reason:             "StatusCheckFailed",
+				Message:            statusErr.Error(),
+			})
+			env.Status.Phase = derivePhase(env.Status.Conditions)
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 5*time.Second)
+			return res, true, retErr
+		}
+
+		var degradedMsgs, progressingMsgs []string
+		for _, s := range statuses {
+			detail := s.Message
+			if detail == "" {
+				label := s.Name
+				if label == "" {
+					label = s.Service
+				}
+				if s.Health == "Healthy" && s.SyncStatus == "OutOfSync" {
+					detail = fmt.Sprintf("%s: %s", label, s.SyncStatus)
+				} else {
+					detail = fmt.Sprintf("%s: %s", label, s.Health)
+				}
+			}
+			switch s.Health {
+			case "Degraded", "Failed":
+				degradedMsgs = append(degradedMsgs, detail)
+			case "Healthy":
+				if s.SyncStatus == "OutOfSync" {
+					progressingMsgs = append(progressingMsgs, detail)
+				}
+			default:
+				progressingMsgs = append(progressingMsgs, detail)
+			}
+		}
+		if len(degradedMsgs) > 0 {
+			msg := strings.Join(degradedMsgs, "; ")
+			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+				Type:               "ServicesReady",
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: env.Generation,
+				Reason:             "ServicesDegraded",
+				Message:            msg,
+			})
+			env.Status.Phase = derivePhase(env.Status.Conditions)
+			if r.StatusReporter != nil && !isPreviewGroupChildEnvironment(env) {
+				notifyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				if err := r.StatusReporter.PostCommitStatus(notifyCtx, env, "failed", msg); err != nil {
+					log.FromContext(ctx).Error(err, "failed to post commit status")
+				}
+				cancel()
+			}
+			r.notifyFailed(ctx, env, msg)
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 0)
+			return res, true, retErr
+		}
+		if len(progressingMsgs) > 0 {
+			if res, expired, reapErr := r.reapIfTTLExpired(ctx, env, time.Now()); expired || reapErr != nil {
+				return res, true, reapErr
+			}
+			msg := strings.Join(progressingMsgs, "; ")
+			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
+				Type:               "ServicesReady",
+				Status:             metav1.ConditionUnknown,
+				ObservedGeneration: env.Generation,
+				Reason:             "ServicesProgressing",
+				Message:            msg,
+			})
+			env.Status.Phase = derivePhase(env.Status.Conditions)
+			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 5*time.Second)
+			return res, true, retErr
 		}
 	}
 

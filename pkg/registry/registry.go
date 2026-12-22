@@ -15,6 +15,7 @@ import (
 // Deps holds universal dependencies passed to provider factories.
 type Deps struct {
 	Client    client.Client
+	APIReader client.Reader
 	Clientset kubernetes.Interface
 	Config    *rest.Config
 	Scheme    *runtime.Scheme

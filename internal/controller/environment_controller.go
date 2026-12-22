@@ -48,24 +48,25 @@ const environmentFinalizer = "divergedev.com/environment-protection"
 // EnvironmentReconciler reconciles a Environment object
 type EnvironmentReconciler struct {
 	client.Client
-	APIReader           client.Reader
-	Scheme              *runtime.Scheme
-	Recorder            *events.Recorder
-	Router              routing.Router
-	DatabaseProvider    database.DatabaseProvider
-	ChangeDetector      changeset.ChangeDetector
-	Notifier            notifier.Notifier
-	StatusReporter      notifier.StatusReporter
-	Deployer            deployer.Deployer
-	TestRunner          divtesting.TestRunner
-	AsyncProvisioner    async.Provisioner
-	FeatureProvider     features.FeatureProvider
-	BudgetAlerter       *finops.BudgetAlertDispatcher
-	ClusterClients      multicluster.Resolver
-	SetupJobImage       string
-	SetupRunner         SetupRunner
-	TunnelServerService types.NamespacedName
-	Lifecycle           EnvironmentLifecycleConfig
+	APIReader            client.Reader
+	Scheme               *runtime.Scheme
+	Recorder             *events.Recorder
+	Router               routing.Router
+	DatabaseProvider     database.DatabaseProvider
+	ChangeDetector       changeset.ChangeDetector
+	Notifier             notifier.Notifier
+	StatusReporter       notifier.StatusReporter
+	Deployer             deployer.Deployer
+	TestRunner           divtesting.TestRunner
+	AsyncProvisioner     async.Provisioner
+	FeatureProvider      features.FeatureProvider
+	BudgetAlerter        *finops.BudgetAlertDispatcher
+	ClusterClients       multicluster.Resolver
+	SetupJobImage        string
+	SetupRunner          SetupRunner
+	TunnelServerService  types.NamespacedName
+	Lifecycle            EnvironmentLifecycleConfig
+	WaitForServicesReady bool
 }
 
 func (r *EnvironmentReconciler) resolveTarget(ctx context.Context, env *divergeiov1alpha1.Environment) (*multicluster.Target, error) {

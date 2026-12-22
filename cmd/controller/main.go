@@ -132,6 +132,8 @@ func main() {
 		webhookIgnoreMetadataUpdates bool
 		webhookDefaultTTL            time.Duration
 		webhookDefaultHibernateAfter time.Duration
+		webhookDefaultExternalURL    string
+		waitForServicesReady         bool
 		defaultEnvTTL                time.Duration
 		maxEnvLifetime               time.Duration
 		maxEnvTTL                    time.Duration
@@ -162,6 +164,8 @@ func main() {
 	flag.BoolVar(&webhookIgnoreMetadataUpdates, "webhook-ignore-metadata-updates", true, "Ignore GitLab MR update webhooks without code commits (oldrev empty)")
 	flag.DurationVar(&webhookDefaultTTL, "webhook-default-ttl", 0, "Default TTL applied to webhook-created Environments/PreviewGroups when unset")
 	flag.DurationVar(&webhookDefaultHibernateAfter, "webhook-default-hibernate-after", 0, "Default idle hibernation annotation applied to webhook-created Environments when unset")
+	flag.StringVar(&webhookDefaultExternalURL, "webhook-default-external-url", "", "Default spec.routing.externalUrl applied to webhook-created Environments when .diverge.yaml omits routing.externalUrl")
+	flag.BoolVar(&waitForServicesReady, "wait-for-services-ready", false, "Wait for deployer.Status to report all services Healthy before marking ServicesReady=True and Phase=Running")
 
 	flag.DurationVar(&defaultEnvTTL, "default-environment-ttl", 0, "Default TTL enforced for Environments and PreviewGroups when spec TTL is unset")
 	flag.DurationVar(&maxEnvLifetime, "max-environment-lifetime", 0, "Hard non-renewable maximum lifetime from CreatedAt for Environments and PreviewGroups")
@@ -318,10 +322,11 @@ func main() {
 	}
 
 	deps := registry.Deps{
-		Client: mgr.GetClient(),
-		Config: mgr.GetConfig(),
-		Scheme: mgr.GetScheme(),
-		Logger: ctrl.Log,
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Config:    mgr.GetConfig(),
+		Scheme:    mgr.GetScheme(),
+		Logger:    ctrl.Log,
 	}
 	clusterMgr := multicluster.NewManager(mgr.GetClient(), nil, mgr.GetConfig(), mgr.GetScheme())
 
@@ -438,23 +443,24 @@ func main() {
 
 	if enableEnvironments {
 		if err = (&controller.EnvironmentReconciler{
-			Client:              mgr.GetClient(),
-			APIReader:           mgr.GetAPIReader(),
-			Scheme:              mgr.GetScheme(),
-			Recorder:            events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
-			Router:              routerImpl,
-			DatabaseProvider:    dbProviderImpl,
-			ChangeDetector:      detectorImpl,
-			Notifier:            notifierImpl,
-			StatusReporter:      statusReporterImpl,
-			Deployer:            deployerImpl,
-			TestRunner:          testRunnerImpl,
-			AsyncProvisioner:    asyncProviderImpl,
-			FeatureProvider:     featureProviderImpl,
-			BudgetAlerter:       finops.NewBudgetAlertDispatcher("", nil),
-			ClusterClients:      clusterMgr,
-			TunnelServerService: tunnelServerSvc,
-			Lifecycle:           envLifecycleCfg,
+			Client:               mgr.GetClient(),
+			APIReader:            mgr.GetAPIReader(),
+			Scheme:               mgr.GetScheme(),
+			Recorder:             events.NewRecorder(mgr.GetEventRecorder("diverge-controller")),
+			Router:               routerImpl,
+			DatabaseProvider:     dbProviderImpl,
+			ChangeDetector:       detectorImpl,
+			Notifier:             notifierImpl,
+			StatusReporter:       statusReporterImpl,
+			Deployer:             deployerImpl,
+			TestRunner:           testRunnerImpl,
+			AsyncProvisioner:     asyncProviderImpl,
+			FeatureProvider:      featureProviderImpl,
+			BudgetAlerter:        finops.NewBudgetAlertDispatcher("", nil),
+			ClusterClients:       clusterMgr,
+			TunnelServerService:  tunnelServerSvc,
+			Lifecycle:            envLifecycleCfg,
+			WaitForServicesReady: waitForServicesReady,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "Environment")
 			os.Exit(1)
@@ -605,6 +611,7 @@ func main() {
 			Policy:                webhookPolicy,
 			DefaultTTL:            webhookDefaultTTL,
 			DefaultHibernateAfter: webhookDefaultHibernateAfter,
+			DefaultExternalURL:    strings.TrimSpace(webhookDefaultExternalURL),
 		})
 
 		if enablePreviewGroups && notifierProvider == "gitlab" && notifierToken != "" {
@@ -642,6 +649,7 @@ func main() {
 			Policy:                webhookPolicy,
 			DefaultTTL:            webhookDefaultTTL,
 			DefaultHibernateAfter: webhookDefaultHibernateAfter,
+			DefaultExternalURL:    strings.TrimSpace(webhookDefaultExternalURL),
 		})
 	} else {
 		setupLog.Info("Webhook server disabled via --webhook-port<=0")

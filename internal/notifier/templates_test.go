@@ -127,6 +127,25 @@ func TestTemplateWithEmptyBaseURL(t *testing.T) {
 	assert.NotContains(t, res, "curl -H")
 }
 
+func TestRenderReadyTemplate_EmptyURLOmitsRow(t *testing.T) {
+	data := TemplateData{
+		Name:        "pr-123",
+		Branch:      "feature-x",
+		Mode:        "ephemeral",
+		URL:         "",
+		NumServices: 1,
+		Duration:    "1m",
+		Services:    []string{"svc1"},
+		BaseURL:     "",
+		ExpiryTime:  "2023-01-01T00:00:00Z",
+	}
+	res, err := renderTemplate(readyTemplate, data)
+	require.NoError(t, err)
+	assert.NotContains(t, res, "| **URL** |")
+	assert.NotContains(t, res, "[🔗 Open Preview]()")
+	assert.Contains(t, res, "| **Status** | ✅ Running |\n| **Environment** | `pr-123` |")
+}
+
 // BuildTemplateData helpers
 func TestBuildTemplateData(t *testing.T) {
 	now := time.Now()
@@ -287,4 +306,39 @@ func TestMaliciousHeaderKeyInRenderedTemplate(t *testing.T) {
 				"rendered template must use safe default header key")
 		})
 	}
+}
+
+func TestRenderReadyTemplate_MagicLinksPreserveQueryAndFragment(t *testing.T) {
+	env := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-42"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Source:  v1alpha1.EnvironmentSource{Branch: "feat/links"},
+			Deploy:  v1alpha1.EnvironmentDeploy{Mode: "delta"},
+			Routing: v1alpha1.EnvironmentRouting{HeaderKey: "x-diverge-env"},
+		},
+		Status: v1alpha1.EnvironmentStatus{
+			URL:       "https://previews.example.com/?foo=bar#sec",
+			CreatedAt: &metav1.Time{Time: time.Now()},
+		},
+	}
+	data := buildTemplateData(env, "")
+	res, err := renderTemplate(readyTemplate, data)
+	require.NoError(t, err)
+
+	assert.Contains(t, res, "https://previews.example.com/?foo=bar&_diverge_env=mr-42#sec")
+	assert.Contains(t, res, "https://previews.example.com/?foo=bar&_diverge_env=clear#sec")
+	assert.NotContains(t, res, "?foo=bar?_diverge_env")
+
+	t.Run("preserves semicolon-bearing query components", func(t *testing.T) {
+		semiEnv := env.DeepCopy()
+		semiEnv.Status.URL = "https://previews.example.com/?next=a;b&_diverge_env=old#sec"
+		semiData := buildTemplateData(semiEnv, "")
+		semiRes, semiErr := renderTemplate(readyTemplate, semiData)
+		require.NoError(t, semiErr)
+
+		assert.Contains(t, semiRes, "[✨ 1-Click Magic Link](https://previews.example.com/?next=a;b&_diverge_env=mr-42#sec)")
+		assert.Contains(t, semiRes, "[Exit Preview](https://previews.example.com/?next=a;b&_diverge_env=clear#sec)")
+		assert.Contains(t, semiRes, "[Magic Link](https://previews.example.com/?next=a;b&_diverge_env=mr-42#sec)")
+		assert.NotContains(t, semiRes, "[✨ 1-Click Magic Link](https://previews.example.com/?next=a;b&_diverge_env=old")
+	})
 }

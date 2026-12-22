@@ -2,6 +2,7 @@ package deployer
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -61,6 +62,8 @@ type DotDivergeRouting struct {
 	ParentRef string `yaml:"parentRef"`
 	// HeaderKey is the routing header key.
 	HeaderKey string `yaml:"headerKey"`
+	// ExternalURL is an optional preview URL (or template containing "{env}").
+	ExternalURL string `yaml:"externalUrl"`
 }
 
 // DotDivergeContainer configures the preview container.
@@ -109,6 +112,9 @@ func ParseDotDivergeConfig(data []byte) (*DotDivergeConfig, error) {
 	if err := validateImageRepository(cfg.Spec.Image.Repository); err != nil {
 		return nil, err
 	}
+	if err := validateExternalURL(cfg.Spec.Routing.ExternalURL); err != nil {
+		return nil, err
+	}
 	if cfg.Spec.WebSocket != nil && cfg.Spec.WebSocket.Timeout != "" {
 		if _, err := time.ParseDuration(cfg.Spec.WebSocket.Timeout); err != nil {
 			return nil, fmt.Errorf("invalid websocket timeout: %w", err)
@@ -136,6 +142,32 @@ func validateImageRepository(repo string) error {
 	lastSegment := repo[strings.LastIndex(repo, "/")+1:]
 	if strings.Contains(lastSegment, ":") {
 		return fmt.Errorf(".diverge.yaml: spec.image.repository %q must not contain a tag", repo)
+	}
+	return nil
+}
+
+// validateExternalURL ensures an optional routing.externalUrl uses http or https,
+// includes a non-empty host, and contains no whitespace or control characters.
+// The "{env}" template placeholder is permitted.
+func validateExternalURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.IndexFunc(raw, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) != -1 {
+		return fmt.Errorf(".diverge.yaml: spec.routing.externalUrl %q must not contain whitespace or control characters", raw)
+	}
+	candidate := strings.ReplaceAll(raw, "{env}", "env-placeholder")
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return fmt.Errorf(".diverge.yaml: spec.routing.externalUrl %q is invalid: %w", raw, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf(".diverge.yaml: spec.routing.externalUrl %q must use http:// or https://", raw)
+	}
+	if parsed.Hostname() == "" {
+		return fmt.Errorf(".diverge.yaml: spec.routing.externalUrl %q must include a non-empty host", raw)
 	}
 	return nil
 }

@@ -103,6 +103,47 @@ func (r *EnvironmentReconciler) failedTTLRequeue(env *divergeiov1alpha1.Environm
 	return rem
 }
 
+// reapIfTTLExpired deletes a standalone Environment whose regular TTL or
+// MaxLifetime ceiling has elapsed. Returns done=true when deletion was
+// triggered (or failed).
+func (r *EnvironmentReconciler) reapIfTTLExpired(ctx context.Context, env *divergeiov1alpha1.Environment, now time.Time) (ctrl.Result, bool, error) {
+	if r == nil || env == nil || isPreviewGroupChildEnvironment(env) {
+		return ctrl.Result{}, false, nil
+	}
+	var effectiveTTL time.Duration
+	if env.Spec.Lifecycle.TTL != nil && env.Spec.Lifecycle.TTL.Duration > 0 {
+		effectiveTTL = env.Spec.Lifecycle.TTL.Duration
+	} else if r.Lifecycle.DefaultTTL > 0 {
+		effectiveTTL = r.Lifecycle.DefaultTTL
+	}
+
+	var expiryTime time.Time
+	hasExpiry := false
+	if effectiveTTL > 0 {
+		anchorTime := previewgroup.EffectiveTTLAnchor(env.Status.CreatedAt, env.Annotations)
+		expiryTime = anchorTime.Add(effectiveTTL)
+		hasExpiry = true
+	}
+	if r.Lifecycle.MaxLifetime > 0 && env.Status.CreatedAt != nil && !env.Status.CreatedAt.IsZero() {
+		maxExpiry := env.Status.CreatedAt.Add(r.Lifecycle.MaxLifetime)
+		if !hasExpiry || maxExpiry.Before(expiryTime) {
+			expiryTime = maxExpiry
+			hasExpiry = true
+		}
+	}
+	if !hasExpiry || !now.After(expiryTime) {
+		return ctrl.Result{}, false, nil
+	}
+	log.FromContext(ctx).Info("Environment TTL expired, triggering deletion")
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, 15*time.Second)
+	err := r.Delete(deleteCtx, env)
+	cancelDelete()
+	if err != nil {
+		return ctrl.Result{}, true, fmt.Errorf("failed to delete expired environment: %w", err)
+	}
+	return ctrl.Result{}, true, nil
+}
+
 func (r *EnvironmentReconciler) reapIfHardLifetimeExpired(ctx context.Context, env *divergeiov1alpha1.Environment, now time.Time) (ctrl.Result, bool, error) {
 	if r == nil || r.Lifecycle.MaxLifetime <= 0 || env == nil || isPreviewGroupChildEnvironment(env) {
 		return ctrl.Result{}, false, nil

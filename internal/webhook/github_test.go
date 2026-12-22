@@ -12,7 +12,9 @@ import (
 	"time"
 
 	divergeiov1alpha1 "github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -649,4 +651,111 @@ func TestGitHubWebhook_AdmissionPolicyOptIn(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, created.Spec.Lifecycle.TTL.Duration)
 	}
 	assert.Equal(t, "30m0s", created.Annotations[annotationHibernateAfter])
+}
+
+func TestGitHubWebhook_ExternalURL(t *testing.T) {
+	tests := []struct {
+		name       string
+		fetcher    ConfigFetcher
+		defaultURL string
+		wantURL    string
+	}{
+		{
+			name: "uses externalUrl from .diverge.yaml",
+			fetcher: &staticConfigFetcher{
+				data: []byte("spec:\n  serviceName: web\n  routing:\n    externalUrl: https://{env}.app.example.com\n"),
+			},
+			defaultURL: "https://default.example.com",
+			wantURL:    "https://{env}.app.example.com",
+		},
+		{
+			name: "falls back to DefaultExternalURL when omitted in .diverge.yaml",
+			fetcher: &staticConfigFetcher{
+				data: []byte("spec:\n  serviceName: web\n"),
+			},
+			defaultURL: "https://default.example.com",
+			wantURL:    "https://default.example.com",
+		},
+		{
+			name: "falls back to DefaultExternalURL when .diverge.yaml is missing",
+			fetcher: &staticConfigFetcher{
+				err: config.ErrConfigNotFound,
+			},
+			defaultURL: "https://default.example.com",
+			wantURL:    "https://default.example.com",
+		},
+		{
+			name: "empty when neither set",
+			fetcher: &staticConfigFetcher{
+				data: []byte("spec:\n  serviceName: web\n"),
+			},
+			defaultURL: "",
+			wantURL:    "",
+		},
+		{
+			name:       "empty when fetcher is nil and no default",
+			fetcher:    nil,
+			defaultURL: "",
+			wantURL:    "",
+		},
+		{
+			name:       "uses DefaultExternalURL when fetcher is nil",
+			fetcher:    nil,
+			defaultURL: "https://fallback.example.com",
+			wantURL:    "https://fallback.example.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeK8s := newTestClient()
+			handler := &GitHubWebhookHandler{
+				Client:             fakeK8s,
+				Config:             WebhookConfig{SecretToken: "secret"},
+				ConfigFetcher:      tt.fetcher,
+				DefaultNS:          "preview",
+				DefaultExternalURL: tt.defaultURL,
+			}
+			body := `{"action": "opened", "pull_request": {"number": 77, "head": {"ref": "feat/url", "sha": "aaa111222"}, "base": {"ref": "main"}}, "repository": {"full_name": "team/web"}}`
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+			req.Header.Set("X-Hub-Signature-256", generateSignature("secret", body))
+			req.Header.Set("X-GitHub-Event", "pull_request")
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			var env divergeiov1alpha1.Environment
+			envName := previewEnvName("pr", "team/web", 77)
+			require.NoError(t, fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "preview"}, &env))
+			assert.Equal(t, tt.wantURL, env.Spec.Routing.ExternalURL)
+		})
+	}
+
+	t.Run("preserves existing ExternalURL when neither config nor default sets one", func(t *testing.T) {
+		fakeK8s := newTestClient()
+		envName := previewEnvName("pr", "team/web", 77)
+		require.NoError(t, fakeK8s.Create(context.Background(), &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: envName, Namespace: "preview"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Routing: divergeiov1alpha1.EnvironmentRouting{ExternalURL: "https://existing.example.com"},
+			},
+		}))
+		handler := &GitHubWebhookHandler{
+			Client:        fakeK8s,
+			Config:        WebhookConfig{SecretToken: "secret"},
+			ConfigFetcher: &staticConfigFetcher{data: []byte("spec:\n  serviceName: web\n")},
+			DefaultNS:     "preview",
+		}
+		body := `{"action": "synchronize", "pull_request": {"number": 77, "head": {"ref": "feat/url", "sha": "bbb222333"}, "base": {"ref": "main"}}, "repository": {"full_name": "team/web"}}`
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+		req.Header.Set("X-Hub-Signature-256", generateSignature("secret", body))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		var env divergeiov1alpha1.Environment
+		require.NoError(t, fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "preview"}, &env))
+		assert.Equal(t, "https://existing.example.com", env.Spec.Routing.ExternalURL)
+	})
 }

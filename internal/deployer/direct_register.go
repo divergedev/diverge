@@ -36,6 +36,7 @@ func init() {
 			}
 			return &DirectDeployer{
 				Client:         deps.Client,
+				APIReader:      deps.APIReader,
 				Fetcher:        fetcher,
 				ClusterClients: multicluster.NewManager(deps.Client, deps.Clientset, deps.Config, deps.Scheme),
 			}, nil
