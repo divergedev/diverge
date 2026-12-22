@@ -496,7 +496,9 @@ func (s *AgentTaskService) GuideTask(ctx context.Context, req *connect.Request[p
 		if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: msg.Name}, task); err != nil {
 			return err
 		}
-		if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted || task.Status.Phase == v1alpha1.AgentTaskPhaseFailed {
+		if task.Status.Phase == v1alpha1.AgentTaskPhaseCompleted ||
+			task.Status.Phase == v1alpha1.AgentTaskPhaseFailed ||
+			task.Status.Phase == v1alpha1.AgentTaskPhaseCheckpointed {
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("cannot guide task in terminal phase %s", task.Status.Phase))
 		}
 		if task.Annotations == nil {

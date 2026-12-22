@@ -442,3 +442,46 @@ func TestAgentTaskService_ResumeClearsFailureMessageAndSupportsPlusPrefix(t *tes
 	assert.Equal(t, "7.50", res.Msg.Task.Spec.BudgetUsd)
 	assert.Empty(t, res.Msg.Task.Status.Message)
 }
+
+func TestGuideTask_RejectsCheckpointed(t *testing.T) {
+	ctx := auth.ContextWithUserInfo(context.Background(), &auth.UserInfo{Username: "test-user"})
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.AgentTask{}).
+		Build()
+	k8s := fakek8s.NewSimpleClientset()
+	k8s.PrependReactor("create", "subjectaccessreviews", func(action coretesting.Action) (handled bool, ret runtime.Object, err error) {
+		sar := action.(coretesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview)
+		sar.Status.Allowed = true
+		return true, sar, nil
+	})
+	svc := NewAgentTaskService(c, k8s, nil, nil, nil, nil)
+
+	_, err := svc.CreateTask(ctx, connect.NewRequest(&pb.CreateTaskRequest{
+		Namespace: "default",
+		Name:      "task-chk-phase",
+		Spec: &pb.AgentTaskSpec{
+			Objective: "Checkpointed guide guard",
+			Repository: &pb.AgentTaskRepository{
+				Url: "https://github.com/divergedev/diverge",
+			},
+		},
+	}))
+	require.NoError(t, err)
+
+	task := &v1alpha1.AgentTask{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "task-chk-phase"}, task))
+	task.Status.Phase = v1alpha1.AgentTaskPhaseCheckpointed
+	require.NoError(t, c.Status().Update(ctx, task))
+
+	_, err = svc.GuideTask(ctx, connect.NewRequest(&pb.GuideTaskRequest{
+		Namespace: "default",
+		Name:      "task-chk-phase",
+		Message:   "should be rejected",
+	}))
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
+}

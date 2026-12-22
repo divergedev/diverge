@@ -55,8 +55,9 @@ type AgentSandboxProvider struct {
 }
 
 var (
-	_ pkgsandbox.SandboxProvider  = (*AgentSandboxProvider)(nil)
-	_ pkgsandbox.SandboxSuspender = (*AgentSandboxProvider)(nil)
+	_ pkgsandbox.SandboxProvider    = (*AgentSandboxProvider)(nil)
+	_ pkgsandbox.SandboxSuspender   = (*AgentSandboxProvider)(nil)
+	_ pkgsandbox.SandboxInterrupter = (*AgentSandboxProvider)(nil)
 )
 
 // NewAgentSandboxProvider initializes a new AgentSandboxProvider.
@@ -113,6 +114,37 @@ func (p *AgentSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Age
 		Ready:          status.Ready,
 		Message:        status.Message,
 	}, nil
+}
+
+// Interrupt sends a finalizer-guarded graceful SIGTERM to the backing Pod for checkpoint capture,
+// or deletes the SandboxClaim immediately on terminate.
+func (p *AgentSandboxProvider) Interrupt(ctx context.Context, task *v1alpha1.AgentTask, mode v1alpha1.AgentTaskInterruptMode) error {
+	if mode == v1alpha1.AgentTaskInterruptTerminate {
+		if err := p.ReleaseInterruptHold(ctx, task); err != nil {
+			return err
+		}
+		return p.Teardown(ctx, task)
+	}
+	pod, err := p.resolveBackingPodStrict(ctx, task, task.Status.SandboxPodName)
+	if err != nil {
+		return err
+	}
+	if pod == nil {
+		return nil
+	}
+	return interruptPodWithCheckpointHold(ctx, p.client, pod)
+}
+
+// ReleaseInterruptHold removes the checkpoint capture finalizer from the backing Pod if present.
+func (p *AgentSandboxProvider) ReleaseInterruptHold(ctx context.Context, task *v1alpha1.AgentTask) error {
+	pod, err := p.resolveBackingPodStrict(ctx, task, task.Status.SandboxPodName)
+	if err != nil {
+		return err
+	}
+	if pod == nil {
+		return nil
+	}
+	return releasePodCheckpointHold(ctx, p.client, pod)
 }
 
 // Teardown deletes the SandboxClaim.
@@ -274,7 +306,10 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			out.StartedAt = &t
 		}
 	}
-	pod := p.resolveBackingPod(ctx, task, podName)
+	pod, lookupErr := p.resolveBackingPodStrict(ctx, task, podName)
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	if task != nil && task.Spec.Repository.PushMode == v1alpha1.AgentTaskPushModeNone && rawPhase == "Succeeded" {
 		lookupName := strings.TrimSpace(podName)
 		if pod != nil && pod.Name != "" {
@@ -313,6 +348,14 @@ func (p *AgentSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentT
 			out.Message = "Waiting for sandbox container termination record"
 		}
 		populatePodContainerStatus(pod, out)
+		if out.Phase != "Succeeded" && out.Phase != "Failed" && podAgentContainerTerminated(pod) && out.ExitCode != nil {
+			if *out.ExitCode == 0 {
+				out.Phase = "Succeeded"
+			} else {
+				out.Phase = "Failed"
+			}
+			out.Ready = false
+		}
 	}
 	return out, nil
 }
@@ -363,20 +406,39 @@ func selectAgentContainerName(pod *corev1.Pod) string {
 }
 
 func (p *AgentSandboxProvider) resolveBackingPod(ctx context.Context, task *v1alpha1.AgentTask, podName string) *corev1.Pod {
+	pod, _ := p.resolveBackingPodStrict(ctx, task, podName)
+	return pod
+}
+
+func (p *AgentSandboxProvider) resolveBackingPodStrict(ctx context.Context, task *v1alpha1.AgentTask, podName string) (*corev1.Pod, error) {
 	if p == nil || p.client == nil || task == nil {
-		return nil
+		return nil, nil
 	}
+	var getErr error
 	if name := strings.TrimSpace(podName); name != "" {
 		pod := &corev1.Pod{}
-		if err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: name}, pod); err == nil {
-			return pod
+		err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: name}, pod)
+		if err == nil {
+			return pod, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			getErr = err
 		}
 	}
 	podList := &corev1.PodList{}
 	if err := p.client.List(ctx, podList, client.InNamespace(task.Namespace), client.MatchingLabels{
 		"divergedev.com/agent-task": pkgauth.TaskLabelValue(task.Name),
-	}); err != nil || len(podList.Items) == 0 {
-		return nil
+	}); err != nil {
+		if getErr != nil {
+			return nil, fmt.Errorf("lookup backing pod for %s: get=%v list=%w", task.Name, getErr, err)
+		}
+		return nil, fmt.Errorf("list backing pods for %s: %w", task.Name, err)
+	}
+	if len(podList.Items) == 0 {
+		if getErr != nil {
+			return nil, fmt.Errorf("get backing pod for %s: %w", task.Name, getErr)
+		}
+		return nil, nil
 	}
 	best := &podList.Items[0]
 	for i := range podList.Items[1:] {
@@ -395,7 +457,7 @@ func (p *AgentSandboxProvider) resolveBackingPod(ctx context.Context, task *v1al
 			best = cand
 		}
 	}
-	return best
+	return best, nil
 }
 
 // StreamLogs streams the logs of the sandbox pod.
@@ -539,6 +601,9 @@ func buildTaskContainerEnv(task *v1alpha1.AgentTask) []corev1.EnvVar {
 			if u := strings.TrimSpace(task.Spec.Repository.UploadMetaURL); u != "" {
 				env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_META_URL", Value: u})
 			}
+			if u := strings.TrimSpace(task.Spec.Repository.UploadCheckpointURL); u != "" {
+				env = append(env, corev1.EnvVar{Name: "DIVERGE_UPLOAD_CHECKPOINT_URL", Value: u})
+			}
 		}
 	} else if scmSecret := strings.TrimSpace(task.Annotations["divergedev.com/scm-secret"]); IsAllowedSCMSecretName(scmSecret) {
 		env = append(env, corev1.EnvVar{
@@ -573,7 +638,7 @@ func mergeTaskEnvVars(base, overrides []corev1.EnvVar, pushNone, external bool) 
 		}
 		switch name {
 		case "DIVERGE_PUSH_MODE", "DIVERGE_ORCHESTRATION_MODE", "DIVERGE_TARBALL_URL",
-			"DIVERGE_UPLOAD_PATCH_URL", "DIVERGE_UPLOAD_META_URL", "DIVERGE_OUT_DIR", "DIVERGE_SECRETS_DIR":
+			"DIVERGE_UPLOAD_PATCH_URL", "DIVERGE_UPLOAD_META_URL", "DIVERGE_UPLOAD_CHECKPOINT_URL", "DIVERGE_OUT_DIR", "DIVERGE_SECRETS_DIR":
 			continue
 		}
 		if pushNone && (name == "DIVERGE_SCM_TOKEN" || name == "GITHUB_TOKEN" || name == "GITLAB_TOKEN") {

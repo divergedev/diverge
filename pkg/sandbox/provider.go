@@ -40,6 +40,8 @@ type SandboxStatus struct {
 	TerminationReason string
 	PatchSHA256       string
 	MetaSHA256        string
+	CheckpointSHA256  string
+	Interrupted       bool
 }
 
 // SandboxProvider defines the contract for provisioning, observing, and tearing down
@@ -162,6 +164,14 @@ type SandboxSuspender interface {
 	Resume(ctx context.Context, task *v1alpha1.AgentTask) error
 }
 
+// SandboxInterrupter is an optional interface implemented by providers that support
+// declarative graceful interruption (checkpoint-on-SIGTERM with termination-log retention)
+// or immediate termination.
+type SandboxInterrupter interface {
+	Interrupt(ctx context.Context, task *v1alpha1.AgentTask, mode v1alpha1.AgentTaskInterruptMode) error
+	ReleaseInterruptHold(ctx context.Context, task *v1alpha1.AgentTask) error
+}
+
 // Capability represents optional features supported by a SandboxProvider.
 type Capability string
 
@@ -174,6 +184,7 @@ const (
 	CapMetrics      Capability = "metrics"
 	CapSnapshot     Capability = "snapshot"
 	CapSuspend      Capability = "suspend"
+	CapInterrupt    Capability = "interrupt"
 )
 
 // CapabilityDetector allows callers to discover supported features on a provider.

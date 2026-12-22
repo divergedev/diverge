@@ -373,6 +373,13 @@ func TestSCMTaskNotifier_WithGitHubAndGitLabNotifiers(t *testing.T) {
 		require.NoError(t, tn.NotifyPhaseChange(ctx, task, v1alpha1.AgentTaskPhaseActive, v1alpha1.AgentTaskPhasePaused))
 		require.Len(t, notes, 1)
 		assert.Contains(t, notes[0]["body"], "⏸️ Paused")
+
+		task.Status.Message = "Sandbox checkpointed on spec.interrupt"
+		require.NoError(t, tn.NotifyPhaseChange(ctx, task, v1alpha1.AgentTaskPhasePausing, v1alpha1.AgentTaskPhaseCheckpointed))
+		require.Len(t, notes, 1)
+		assert.Contains(t, notes[0]["body"], "⏸️ Checkpointed")
+		assert.Contains(t, notes[0]["body"], "**Checkpoint Status**")
+		assert.NotContains(t, notes[0]["body"], "**Failure Reason**")
 	})
 }
 

@@ -79,6 +79,21 @@ spec:
                   DraftPR specifies whether PRs created by the agent must be in Draft mode.
                   Defaults to true for safety.
                 type: boolean
+              interrupt:
+                allOf:
+                - enum:
+                  - none
+                  - checkpoint
+                  - terminate
+                - enum:
+                  - none
+                  - checkpoint
+                  - terminate
+                default: none
+                description: |-
+                  Interrupt declaratively interrupts an active sandbox ("none", "checkpoint", or "terminate").
+                  Mutable after creation.
+                type: string
               maxIterations:
                 default: 5
                 description: |-
@@ -145,6 +160,11 @@ spec:
                   tarballURL:
                     description: TarballURL is a signed HTTPS URL to download the
                       baseline repository tarball when PushMode is "none".
+                    type: string
+                  uploadCheckpointURL:
+                    description: UploadCheckpointURL is an optional signed HTTPS PUT
+                      URL to upload wip.patch on graceful checkpoint interrupt when
+                      PushMode is "none".
                     type: string
                   uploadMetaURL:
                     description: UploadMetaURL is an optional signed HTTPS PUT URL
@@ -613,6 +633,10 @@ spec:
                 description: Artifacts holds structured digests reported by the sandbox
                   termination log.
                 properties:
+                  checkpointSha256:
+                    description: CheckpointSHA256 is the SHA-256 hex digest reported
+                      for the uploaded wip.patch checkpoint artifact.
+                    type: string
                   metaSha256:
                     description: MetaSHA256 is the SHA-256 hex digest reported for
                       the uploaded metadata artifact.

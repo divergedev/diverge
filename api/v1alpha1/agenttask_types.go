@@ -56,10 +56,25 @@ const (
 	AgentTaskPhasePausing AgentTaskPhase = "Pausing"
 	// AgentTaskPhasePaused indicates the agent is suspended, compute is scaled down.
 	AgentTaskPhasePaused AgentTaskPhase = "Paused"
+	// AgentTaskPhaseCheckpointed indicates the task was interrupted gracefully and checkpointed (terminal for this CR attempt).
+	AgentTaskPhaseCheckpointed AgentTaskPhase = "Checkpointed"
 	// AgentTaskPhaseCompleted indicates the task successfully completed and opened a draft PR.
 	AgentTaskPhaseCompleted AgentTaskPhase = "Completed"
 	// AgentTaskPhaseFailed indicates the task encountered an unrecoverable failure.
 	AgentTaskPhaseFailed AgentTaskPhase = "Failed"
+)
+
+// AgentTaskInterruptMode controls declarative graceful interruption of an AgentTask sandbox.
+// +kubebuilder:validation:Enum=none;checkpoint;terminate
+type AgentTaskInterruptMode string
+
+const (
+	// AgentTaskInterruptNone keeps normal execution running.
+	AgentTaskInterruptNone AgentTaskInterruptMode = "none"
+	// AgentTaskInterruptCheckpoint sends SIGTERM with grace period to capture wip.patch before marking Checkpointed.
+	AgentTaskInterruptCheckpoint AgentTaskInterruptMode = "checkpoint"
+	// AgentTaskInterruptTerminate tears down the sandbox immediately without expecting a checkpoint.
+	AgentTaskInterruptTerminate AgentTaskInterruptMode = "terminate"
 )
 
 // AgentTaskRepository defines the target repository and branch parameters.
@@ -88,6 +103,10 @@ type AgentTaskRepository struct {
 	// UploadMetaURL is an optional signed HTTPS PUT URL to upload builder_meta.json when PushMode is "none".
 	// +optional
 	UploadMetaURL string `json:"uploadMetaURL,omitempty"`
+
+	// UploadCheckpointURL is an optional signed HTTPS PUT URL to upload wip.patch on graceful checkpoint interrupt when PushMode is "none".
+	// +optional
+	UploadCheckpointURL string `json:"uploadCheckpointURL,omitempty"`
 
 	// BaseBranch is the baseline branch to fork from and submit PR against (defaults to "main").
 	// +kubebuilder:default="main"
@@ -309,6 +328,13 @@ type AgentTaskSpec struct {
 	// +optional
 	Suspended bool `json:"suspended,omitempty"`
 
+	// Interrupt declaratively interrupts an active sandbox ("none", "checkpoint", or "terminate").
+	// Mutable after creation.
+	// +kubebuilder:validation:Enum=none;checkpoint;terminate
+	// +kubebuilder:default="none"
+	// +optional
+	Interrupt AgentTaskInterruptMode `json:"interrupt,omitempty"`
+
 	// OrchestrationMode selects internal Diverge orchestration vs external orchestration (no Macaroon/MCP/meter).
 	// +optional
 	OrchestrationMode AgentTaskOrchestrationMode `json:"orchestrationMode,omitempty"`
@@ -328,6 +354,10 @@ type AgentTaskArtifacts struct {
 	// MetaSHA256 is the SHA-256 hex digest reported for the uploaded metadata artifact.
 	// +optional
 	MetaSHA256 string `json:"metaSha256,omitempty"`
+
+	// CheckpointSHA256 is the SHA-256 hex digest reported for the uploaded wip.patch checkpoint artifact.
+	// +optional
+	CheckpointSHA256 string `json:"checkpointSha256,omitempty"`
 }
 
 // AgentTaskStatus defines the observed state of an AgentTask.

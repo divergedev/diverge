@@ -92,7 +92,7 @@ func (p *MacaroonAuthProvider) Authenticate(ctx context.Context, token string) (
 			return nil, pkgauth.ErrTokenRevoked
 		}
 		switch task.Status.Phase {
-		case v1alpha1.AgentTaskPhasePausing, v1alpha1.AgentTaskPhasePaused, v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed:
+		case v1alpha1.AgentTaskPhasePausing, v1alpha1.AgentTaskPhasePaused, v1alpha1.AgentTaskPhaseCheckpointed, v1alpha1.AgentTaskPhaseCompleted, v1alpha1.AgentTaskPhaseFailed:
 			return nil, pkgauth.ErrTokenRevoked
 		}
 	}

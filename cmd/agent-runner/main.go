@@ -68,6 +68,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	res, err := runner.Run(ctx)
 	if err != nil {
+		if errors.Is(err, agentrunner.ErrInterrupted) {
+			_, _ = fmt.Fprintf(stderr, "agent runner interrupted: %v\n", err)
+			return 143
+		}
 		_, _ = fmt.Fprintf(stderr, "agent runner failed: %v\n", err)
 		return 1
 	}

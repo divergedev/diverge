@@ -679,3 +679,71 @@ func TestAgentTaskValidatorLifecycle(t *testing.T) {
 		t.Errorf("ValidateUpdate on deleting task returned error: %v", err)
 	}
 }
+
+func TestValidateAgentTask_InterruptAndCheckpointURL(t *testing.T) {
+	v := &agentTaskValidator{}
+	ctx := context.Background()
+
+	baseNoPush := func() *AgentTask {
+		return &AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "chk-task", Namespace: "default"},
+			Spec: AgentTaskSpec{
+				Objective:         "Implement feature",
+				OrchestrationMode: AgentTaskOrchestrationModeExternal,
+				Repository: AgentTaskRepository{
+					PushMode:            AgentTaskPushModeNone,
+					TarballURL:          "https://storage.example/base.tar.gz",
+					UploadPatchURL:      "https://storage.example/patch.diff",
+					UploadCheckpointURL: "https://storage.example/wip.patch",
+				},
+			},
+		}
+	}
+
+	t.Run("valid pushMode none with uploadCheckpointURL and mutable interrupt", func(t *testing.T) {
+		oldTask := baseNoPush()
+		if _, err := v.ValidateCreate(ctx, oldTask); err != nil {
+			t.Fatalf("unexpected create error: %v", err)
+		}
+		for _, mode := range []AgentTaskInterruptMode{AgentTaskInterruptNone, AgentTaskInterruptCheckpoint, AgentTaskInterruptTerminate} {
+			next := oldTask.DeepCopy()
+			next.Spec.Interrupt = mode
+			if _, err := v.ValidateUpdate(ctx, oldTask, next); err != nil {
+				t.Fatalf("unexpected update error for mode=%q: %v", mode, err)
+			}
+		}
+	})
+
+	t.Run("invalid interrupt mode rejected", func(t *testing.T) {
+		task := baseNoPush()
+		task.Spec.Interrupt = AgentTaskInterruptMode("pause-now")
+		if errs := ValidateAgentTask(task); len(errs) == 0 {
+			t.Fatal("expected error for invalid spec.interrupt")
+		}
+	})
+
+	t.Run("invalid non-https uploadCheckpointURL rejected", func(t *testing.T) {
+		task := baseNoPush()
+		task.Spec.Repository.UploadCheckpointURL = "http://insecure.example/wip.patch"
+		if errs := ValidateAgentTask(task); len(errs) == 0 {
+			t.Fatal("expected error for http:// uploadCheckpointURL")
+		}
+	})
+
+	t.Run("uploadCheckpointURL forbidden when pushMode is git", func(t *testing.T) {
+		task := &AgentTask{
+			ObjectMeta: metav1.ObjectMeta{Name: "git-chk", Namespace: "default"},
+			Spec: AgentTaskSpec{
+				Objective: "Fix bug",
+				Repository: AgentTaskRepository{
+					URL:                 "https://github.com/org/repo",
+					PushMode:            AgentTaskPushModeGit,
+					UploadCheckpointURL: "https://storage.example/wip.patch",
+				},
+			},
+		}
+		if errs := ValidateAgentTask(task); len(errs) == 0 {
+			t.Fatal("expected error when uploadCheckpointURL is set with pushMode=git")
+		}
+	})
+}

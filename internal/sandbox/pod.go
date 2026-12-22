@@ -32,9 +32,16 @@ type PodSandboxProvider struct {
 	scheme    *runtime.Scheme
 }
 
+const (
+	taskSecretsMountPath       = "/run/diverge/secrets"
+	checkpointCaptureFinalizer = "divergedev.com/checkpoint-capture"
+	checkpointGraceSeconds     = int64(30)
+)
+
 var (
-	_ pkgsandbox.SandboxProvider  = (*PodSandboxProvider)(nil)
-	_ pkgsandbox.SandboxSuspender = (*PodSandboxProvider)(nil)
+	_ pkgsandbox.SandboxProvider    = (*PodSandboxProvider)(nil)
+	_ pkgsandbox.SandboxSuspender   = (*PodSandboxProvider)(nil)
+	_ pkgsandbox.SandboxInterrupter = (*PodSandboxProvider)(nil)
 )
 
 // NewPodSandboxProvider initializes a new PodSandboxProvider.
@@ -235,6 +242,11 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 		}
 	}
 
+	var terminationGrace *int64
+	if strings.TrimSpace(task.Spec.Repository.UploadCheckpointURL) != "" {
+		terminationGrace = ptr(checkpointGraceSeconds)
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -244,14 +256,15 @@ func (p *PodSandboxProvider) Provision(ctx context.Context, task *v1alpha1.Agent
 			}),
 		},
 		Spec: corev1.PodSpec{
-			AutomountServiceAccountToken: ptr(false),
-			RestartPolicy:                corev1.RestartPolicyNever,
-			ActiveDeadlineSeconds:        ptr(timeoutSec),
-			RuntimeClassName:             runtimeClassName,
-			PriorityClassName:            strings.TrimSpace(task.Spec.Sandbox.PriorityClassName),
-			ImagePullSecrets:             pullSecrets,
-			NodeSelector:                 task.Spec.Sandbox.NodeSelector,
-			Tolerations:                  task.Spec.Sandbox.Tolerations,
+			AutomountServiceAccountToken:  ptr(false),
+			RestartPolicy:                 corev1.RestartPolicyNever,
+			ActiveDeadlineSeconds:         ptr(timeoutSec),
+			TerminationGracePeriodSeconds: terminationGrace,
+			RuntimeClassName:              runtimeClassName,
+			PriorityClassName:             strings.TrimSpace(task.Spec.Sandbox.PriorityClassName),
+			ImagePullSecrets:              pullSecrets,
+			NodeSelector:                  task.Spec.Sandbox.NodeSelector,
+			Tolerations:                   task.Spec.Sandbox.Tolerations,
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot: ptr(true),
 				RunAsUser:    ptr(int64(10001)),
@@ -367,14 +380,22 @@ func (p *PodSandboxProvider) Status(ctx context.Context, task *v1alpha1.AgentTas
 		Message:   fmt.Sprintf("Sandbox pod phase: %s", phase),
 	}
 	populatePodContainerStatus(pod, out)
+	if out.Phase != "Succeeded" && out.Phase != "Failed" && podAgentContainerTerminated(pod) && out.ExitCode != nil {
+		if *out.ExitCode == 0 {
+			out.Phase = "Succeeded"
+		} else {
+			out.Phase = "Failed"
+		}
+		out.Ready = false
+	}
 	return out, nil
 }
 
-const taskSecretsMountPath = "/run/diverge/secrets"
-
 type terminationSummary struct {
-	PatchSHA256 string `json:"patchSha256"`
-	MetaSHA256  string `json:"metaSha256"`
+	PatchSHA256      string `json:"patchSha256"`
+	MetaSHA256       string `json:"metaSha256"`
+	CheckpointSHA256 string `json:"checkpointSha256"`
+	Interrupted      bool   `json:"interrupted"`
 }
 
 func isFatalContainerWaitingReason(reason string) bool {
@@ -423,6 +444,8 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 			if json.Unmarshal([]byte(msg), &sum) == nil {
 				out.PatchSHA256 = strings.TrimSpace(sum.PatchSHA256)
 				out.MetaSHA256 = strings.TrimSpace(sum.MetaSHA256)
+				out.CheckpointSHA256 = strings.TrimSpace(sum.CheckpointSHA256)
+				out.Interrupted = sum.Interrupted
 			}
 		}
 	}
@@ -451,6 +474,91 @@ func populatePodContainerStatus(pod *corev1.Pod, out *pkgsandbox.SandboxStatus) 
 	if strings.EqualFold(strings.TrimSpace(pod.Status.Reason), "DeadlineExceeded") {
 		out.TerminationReason = "DeadlineExceeded"
 	}
+}
+
+// Interrupt sends a finalizer-guarded graceful SIGTERM for checkpoint capture, or tears down immediately.
+func (p *PodSandboxProvider) Interrupt(ctx context.Context, task *v1alpha1.AgentTask, mode v1alpha1.AgentTaskInterruptMode) error {
+	if mode == v1alpha1.AgentTaskInterruptTerminate {
+		if err := p.ReleaseInterruptHold(ctx, task); err != nil {
+			return err
+		}
+		return p.Teardown(ctx, task)
+	}
+	pod := &corev1.Pod{}
+	podName := SandboxPodName(task.Name)
+	if err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: podName}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get sandbox pod %s for interrupt: %w", podName, err)
+	}
+	return interruptPodWithCheckpointHold(ctx, p.client, pod)
+}
+
+// ReleaseInterruptHold removes the checkpoint capture finalizer from the backing Pod if present.
+func (p *PodSandboxProvider) ReleaseInterruptHold(ctx context.Context, task *v1alpha1.AgentTask) error {
+	pod := &corev1.Pod{}
+	podName := SandboxPodName(task.Name)
+	if err := p.client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: podName}, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get sandbox pod %s to release interrupt hold: %w", podName, err)
+	}
+	return releasePodCheckpointHold(ctx, p.client, pod)
+}
+
+func interruptPodWithCheckpointHold(ctx context.Context, c client.Client, pod *corev1.Pod) error {
+	if pod == nil || podAgentContainerTerminated(pod) {
+		return nil
+	}
+	if pod.Spec.NodeName == "" && pod.Status.Phase == corev1.PodPending {
+		var opts []client.DeleteOption
+		if pod.UID != "" || pod.ResourceVersion != "" {
+			pre := client.Preconditions{}
+			if pod.UID != "" {
+				uid := pod.UID
+				pre.UID = &uid
+			}
+			if pod.ResourceVersion != "" {
+				rv := pod.ResourceVersion
+				pre.ResourceVersion = &rv
+			}
+			opts = append(opts, pre)
+		}
+		if err := c.Delete(ctx, pod, opts...); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete unscheduled sandbox pod %s for checkpoint: %w", pod.Name, err)
+		}
+		return nil
+	}
+	if !controllerutil.ContainsFinalizer(pod, checkpointCaptureFinalizer) {
+		patch := client.MergeFrom(pod.DeepCopy())
+		controllerutil.AddFinalizer(pod, checkpointCaptureFinalizer)
+		if err := c.Patch(ctx, pod, patch); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("add checkpoint finalizer to pod %s: %w", pod.Name, err)
+		}
+	}
+	if pod.DeletionTimestamp.IsZero() {
+		if err := c.Delete(ctx, pod, client.GracePeriodSeconds(checkpointGraceSeconds)); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("signal sandbox pod %s for checkpoint: %w", pod.Name, err)
+		}
+	}
+	return nil
+}
+
+func releasePodCheckpointHold(ctx context.Context, c client.Client, pod *corev1.Pod) error {
+	if pod == nil || !controllerutil.ContainsFinalizer(pod, checkpointCaptureFinalizer) {
+		return nil
+	}
+	patch := client.MergeFrom(pod.DeepCopy())
+	controllerutil.RemoveFinalizer(pod, checkpointCaptureFinalizer)
+	if err := c.Patch(ctx, pod, patch); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("remove checkpoint finalizer from pod %s: %w", pod.Name, err)
+	}
+	return nil
 }
 
 // Teardown deletes the sandbox Pod.
