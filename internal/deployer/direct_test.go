@@ -240,6 +240,7 @@ func TestDirectDeployer_Status_HealthyDeployment(t *testing.T) {
 		},
 		Status: appsv1.DeploymentStatus{
 			ObservedGeneration: 1,
+			Replicas:           2,
 			AvailableReplicas:  2,
 			UpdatedReplicas:    2,
 		},
@@ -613,7 +614,7 @@ func TestDirectDeployer_Status_StatefulSetHealth(t *testing.T) {
 
 	assert.Equal(t, "Healthy", statusMap["db"].Health)
 	assert.Equal(t, "Progressing", statusMap["db-progressing"].Health)
-	assert.Equal(t, "Degraded", statusMap["db-degraded"].Health)
+	assert.Equal(t, "Progressing", statusMap["db-degraded"].Health)
 }
 
 func TestDirectDeployer_Deploy_UpdatesExisting(t *testing.T) {
@@ -1123,6 +1124,7 @@ func TestDirectDeployer_StatusEnrichesDeploymentMessage(t *testing.T) {
 				},
 				Status: appsv1.DeploymentStatus{
 					ObservedGeneration: 2,
+					Replicas:           1,
 					ReadyReplicas:      1,
 					UpdatedReplicas:    1,
 					AvailableReplicas:  1,
@@ -1317,6 +1319,33 @@ func TestDirectDeployer_StatusEnrichesDeploymentMessage(t *testing.T) {
 			wantHealth:   "Progressing",
 			wantContains: []string{"0/1", "OOMKilled"},
 		},
+		{
+			name: "rolling update with old available replica stays Progressing",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "api-rollout",
+					Namespace:  "preview",
+					Generation: 2,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "api",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 2,
+					Replicas:           2,
+					UpdatedReplicas:    1,
+					AvailableReplicas:  1,
+					ReadyReplicas:      1,
+				},
+			},
+			wantHealth:   "Progressing",
+			wantContains: []string{"1/1"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1338,4 +1367,62 @@ func TestDirectDeployer_StatusEnrichesDeploymentMessage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDirectDeployer_StatusDaemonSet(t *testing.T) {
+	s := testScheme()
+	env := testEnv("env-ds", "preview", "same")
+	dsProgressing := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "agent-progressing",
+			Namespace:  "preview",
+			Generation: 2,
+			Labels: map[string]string{
+				"divergedev.com/environment": "env-ds",
+				"divergedev.com/managed-by":  "diverge",
+				"divergedev.com/service":     "agent",
+			},
+		},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration:     2,
+			DesiredNumberScheduled: 2,
+			UpdatedNumberScheduled: 1,
+			NumberAvailable:        1,
+			NumberReady:            1,
+		},
+	}
+	dsHealthy := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "agent-healthy",
+			Namespace:  "preview",
+			Generation: 2,
+			Labels: map[string]string{
+				"divergedev.com/environment": "env-ds",
+				"divergedev.com/managed-by":  "diverge",
+				"divergedev.com/service":     "agent",
+			},
+		},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration:     2,
+			DesiredNumberScheduled: 2,
+			UpdatedNumberScheduled: 2,
+			NumberAvailable:        2,
+			NumberReady:            2,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(dsProgressing, dsHealthy).Build()
+	d := NewDirectDeployer(c, nil)
+
+	statuses, err := d.Status(context.Background(), env)
+	require.NoError(t, err)
+	require.Len(t, statuses, 2)
+
+	byName := make(map[string]ServiceStatus, len(statuses))
+	for _, st := range statuses {
+		byName[st.Name] = st
+	}
+	assert.Equal(t, "Progressing", byName["agent-progressing"].Health)
+	assert.Contains(t, byName["agent-progressing"].Message, "1/2 ready")
+	assert.Equal(t, "Healthy", byName["agent-healthy"].Health)
+	assert.Empty(t, byName["agent-healthy"].Message)
 }

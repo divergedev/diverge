@@ -730,4 +730,32 @@ func TestGitHubWebhook_ExternalURL(t *testing.T) {
 			assert.Equal(t, tt.wantURL, env.Spec.Routing.ExternalURL)
 		})
 	}
+
+	t.Run("preserves existing ExternalURL when neither config nor default sets one", func(t *testing.T) {
+		fakeK8s := newTestClient()
+		envName := previewEnvName("pr", "team/web", 77)
+		require.NoError(t, fakeK8s.Create(context.Background(), &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: envName, Namespace: "preview"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Routing: divergeiov1alpha1.EnvironmentRouting{ExternalURL: "https://existing.example.com"},
+			},
+		}))
+		handler := &GitHubWebhookHandler{
+			Client:        fakeK8s,
+			Config:        WebhookConfig{SecretToken: "secret"},
+			ConfigFetcher: &staticConfigFetcher{data: []byte("spec:\n  serviceName: web\n")},
+			DefaultNS:     "preview",
+		}
+		body := `{"action": "synchronize", "pull_request": {"number": 77, "head": {"ref": "feat/url", "sha": "bbb222333"}, "base": {"ref": "main"}}, "repository": {"full_name": "team/web"}}`
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
+		req.Header.Set("X-Hub-Signature-256", generateSignature("secret", body))
+		req.Header.Set("X-GitHub-Event", "pull_request")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		var env divergeiov1alpha1.Environment
+		require.NoError(t, fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "preview"}, &env))
+		assert.Equal(t, "https://existing.example.com", env.Spec.Routing.ExternalURL)
+	})
 }

@@ -87,6 +87,9 @@ func (r *EnvironmentReconciler) reconcileDeploy(ctx context.Context, env *diverg
 		statuses, statusErr := r.Deployer.Status(tCtxS, env)
 		cancelS()
 		if statusErr != nil {
+			if res, expired, reapErr := r.reapIfTTLExpired(ctx, env, time.Now()); expired || reapErr != nil {
+				return res, true, reapErr
+			}
 			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 				Type:               "ServicesReady",
 				Status:             metav1.ConditionUnknown,
@@ -107,13 +110,19 @@ func (r *EnvironmentReconciler) reconcileDeploy(ctx context.Context, env *diverg
 				if label == "" {
 					label = s.Service
 				}
-				detail = fmt.Sprintf("%s: %s", label, s.Health)
+				if s.Health == "Healthy" && s.SyncStatus == "OutOfSync" {
+					detail = fmt.Sprintf("%s: %s", label, s.SyncStatus)
+				} else {
+					detail = fmt.Sprintf("%s: %s", label, s.Health)
+				}
 			}
 			switch s.Health {
 			case "Degraded", "Failed":
 				degradedMsgs = append(degradedMsgs, detail)
 			case "Healthy":
-				// ready
+				if s.SyncStatus == "OutOfSync" {
+					progressingMsgs = append(progressingMsgs, detail)
+				}
 			default:
 				progressingMsgs = append(progressingMsgs, detail)
 			}
@@ -128,11 +137,21 @@ func (r *EnvironmentReconciler) reconcileDeploy(ctx context.Context, env *diverg
 				Message:            msg,
 			})
 			env.Status.Phase = derivePhase(env.Status.Conditions)
+			if r.StatusReporter != nil && !isPreviewGroupChildEnvironment(env) {
+				notifyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				if err := r.StatusReporter.PostCommitStatus(notifyCtx, env, "failed", msg); err != nil {
+					log.FromContext(ctx).Error(err, "failed to post commit status")
+				}
+				cancel()
+			}
 			r.notifyFailed(ctx, env, msg)
 			res, retErr := r.updateStatusWithRequeue(ctx, env, statusBase, nil, 0)
 			return res, true, retErr
 		}
 		if len(progressingMsgs) > 0 {
+			if res, expired, reapErr := r.reapIfTTLExpired(ctx, env, time.Now()); expired || reapErr != nil {
+				return res, true, reapErr
+			}
 			msg := strings.Join(progressingMsgs, "; ")
 			meta.SetStatusCondition(&env.Status.Conditions, metav1.Condition{
 				Type:               "ServicesReady",

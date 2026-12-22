@@ -307,3 +307,25 @@ func TestMaliciousHeaderKeyInRenderedTemplate(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderReadyTemplate_MagicLinksPreserveQueryAndFragment(t *testing.T) {
+	env := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-42"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Source:  v1alpha1.EnvironmentSource{Branch: "feat/links"},
+			Deploy:  v1alpha1.EnvironmentDeploy{Mode: "delta"},
+			Routing: v1alpha1.EnvironmentRouting{HeaderKey: "x-diverge-env"},
+		},
+		Status: v1alpha1.EnvironmentStatus{
+			URL:       "https://previews.example.com/?foo=bar#sec",
+			CreatedAt: &metav1.Time{Time: time.Now()},
+		},
+	}
+	data := buildTemplateData(env, "")
+	res, err := renderTemplate(readyTemplate, data)
+	require.NoError(t, err)
+
+	assert.Contains(t, res, "https://previews.example.com/?_diverge_env=mr-42&foo=bar#sec")
+	assert.Contains(t, res, "https://previews.example.com/?_diverge_env=clear&foo=bar#sec")
+	assert.NotContains(t, res, "?foo=bar?_diverge_env")
+}

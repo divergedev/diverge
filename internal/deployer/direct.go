@@ -746,6 +746,36 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 		})
 	}
 
+	// Check DaemonSets during active readiness checks (skip on teardown to
+	// preserve least-privilege optional-kind RBAC expectations).
+	if env.DeletionTimestamp.IsZero() {
+		var dsList appsv1.DaemonSetList
+		if err := targetClient.List(ctx, &dsList,
+			client.InNamespace(targetNS),
+			client.MatchingLabelsSelector{Selector: selector},
+		); err != nil {
+			if !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
+				return nil, fmt.Errorf("failed to list daemonsets: %w", err)
+			}
+		} else {
+			for i := range dsList.Items {
+				ds := &dsList.Items[i]
+				health := daemonSetHealth(ds)
+				var msg string
+				if health != "Healthy" {
+					msg = fmt.Sprintf("%s: %d/%d ready", ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+				}
+				result = append(result, ServiceStatus{
+					Name:       ds.Name,
+					Service:    ds.Labels["divergedev.com/service"],
+					SyncStatus: "Applied",
+					Health:     health,
+					Message:    msg,
+				})
+			}
+		}
+	}
+
 	// During teardown, keep the drain gate closed while managed Jobs or preview Pods
 	// are still terminating so database Secrets and feature ConfigMaps are not deleted
 	// out from under active containers.
@@ -904,7 +934,21 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 		return "Progressing"
 	}
 
-	if dep.Status.AvailableReplicas >= desired && dep.Status.UpdatedReplicas >= desired {
+	if dep.Status.Replicas == dep.Status.UpdatedReplicas &&
+		dep.Status.UpdatedReplicas >= desired &&
+		dep.Status.AvailableReplicas >= dep.Status.UpdatedReplicas {
+		return "Healthy"
+	}
+	return "Progressing"
+}
+
+// daemonSetHealth determines the health of a DaemonSet based on its rollout status.
+func daemonSetHealth(ds *appsv1.DaemonSet) string {
+	if ds.Status.ObservedGeneration < ds.Generation {
+		return "Progressing"
+	}
+	if ds.Status.DesiredNumberScheduled == ds.Status.UpdatedNumberScheduled &&
+		ds.Status.NumberAvailable >= ds.Status.DesiredNumberScheduled {
 		return "Healthy"
 	}
 	return "Progressing"
@@ -912,6 +956,9 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 
 // statefulSetHealth determines the health of a StatefulSet.
 // CR3: Checks ObservedGeneration before declaring healthy.
+// Zero ready replicas during a template update (Generation > 1) stays
+// Progressing so normal single-replica pod replacement does not trigger a
+// premature failure before the replacement Pod starts.
 func statefulSetHealth(sts *appsv1.StatefulSet) string {
 	desired := int32(1)
 	if sts.Spec.Replicas != nil {
@@ -925,9 +972,6 @@ func statefulSetHealth(sts *appsv1.StatefulSet) string {
 
 	if sts.Status.ReadyReplicas >= desired && sts.Status.UpdatedReplicas >= desired {
 		return "Healthy"
-	}
-	if sts.Status.ReadyReplicas == 0 && sts.Generation > 1 {
-		return "Degraded"
 	}
 	return "Progressing"
 }

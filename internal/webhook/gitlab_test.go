@@ -921,4 +921,35 @@ func TestGitLabWebhook_ExternalURL(t *testing.T) {
 			assert.Equal(t, tt.wantURL, env.Spec.Routing.ExternalURL)
 		})
 	}
+
+	t.Run("preserves existing ExternalURL when neither config nor default sets one", func(t *testing.T) {
+		fakeK8s := newTestClient()
+		envName := previewEnvName("mr", "team/web", 77)
+		require.NoError(t, fakeK8s.Create(context.Background(), &divergeiov1alpha1.Environment{
+			ObjectMeta: metav1.ObjectMeta{Name: envName, Namespace: "preview"},
+			Spec: divergeiov1alpha1.EnvironmentSpec{
+				Routing: divergeiov1alpha1.EnvironmentRouting{ExternalURL: "https://existing.example.com"},
+			},
+		}))
+		handler := &GitLabWebhookHandler{
+			Client:        fakeK8s,
+			Config:        WebhookConfig{SecretToken: "gl-sec"},
+			ConfigFetcher: &staticConfigFetcher{data: []byte("spec:\n  serviceName: web\n")},
+			DefaultNS:     "preview",
+		}
+		body := `{
+			"object_kind": "merge_request",
+			"object_attributes": {"iid": 77, "action": "update", "oldrev": "000", "source_branch": "feat/url", "last_commit": {"id": "bbb222333"}},
+			"project": {"path_with_namespace": "team/web"}
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/gitlab-webhook", strings.NewReader(body))
+		req.Header.Set("X-Gitlab-Token", "gl-sec")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		var env divergeiov1alpha1.Environment
+		require.NoError(t, fakeK8s.Get(context.Background(), client.ObjectKey{Name: envName, Namespace: "preview"}, &env))
+		assert.Equal(t, "https://existing.example.com", env.Spec.Routing.ExternalURL)
+	})
 }
