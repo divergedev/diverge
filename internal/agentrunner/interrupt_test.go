@@ -271,3 +271,62 @@ func TestHandleInterrupt_OversizedDiffAbortsBoundedWithoutUpload(t *testing.T) {
 	assert.Empty(t, rec.CheckpointSHA256)
 	assert.Contains(t, rec.Error, "exceeds")
 }
+
+func TestCaptureBoundedCheckpointDiff_ReturnsPromptlyOnContextExpiryWithStuckHelper(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, exec.Command("git", "init", ws).Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.email", "test@example.com").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.name", "Test").Run())
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, exec.Command("git", "-C", ws, "add", ".").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "commit", "-m", "init").Run())
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n// modified\n"), 0644))
+
+	helperPath := filepath.Join(t.TempDir(), "stuck-diff.sh")
+	helperScript := "#!/bin/sh\ntrap '' TERM\nexec 2>/dev/null\nsleep 30\n"
+	require.NoError(t, os.WriteFile(helperPath, []byte(helperScript), 0755))
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "diff.external", helperPath).Run())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, overflow, err := captureBoundedCheckpointDiff(ctx, OSCommandExecutor{}, ws, "HEAD", maxCheckpointPatchBytes)
+	elapsed := time.Since(start)
+	assert.False(t, overflow)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, 2*time.Second, "stdout read must unblock promptly on context expiry")
+}
+
+func TestCaptureBoundedCheckpointDiff_StopsReadingAtCap(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, exec.Command("git", "init", ws).Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.email", "test@example.com").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "user.name", "Test").Run())
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0644))
+	require.NoError(t, exec.Command("git", "-C", ws, "add", ".").Run())
+	require.NoError(t, exec.Command("git", "-C", ws, "commit", "-m", "init").Run())
+
+	// 1) Finite untracked file larger than the cap returns overflow without returning patch bytes.
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "big.txt"), bytes.Repeat([]byte("a"), 128*1024), 0644))
+	require.NoError(t, exec.Command("git", "-C", ws, "add", "-N", "big.txt").Run())
+	patch, overflow, err := captureBoundedCheckpointDiff(context.Background(), OSCommandExecutor{}, ws, "HEAD", 4096)
+	require.NoError(t, err)
+	assert.True(t, overflow)
+	assert.Nil(t, patch)
+
+	// 2) Infinite-output external diff helper terminates promptly with overflow=true, proving
+	//    the OS-executor reader stops at the cap rather than buffering the entire stream.
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n// changed\n"), 0644))
+	streamHelper := filepath.Join(t.TempDir(), "infinite-diff.sh")
+	require.NoError(t, os.WriteFile(streamHelper, []byte("#!/bin/sh\nyes 0123456789abcdef\n"), 0755))
+	require.NoError(t, exec.Command("git", "-C", ws, "config", "diff.external", streamHelper).Run())
+
+	start := time.Now()
+	patch, overflow, err = captureBoundedCheckpointDiff(context.Background(), OSCommandExecutor{}, ws, "HEAD", 4096)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.True(t, overflow)
+	assert.Nil(t, patch)
+	assert.Less(t, elapsed, 2*time.Second, "bounded reader must stop infinite diff stream promptly")
+}
