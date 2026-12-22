@@ -322,10 +322,11 @@ func main() {
 	}
 
 	deps := registry.Deps{
-		Client: mgr.GetClient(),
-		Config: mgr.GetConfig(),
-		Scheme: mgr.GetScheme(),
-		Logger: ctrl.Log,
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Config:    mgr.GetConfig(),
+		Scheme:    mgr.GetScheme(),
+		Logger:    ctrl.Log,
 	}
 	clusterMgr := multicluster.NewManager(mgr.GetClient(), nil, mgr.GetConfig(), mgr.GetScheme())
 

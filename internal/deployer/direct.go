@@ -74,6 +74,7 @@ func WithClusterClients(resolver multicluster.Resolver) DirectDeployerOption {
 // via Server-Side Apply, without requiring ArgoCD.
 type DirectDeployer struct {
 	Client             client.Client
+	APIReader          client.Reader
 	Fetcher            ManifestFetcher
 	ClusterClients     multicluster.Resolver
 	AllowedKinds       map[string]bool
@@ -682,7 +683,7 @@ func isControllerDeferredSecret(env *v1alpha1.Environment, name string) bool {
 
 // Status returns the deployment status of resources managed by this deployer.
 func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) ([]ServiceStatus, error) {
-	targetClient, _, err := d.resolveClient(ctx, env)
+	targetClient, isRemote, err := d.resolveClient(ctx, env)
 	if err != nil {
 		if !env.DeletionTimestamp.IsZero() {
 			if _, isVal := multicluster.IsValidationError(err); isVal && !multicluster.HasConfirmedRemoteTarget(env) {
@@ -746,32 +747,41 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 		})
 	}
 
-	// Check DaemonSets during active readiness checks (skip on teardown to
-	// preserve least-privilege optional-kind RBAC expectations).
+	// Check DaemonSets during active readiness checks using an uncached reader
+	// (skip on teardown and never register a DaemonSet informer on the cached
+	// hub client, since shipped RBAC roles omit DaemonSet watch permissions).
 	if env.DeletionTimestamp.IsZero() {
-		var dsList appsv1.DaemonSetList
-		if err := targetClient.List(ctx, &dsList,
-			client.InNamespace(targetNS),
-			client.MatchingLabelsSelector{Selector: selector},
-		); err != nil {
-			if !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
-				return nil, fmt.Errorf("failed to list daemonsets: %w", err)
-			}
-		} else {
-			for i := range dsList.Items {
-				ds := &dsList.Items[i]
-				health := daemonSetHealth(ds)
-				var msg string
-				if health != "Healthy" {
-					msg = fmt.Sprintf("%s: %d/%d ready", ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+		var dsReader client.Reader
+		if isRemote {
+			dsReader = targetClient
+		} else if d.APIReader != nil {
+			dsReader = d.APIReader
+		}
+		if dsReader != nil {
+			var dsList appsv1.DaemonSetList
+			if err := dsReader.List(ctx, &dsList,
+				client.InNamespace(targetNS),
+				client.MatchingLabelsSelector{Selector: selector},
+			); err != nil {
+				if !apierrors.IsForbidden(err) && !meta.IsNoMatchError(err) {
+					return nil, fmt.Errorf("failed to list daemonsets: %w", err)
 				}
-				result = append(result, ServiceStatus{
-					Name:       ds.Name,
-					Service:    ds.Labels["divergedev.com/service"],
-					SyncStatus: "Applied",
-					Health:     health,
-					Message:    msg,
-				})
+			} else {
+				for i := range dsList.Items {
+					ds := &dsList.Items[i]
+					health := daemonSetHealth(ds)
+					var msg string
+					if health != "Healthy" {
+						msg = fmt.Sprintf("%s: %d/%d ready", ds.Name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+					}
+					result = append(result, ServiceStatus{
+						Name:       ds.Name,
+						Service:    ds.Labels["divergedev.com/service"],
+						SyncStatus: "Applied",
+						Health:     health,
+						Message:    msg,
+					})
+				}
 			}
 		}
 	}
@@ -919,7 +929,13 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 		desired = *dep.Spec.Replicas
 	}
 
-	// Check for terminal rollout failure conditions first
+	// Don't report healthy or stale terminal failures before the controller
+	// observes the latest Deployment generation.
+	if dep.Status.ObservedGeneration < dep.Generation {
+		return "Progressing"
+	}
+
+	// Check for terminal rollout failure conditions
 	for _, cond := range dep.Status.Conditions {
 		if cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == "True" {
 			return "Degraded"
@@ -927,11 +943,6 @@ func deploymentHealth(dep *appsv1.Deployment) string {
 		if cond.Type == appsv1.DeploymentProgressing && cond.Status == "False" {
 			return "Degraded"
 		}
-	}
-
-	// Don't report healthy if the controller hasn't observed the latest generation
-	if dep.Status.ObservedGeneration < dep.Generation {
-		return "Progressing"
 	}
 
 	if dep.Status.Replicas == dep.Status.UpdatedReplicas &&

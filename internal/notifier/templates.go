@@ -63,6 +63,30 @@ func shellArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func setRawQueryParam(rawQuery, key, value string) string {
+	var parts []string
+	if rawQuery != "" {
+		for _, part := range strings.Split(rawQuery, "&") {
+			if part == "" {
+				continue
+			}
+			k := part
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				k = part[:eq]
+			}
+			if decoded, err := url.QueryUnescape(k); err == nil && decoded == key {
+				continue
+			}
+			if k == key {
+				continue
+			}
+			parts = append(parts, part)
+		}
+	}
+	parts = append(parts, url.QueryEscape(key)+"="+url.QueryEscape(value))
+	return strings.Join(parts, "&")
+}
+
 func buildDivergeEnvLink(rawURL, headerValue, fallbackName string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -76,11 +100,9 @@ func buildDivergeEnvLink(rawURL, headerValue, fallbackName string) string {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return trimmed
 	}
-	q := parsed.Query()
 	if envVal != "" {
-		q.Set("_diverge_env", envVal)
+		parsed.RawQuery = setRawQueryParam(parsed.RawQuery, "_diverge_env", envVal)
 	}
-	parsed.RawQuery = q.Encode()
 	return parsed.String()
 }
 
@@ -93,9 +115,7 @@ func buildDivergeExitLink(rawURL string) string {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return trimmed
 	}
-	q := parsed.Query()
-	q.Set("_diverge_env", "clear")
-	parsed.RawQuery = q.Encode()
+	parsed.RawQuery = setRawQueryParam(parsed.RawQuery, "_diverge_env", "clear")
 	return parsed.String()
 }
 

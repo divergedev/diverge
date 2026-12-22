@@ -1412,6 +1412,7 @@ func TestDirectDeployer_StatusDaemonSet(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(dsProgressing, dsHealthy).Build()
 	d := NewDirectDeployer(c, nil)
+	d.APIReader = c
 
 	statuses, err := d.Status(context.Background(), env)
 	require.NoError(t, err)
@@ -1425,4 +1426,62 @@ func TestDirectDeployer_StatusDaemonSet(t *testing.T) {
 	assert.Contains(t, byName["agent-progressing"].Message, "1/2 ready")
 	assert.Equal(t, "Healthy", byName["agent-healthy"].Health)
 	assert.Empty(t, byName["agent-healthy"].Message)
+}
+
+func TestDirectDeployer_StatusSkipsCachedDaemonSetListWithoutAPIReader(t *testing.T) {
+	s := testScheme()
+	env := testEnv("env-no-ds", "preview", "same")
+	replicas := int32(1)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "api",
+			Namespace:  "preview",
+			Generation: 1,
+			Labels: map[string]string{
+				"divergedev.com/environment": "env-no-ds",
+				"divergedev.com/managed-by":  "diverge",
+				"divergedev.com/service":     "api",
+			},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			AvailableReplicas:  1,
+			ReadyReplicas:      1,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(dep).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*appsv1.DaemonSetList); ok {
+				return context.DeadlineExceeded
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	d := NewDirectDeployer(c, nil)
+
+	statuses, err := d.Status(context.Background(), env)
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	assert.Equal(t, "Healthy", statuses[0].Health)
+}
+
+func TestDeploymentHealth_ObservedGenerationPrecedesTerminalConditions(t *testing.T) {
+	replicas := int32(1)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "api",
+			Generation: 2,
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Conditions: []appsv1.DeploymentCondition{
+				{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded"},
+			},
+		},
+	}
+	assert.Equal(t, "Progressing", deploymentHealth(dep))
 }

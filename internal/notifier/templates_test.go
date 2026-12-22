@@ -325,7 +325,20 @@ func TestRenderReadyTemplate_MagicLinksPreserveQueryAndFragment(t *testing.T) {
 	res, err := renderTemplate(readyTemplate, data)
 	require.NoError(t, err)
 
-	assert.Contains(t, res, "https://previews.example.com/?_diverge_env=mr-42&foo=bar#sec")
-	assert.Contains(t, res, "https://previews.example.com/?_diverge_env=clear&foo=bar#sec")
+	assert.Contains(t, res, "https://previews.example.com/?foo=bar&_diverge_env=mr-42#sec")
+	assert.Contains(t, res, "https://previews.example.com/?foo=bar&_diverge_env=clear#sec")
 	assert.NotContains(t, res, "?foo=bar?_diverge_env")
+
+	t.Run("preserves semicolon-bearing query components", func(t *testing.T) {
+		semiEnv := env.DeepCopy()
+		semiEnv.Status.URL = "https://previews.example.com/?next=a;b&_diverge_env=old#sec"
+		semiData := buildTemplateData(semiEnv, "")
+		semiRes, semiErr := renderTemplate(readyTemplate, semiData)
+		require.NoError(t, semiErr)
+
+		assert.Contains(t, semiRes, "[✨ 1-Click Magic Link](https://previews.example.com/?next=a;b&_diverge_env=mr-42#sec)")
+		assert.Contains(t, semiRes, "[Exit Preview](https://previews.example.com/?next=a;b&_diverge_env=clear#sec)")
+		assert.Contains(t, semiRes, "[Magic Link](https://previews.example.com/?next=a;b&_diverge_env=mr-42#sec)")
+		assert.NotContains(t, semiRes, "[✨ 1-Click Magic Link](https://previews.example.com/?next=a;b&_diverge_env=old")
+	})
 }

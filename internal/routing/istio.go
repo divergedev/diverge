@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -233,7 +234,11 @@ func (r *IstioRouter) Teardown(ctx context.Context, env *v1alpha1.Environment) e
 	return nil
 }
 
-// GetExternalURL returns the environment's external URL.
+// GetExternalURL returns the environment's external URL by substituting
+// {env} in the routing template, or an empty string if none is configured.
 func (r *IstioRouter) GetExternalURL(env *v1alpha1.Environment) string {
+	if env != nil && env.Spec.Routing.ExternalURL != "" {
+		return strings.ReplaceAll(env.Spec.Routing.ExternalURL, "{env}", env.Name)
+	}
 	return ""
 }
