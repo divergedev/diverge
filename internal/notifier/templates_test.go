@@ -127,6 +127,25 @@ func TestTemplateWithEmptyBaseURL(t *testing.T) {
 	assert.NotContains(t, res, "curl -H")
 }
 
+func TestRenderReadyTemplate_EmptyURLOmitsRow(t *testing.T) {
+	data := TemplateData{
+		Name:        "pr-123",
+		Branch:      "feature-x",
+		Mode:        "ephemeral",
+		URL:         "",
+		NumServices: 1,
+		Duration:    "1m",
+		Services:    []string{"svc1"},
+		BaseURL:     "",
+		ExpiryTime:  "2023-01-01T00:00:00Z",
+	}
+	res, err := renderTemplate(readyTemplate, data)
+	require.NoError(t, err)
+	assert.NotContains(t, res, "| **URL** |")
+	assert.NotContains(t, res, "[🔗 Open Preview]()")
+	assert.Contains(t, res, "| **Status** | ✅ Running |\n| **Environment** | `pr-123` |")
+}
+
 // BuildTemplateData helpers
 func TestBuildTemplateData(t *testing.T) {
 	now := time.Now()

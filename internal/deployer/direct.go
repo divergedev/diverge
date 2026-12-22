@@ -713,12 +713,19 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 	); err != nil {
 		return nil, fmt.Errorf("failed to list deployments: %w", err)
 	}
-	for _, dep := range deployList.Items {
+	for i := range deployList.Items {
+		dep := &deployList.Items[i]
+		health := deploymentHealth(dep)
+		var msg string
+		if health != "Healthy" {
+			msg = deploymentStatusMessage(ctx, targetClient, env, targetNS, dep)
+		}
 		result = append(result, ServiceStatus{
 			Name:       dep.Name,
 			Service:    dep.Labels["divergedev.com/service"],
 			SyncStatus: "Applied",
-			Health:     deploymentHealth(&dep),
+			Health:     health,
+			Message:    msg,
 		})
 	}
 
@@ -791,6 +798,87 @@ func (d *DirectDeployer) Status(ctx context.Context, env *v1alpha1.Environment) 
 
 func isCloneBaselineEnv(env *v1alpha1.Environment) bool {
 	return env != nil && env.Spec.ServiceConfig != nil && env.Spec.ServiceConfig.CloneBaseline
+}
+
+func deploymentStatusMessage(ctx context.Context, targetClient client.Client, env *v1alpha1.Environment, targetNS string, dep *appsv1.Deployment) string {
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	parts := []string{fmt.Sprintf("%s: %d/%d ready", dep.Name, dep.Status.ReadyReplicas, desired)}
+
+	for _, cond := range dep.Status.Conditions {
+		if (cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == corev1.ConditionTrue) ||
+			(cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse) {
+			switch {
+			case cond.Reason != "" && cond.Message != "":
+				parts = append(parts, fmt.Sprintf("%s: %s", cond.Reason, cond.Message))
+			case cond.Message != "":
+				parts = append(parts, cond.Message)
+			case cond.Reason != "":
+				parts = append(parts, cond.Reason)
+			}
+		}
+	}
+
+	var podSelector labels.Selector
+	if dep.Spec.Selector != nil && (len(dep.Spec.Selector.MatchLabels) > 0 || len(dep.Spec.Selector.MatchExpressions) > 0) {
+		if sel, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector); err == nil {
+			podSelector = sel
+		}
+	}
+	if podSelector == nil && env != nil {
+		selSet := map[string]string{
+			"divergedev.com/environment": env.Name,
+		}
+		if svc := dep.Labels["divergedev.com/service"]; svc != "" {
+			selSet["divergedev.com/service"] = svc
+		}
+		if isCloneBaselineEnv(env) {
+			selSet[v1alpha1.LabelEnvironmentNamespace] = env.Namespace
+		}
+		podSelector = labels.SelectorFromSet(selSet)
+	}
+
+	if podSelector != nil && targetClient != nil {
+		var podList corev1.PodList
+		if err := targetClient.List(ctx, &podList,
+			client.InNamespace(targetNS),
+			client.MatchingLabelsSelector{Selector: podSelector},
+		); err == nil {
+			seen := make(map[string]bool)
+			var reasons []string
+			addReason := func(reason string) {
+				if reason == "" || seen[reason] {
+					return
+				}
+				seen[reason] = true
+				reasons = append(reasons, reason)
+			}
+			for i := range podList.Items {
+				pod := &podList.Items[i]
+				for _, cs := range pod.Status.InitContainerStatuses {
+					if cs.State.Waiting != nil {
+						addReason(cs.State.Waiting.Reason)
+					} else if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+						addReason(cs.State.Terminated.Reason)
+					}
+				}
+				for _, cs := range pod.Status.ContainerStatuses {
+					if cs.State.Waiting != nil {
+						addReason(cs.State.Waiting.Reason)
+					} else if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+						addReason(cs.State.Terminated.Reason)
+					}
+				}
+			}
+			if len(reasons) > 0 {
+				parts = append(parts, strings.Join(reasons, ", "))
+			}
+		}
+	}
+
+	return strings.Join(parts, "; ")
 }
 
 // deploymentHealth determines the health of a Deployment based on its rollout status.

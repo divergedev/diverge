@@ -256,3 +256,39 @@ spec:
 	// editorconfig-checker-enable
 	require.ErrorContains(t, err, "spec.namespace is required when spec.cloneBaseline is true")
 }
+
+func TestParseDotDivergeConfig_ExternalURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr string
+	}{
+		{name: "unset", url: ""},
+		{name: "valid https", url: "https://preview.example.com"},
+		{name: "valid http", url: "http://localhost:8080/app"},
+		{name: "valid with env placeholder", url: "https://{env}.preview.example.com/app"},
+		{name: "missing scheme", url: "preview.example.com", wantErr: "must use http:// or https://"},
+		{name: "ftp scheme rejected", url: "ftp://preview.example.com", wantErr: "must use http:// or https://"},
+		{name: "javascript scheme rejected", url: "javascript:alert(1)", wantErr: "must use http:// or https://"},
+		{name: "missing host", url: "https:///path", wantErr: "must include a non-empty host"},
+		{name: "whitespace rejected", url: "https://preview.example.com/a b", wantErr: "must not contain whitespace or control characters"},
+		{name: "control char rejected", url: "https://preview.example.com/a\nb", wantErr: "must not contain whitespace or control characters"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := "spec:\n  serviceName: payments-api\n  routing:\n    externalUrl: " + `"` + tt.url + `"` + "\n"
+			if tt.url == "https://preview.example.com/a\nb" {
+				input = "spec:\n  serviceName: payments-api\n  routing:\n    externalUrl: \"https://preview.example.com/a\\nb\"\n"
+			}
+			cfg, err := ParseDotDivergeConfig([]byte(input))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.url, cfg.Spec.Routing.ExternalURL)
+		})
+	}
+}

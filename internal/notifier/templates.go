@@ -97,7 +97,9 @@ const readyTmplStr = `## 🟢 Diverge Preview Environment — Ready!
 | Field | Value |
 |-------|-------|
 | **Status** | ✅ Running |
+{{- if .URL}}
 | **URL** | [🔗 Open Preview]({{.URL}}){{if .BaseURL}} • [✨ 1-Click Magic Link]({{.BaseURL}}?_diverge_env={{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}) ([Exit Preview]({{.BaseURL}}?_diverge_env=clear)){{else if .URL}} • [✨ 1-Click Magic Link]({{.URL}}?_diverge_env={{if .HeaderValue}}{{.HeaderValue | sanitize}}{{else}}{{.Name | sanitize}}{{end}}) ([Exit Preview]({{.URL}}?_diverge_env=clear)){{end}} |
+{{- end}}
 | **Environment** | ` + "`{{.Name | sanitize}}`" + ` |
 | **Branch** | ` + "`{{.Branch | sanitize}}`" + ` |
 | **Deploy Mode** | {{.Mode | sanitize}} ({{.NumServices}} services deployed) |

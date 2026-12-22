@@ -43,6 +43,7 @@ type GitLabWebhookHandler struct {
 	Policy                WebhookAdmissionPolicy
 	DefaultTTL            time.Duration
 	DefaultHibernateAfter time.Duration
+	DefaultExternalURL    string
 }
 
 // GitLabMRObjectAttributes decodes the object_attributes block of a GitLab MR webhook payload.
@@ -437,6 +438,7 @@ func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 					env.Spec.ServiceConfig = nil
 					env.Spec.Deploy.ChangedServices = nil
 					env.Spec.Routing.HeaderKey = ""
+					env.Spec.Routing.ExternalURL = h.DefaultExternalURL
 				} else {
 					return err
 				}
@@ -451,11 +453,17 @@ func (h *GitLabWebhookHandler) reconcileEnvironment(ctx context.Context, payload
 				env.Spec.Deploy.ChangedServices = []string{cfg.Spec.ServiceName}
 				env.Spec.Deploy.Namespace = "same"
 				env.Spec.Routing.HeaderKey = cfg.Spec.Routing.HeaderKey
+				if cfg.Spec.Routing.ExternalURL != "" {
+					env.Spec.Routing.ExternalURL = cfg.Spec.Routing.ExternalURL
+				} else {
+					env.Spec.Routing.ExternalURL = h.DefaultExternalURL
+				}
 			}
 		} else {
 			env.Spec.ServiceConfig = nil
 			env.Spec.Deploy.ChangedServices = nil
 			env.Spec.Routing.HeaderKey = ""
+			env.Spec.Routing.ExternalURL = h.DefaultExternalURL
 		}
 
 		return nil

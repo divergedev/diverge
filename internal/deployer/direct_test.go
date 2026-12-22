@@ -1090,3 +1090,252 @@ func TestDirectDeployer_CloneBaseline_DeployStatusTeardownPreservesBaseline(t *t
 	assert.True(t, apierrors.IsNotFound(spokeClient.Get(ctx, client.ObjectKey{Name: "mr-remote-directory-service", Namespace: "directory-service"}, &appsv1.Deployment{})))
 	assert.True(t, apierrors.IsNotFound(spokeClient.Get(ctx, client.ObjectKey{Name: "mr-remote-directory-service", Namespace: "directory-service"}, &corev1.Service{})))
 }
+
+func TestDirectDeployer_StatusEnrichesDeploymentMessage(t *testing.T) {
+	s := testScheme()
+	env := testEnv("env-1", "preview", "same")
+	replicas := int32(1)
+
+	tests := []struct {
+		name         string
+		dep          *appsv1.Deployment
+		pods         []client.Object
+		wantHealth   string
+		wantContains []string
+		wantEmptyMsg bool
+	}{
+		{
+			name: "healthy deployment omits message",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "api",
+					Namespace:  "preview",
+					Generation: 2,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "api",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 2,
+					ReadyReplicas:      1,
+					UpdatedReplicas:    1,
+					AvailableReplicas:  1,
+				},
+			},
+			wantHealth:   "Healthy",
+			wantEmptyMsg: true,
+		},
+		{
+			name: "progressing with ImagePullBackOff stays Progressing and includes reason",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "api",
+					Namespace:  "preview",
+					Generation: 1,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "api",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					ReadyReplicas:      0,
+				},
+			},
+			pods: []client.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "api-abc",
+						Namespace: "preview",
+						Labels:    map[string]string{"app": "api"},
+					},
+					Status: corev1.PodStatus{
+						ContainerStatuses: []corev1.ContainerStatus{
+							{
+								Name: "api",
+								State: corev1.ContainerState{
+									Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantHealth:   "Progressing",
+			wantContains: []string{"0/1", "ImagePullBackOff"},
+		},
+		{
+			name: "progressing with ErrImagePull init container stays Progressing and includes reason",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "api",
+					Namespace:  "preview",
+					Generation: 1,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "api",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					ReadyReplicas:      0,
+				},
+			},
+			pods: []client.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "api-init",
+						Namespace: "preview",
+						Labels:    map[string]string{"app": "api"},
+					},
+					Status: corev1.PodStatus{
+						InitContainerStatuses: []corev1.ContainerStatus{
+							{
+								Name: "migrate",
+								State: corev1.ContainerState{
+									Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull"},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantHealth:   "Progressing",
+			wantContains: []string{"0/1", "ErrImagePull"},
+		},
+		{
+			name: "degraded DeploymentProgressing=False includes condition and CrashLoopBackOff",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "api",
+					Namespace:  "preview",
+					Generation: 1,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "api",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					ReadyReplicas:      0,
+					Conditions: []appsv1.DeploymentCondition{
+						{
+							Type:    appsv1.DeploymentProgressing,
+							Status:  corev1.ConditionFalse,
+							Reason:  "ProgressDeadlineExceeded",
+							Message: "ReplicaSet timed out",
+						},
+					},
+				},
+			},
+			pods: []client.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "api-crash",
+						Namespace: "preview",
+						Labels:    map[string]string{"app": "api"},
+					},
+					Status: corev1.PodStatus{
+						ContainerStatuses: []corev1.ContainerStatus{
+							{
+								Name: "api",
+								State: corev1.ContainerState{
+									Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantHealth:   "Degraded",
+			wantContains: []string{"0/1", "ProgressDeadlineExceeded", "CrashLoopBackOff"},
+		},
+		{
+			name: "fallback selector finds pod with terminated error reason",
+			dep: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "worker",
+					Namespace:  "preview",
+					Generation: 1,
+					Labels: map[string]string{
+						"divergedev.com/environment": "env-1",
+						"divergedev.com/managed-by":  "diverge",
+						"divergedev.com/service":     "worker",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: &replicas,
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					ReadyReplicas:      0,
+				},
+			},
+			pods: []client.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "worker-1",
+						Namespace: "preview",
+						Labels: map[string]string{
+							"divergedev.com/environment": "env-1",
+							"divergedev.com/service":     "worker",
+						},
+					},
+					Status: corev1.PodStatus{
+						ContainerStatuses: []corev1.ContainerStatus{
+							{
+								Name: "worker",
+								State: corev1.ContainerState{
+									Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantHealth:   "Progressing",
+			wantContains: []string{"0/1", "OOMKilled"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := append([]client.Object{tt.dep}, tt.pods...)
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
+			d := NewDirectDeployer(c, nil)
+
+			statuses, err := d.Status(context.Background(), env)
+			require.NoError(t, err)
+			require.Len(t, statuses, 1)
+			assert.Equal(t, tt.wantHealth, statuses[0].Health)
+			if tt.wantEmptyMsg {
+				assert.Empty(t, statuses[0].Message)
+				return
+			}
+			for _, sub := range tt.wantContains {
+				assert.Contains(t, statuses[0].Message, sub)
+			}
+		})
+	}
+}
