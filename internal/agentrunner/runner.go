@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -501,11 +502,11 @@ func (r *Runner) ResolveToken() (string, error) {
 
 // logTranscript writes a driver's output line by line, so that a log collector
 // keeps each stream-json event as one entry.
-func (r *Runner) logTranscript(out string) {
-	if !r.Config.LogTranscript {
+func (r *Runner) logTranscript(out string, extraSecrets ...string) {
+	if r == nil || r.Config == nil || !r.Config.LogTranscript {
 		return
 	}
-	secrets := r.transcriptSecrets()
+	secrets := r.transcriptSecrets(extraSecrets...)
 	for _, line := range strings.Split(out, "\n") {
 		if line = strings.TrimSpace(line); line == "" {
 			continue
@@ -518,19 +519,66 @@ func (r *Runner) logTranscript(out string) {
 }
 
 // transcriptSecrets returns the run's credentials as they can appear in a
-// transcript: verbatim, and with the "&" of a signed URL escaped by a JSON encoder.
-func (r *Runner) transcriptSecrets() []string {
-	taskToken, _ := r.ResolveToken() // A run without a task token has none to redact.
+// transcript: verbatim, and with the "&" of a signed URL escaped by one or two
+// layers of JSON encoding. Results are sorted longest-first so shorter tokens
+// cannot partially match inside a longer secret or signed URL.
+func (r *Runner) transcriptSecrets(extraSecrets ...string) []string {
+	seen := make(map[string]struct{})
 	var secrets []string
-	for _, secret := range []string{
-		taskToken, r.Config.EgressToken, r.Config.SCMToken, r.Config.GitHubToken, r.Config.GitLabToken,
-		r.Config.TarballURL, r.Config.UploadPatchURL, r.Config.UploadMetaURL, r.Config.UploadCheckpointURL,
-	} {
-		secrets = append(secrets, secret)
-		if escaped := strings.ReplaceAll(secret, "&", `\u0026`); escaped != secret {
-			secrets = append(secrets, escaped)
+	add := func(secret string) {
+		if secret == "" {
+			return
+		}
+		for _, candidate := range []string{
+			secret,
+			strings.ReplaceAll(secret, "&", `\u0026`),
+			strings.ReplaceAll(secret, "&", `\\u0026`),
+		} {
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			secrets = append(secrets, candidate)
 		}
 	}
+
+	taskToken, _ := r.ResolveToken() // A run without a task token has none to redact.
+	add(taskToken)
+	for _, secret := range extraSecrets {
+		add(secret)
+	}
+	for _, secret := range []string{
+		r.Config.EgressToken, r.Config.SCMToken, r.Config.GitHubToken, r.Config.GitLabToken,
+		r.Config.TarballURL, r.Config.UploadPatchURL, r.Config.UploadMetaURL, r.Config.UploadCheckpointURL,
+	} {
+		add(secret)
+	}
+	if r.Config.RepoURL != "" {
+		if parsed, err := url.Parse(strings.TrimSpace(r.Config.RepoURL)); err == nil && parsed.User != nil {
+			if pw, ok := parsed.User.Password(); ok && pw != "" {
+				add(pw)
+			} else {
+				scheme := strings.ToLower(parsed.Scheme)
+				user := parsed.User.Username()
+				if (scheme == "http" || scheme == "https") && user != "" &&
+					user != "git" && user != "oauth2" && user != "x-access-token" {
+					add(user)
+				}
+			}
+		}
+	}
+	for _, envKey := range []string{
+		"ANTHROPIC_API_KEY",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GENERATIVE_AI_API_KEY",
+	} {
+		add(strings.TrimSpace(os.Getenv(envKey)))
+	}
+	slices.SortFunc(secrets, func(a, b string) int {
+		return len(b) - len(a)
+	})
 	return secrets
 }
 
@@ -1175,7 +1223,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				}
 				// A failure already carries the output in its error.
 				if err == nil || ctx.Err() != nil {
-					r.logTranscript(out)
+					r.logTranscript(out, token)
 				}
 				if err != nil {
 					if ctx.Err() != nil {

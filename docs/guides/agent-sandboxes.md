@@ -348,7 +348,7 @@ Diverge ships a reference sandbox entrypoint binary (`cmd/agent-runner`, package
 3. **Metered Build-Verify-Fix Loop (`1..DIVERGE_MAX_ITERATIONS`)**:
    - Reports token and USD consumption to `POST $DIVERGE_METER_URL` before each iteration, halting immediately on `429 Too Many Requests` (`ErrBudgetExceeded`) or `403 Forbidden` (`ErrModelDisallowed`).
    - Runs `DIVERGE_AGENT_CMD` and validates the fix using `DIVERGE_VERIFY_CMD` plus optional live HTTP health checks against `DIVERGE_PREVIEW_URL` with the `x-diverge-env` routing header.
-   - Prints the agent driver's output of every iteration to stdout when `DIVERGE_LOG_TRANSCRIPT=true`, with the run's own tokens and signed URLs redacted. Without it, the output is printed only when the driver fails. The output holds source code and prompts, so check who can read the sandbox logs first.
+   - When an agent driver (`DIVERGE_AGENT_DRIVER` / `CONVERGE_DRIVER`, not `DIVERGE_CODEMOD_ONLY`) is used and `DIVERGE_LOG_TRANSCRIPT=true`, prints the driver's output for successful and interrupted iterations line by line to stdout with the run's own tokens, ambient LLM provider API keys, and signed URLs redacted. Without it, or on non-interrupt driver failures, output is emitted only inside the failure error on stderr. The output holds source code and prompts, so check who can read the sandbox logs first.
    - Stages, commits (`fix(<task>): <objective>`), and pushes `DIVERGE_WORKING_BRANCH` once verification passes.
 
 ### Admission Webhooks & CEL `ValidatingAdmissionPolicy`
