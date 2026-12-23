@@ -513,9 +513,9 @@ func TestValidateMobileRedirectURI(t *testing.T) {
 		wantErr  bool
 	}{
 		{
-			name:     "valid https",
+			name:     "valid https preserves URI casing",
 			raw:      "https://Diverge.Example.com/auth/mobile/callback",
-			wantURI:  "https://diverge.example.com/auth/mobile/callback",
+			wantURI:  "https://Diverge.Example.com/auth/mobile/callback",
 			wantHost: "diverge.example.com",
 		},
 		{
@@ -523,6 +523,28 @@ func TestValidateMobileRedirectURI(t *testing.T) {
 			raw:      "http://127.0.0.1:8080/auth/mobile/callback",
 			wantURI:  "http://127.0.0.1:8080/auth/mobile/callback",
 			wantHost: "127.0.0.1:8080",
+		},
+		{
+			name:     "valid loopback 127.0.0.2",
+			raw:      "http://127.0.0.2:8080/auth/mobile/callback",
+			wantURI:  "http://127.0.0.2:8080/auth/mobile/callback",
+			wantHost: "127.0.0.2:8080",
+		},
+		{
+			name:     "valid expanded ipv6 loopback",
+			raw:      "http://[0:0:0:0:0:0:0:1]:8080/auth/mobile/callback",
+			wantURI:  "http://[0:0:0:0:0:0:0:1]:8080/auth/mobile/callback",
+			wantHost: "[0:0:0:0:0:0:0:1]:8080",
+		},
+		{
+			name:    "reject port-only host",
+			raw:     "https://:443/auth/mobile/callback",
+			wantErr: true,
+		},
+		{
+			name:    "reject trailing empty query",
+			raw:     "https://diverge.example.com/auth/mobile/callback?",
+			wantErr: true,
 		},
 		{
 			name:    "reject non-loopback http",

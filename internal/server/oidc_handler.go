@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -176,11 +177,18 @@ func normalizeOIDCScopes(raw []string) []string {
 
 func isLoopbackHostname(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // validateMobileRedirectURI validates a configured mobile OAuth callback URI and returns
-// the normalized URI string and lowercase host (including port if present).
+// the trimmed URI verbatim (preserving RFC 6749 exact matching) and its lowercase host
+// (including port if present).
 func validateMobileRedirectURI(raw string) (string, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -190,22 +198,20 @@ func validateMobileRedirectURI(raw string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("parse %q: %w", trimmed, err)
 	}
-	if u.Host == "" {
+	if u.Host == "" || u.Hostname() == "" {
 		return "", "", fmt.Errorf("mobile redirect URI %q must include a host", trimmed)
 	}
 	if u.User != nil {
 		return "", "", fmt.Errorf("mobile redirect URI must not contain embedded credentials")
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", "", fmt.Errorf("mobile redirect URI must not contain query parameters or fragments")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && (scheme != "http" || !isLoopbackHostname(u.Hostname())) {
 		return "", "", fmt.Errorf("mobile redirect URI must use https (http allowed only for loopback hosts)")
 	}
-	u.Scheme = scheme
-	u.Host = strings.ToLower(u.Host)
-	return u.String(), u.Host, nil
+	return trimmed, strings.ToLower(u.Host), nil
 }
 
 // sanitizeReturnURL ensures a return URL is a safe relative path and prevents open redirects.
