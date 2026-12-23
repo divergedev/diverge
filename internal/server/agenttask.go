@@ -16,6 +16,7 @@ import (
 	pb "github.com/divergedev/diverge/api/gen/diverge/v1alpha1"
 	"github.com/divergedev/diverge/api/gen/diverge/v1alpha1/divergev1alpha1connect"
 	"github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/dlp"
 	"github.com/divergedev/diverge/internal/server/streaming"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -94,6 +95,12 @@ func (s *AgentTaskService) CreateTask(ctx context.Context, req *connect.Request[
 	}
 	if msg.Spec.Repository == nil || msg.Spec.Repository.Url == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("repository url is required"))
+	}
+	if hits := dlp.CheckText(msg.Spec.Objective + "\n" + msg.Spec.Repository.Url); len(hits) > 0 {
+		if s.auditLogger != nil {
+			s.auditLogger.LogMutation(ctx, "resource.create_dlp_rejected", "agenttask", msg.Name, namespace)
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("task rejected by DLP policy (%s)", strings.Join(hits, ",")))
 	}
 	if msg.Spec.BudgetUsd != "" {
 		budget, err := strconv.ParseFloat(msg.Spec.BudgetUsd, 64)
@@ -489,6 +496,12 @@ func (s *AgentTaskService) GuideTask(ctx context.Context, req *connect.Request[p
 	}
 	if err := AuthorizeTaskObjectAccess(ctx, s.auditLogger, "update", namespace, msg.Name); err != nil {
 		return nil, err
+	}
+	if hits := dlp.CheckText(msg.Message); len(hits) > 0 {
+		if s.auditLogger != nil {
+			s.auditLogger.LogMutation(ctx, "resource.guidance_dlp_rejected", "agenttask", msg.Name, namespace)
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("guidance rejected by DLP policy (%s)", strings.Join(hits, ",")))
 	}
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {

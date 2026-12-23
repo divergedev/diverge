@@ -485,3 +485,90 @@ func TestGuideTask_RejectsCheckpointed(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, connect.CodeFailedPrecondition, connect.CodeOf(err))
 }
+
+func TestAgentTaskServiceDLPGate(t *testing.T) {
+	ctx := auth.ContextWithUserInfo(context.Background(), &auth.UserInfo{Username: "test-user"})
+	_, svc := buildTaskTestSetup()
+
+	t.Run("CreateTask rejects PHI in objective without echoing raw value", func(t *testing.T) {
+		secret := "123-45-6789"
+		_, err := svc.CreateTask(ctx, connect.NewRequest(&pb.CreateTaskRequest{
+			Namespace: "default",
+			Name:      "task-dlp-create",
+			Spec: &pb.AgentTaskSpec{
+				Objective: "Fix lookup for patient SSN " + secret,
+				Repository: &pb.AgentTaskRepository{
+					Url: "https://github.com/divergedev/diverge",
+				},
+			},
+		}))
+		require.Error(t, err)
+		assert.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		assert.Contains(t, err.Error(), "phi_ssn_pattern")
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("CreateTask rejects private key in repository URL", func(t *testing.T) {
+		_, err := svc.CreateTask(ctx, connect.NewRequest(&pb.CreateTaskRequest{
+			Namespace: "default",
+			Name:      "task-dlp-url",
+			Spec: &pb.AgentTaskSpec{
+				Objective: "Clean objective",
+				Repository: &pb.AgentTaskRepository{
+					Url: "https://github.com/org/repo?k=" + "glpat-" + "synthetic12345",
+				},
+			},
+		}))
+		require.Error(t, err)
+		assert.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		assert.Contains(t, err.Error(), "secret_token_pattern")
+	})
+
+	t.Run("GuideTask rejects HL7/FHIR/MRN without echoing raw value", func(t *testing.T) {
+		_, err := svc.CreateTask(ctx, connect.NewRequest(&pb.CreateTaskRequest{
+			Namespace: "default",
+			Name:      "task-dlp-guide",
+			Spec: &pb.AgentTaskSpec{
+				Objective: "Refactor retry backoff",
+				Repository: &pb.AgentTaskRepository{
+					Url: "https://github.com/divergedev/diverge",
+				},
+			},
+		}))
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name   string
+			msg    string
+			marker string
+			code   string
+		}{
+			{"hl7_pid", "debug PID|1||99887766^^^HOSP^MR||DOE^JANE", "DOE^JANE", "phi_hl7_pid"},
+			{"hl7_obx", "OBX|1|NM|718-7^Hemoglobin||13.5|g/dL", "Hemoglobin", "phi_hl7_segment"},
+			{"mrn", "check MRN: A12345678", "A12345678", "phi_mrn_pattern"},
+			{"fhir_patient", `payload {"resourceType":"Patient","id":"p-99"}`, "p-99", "phi_fhir_resource"},
+			{"private_key", "-----BEGIN RSA PRIVATE KEY-----\nMIIE", "MIIE", "private_key_material"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, gErr := svc.GuideTask(ctx, connect.NewRequest(&pb.GuideTaskRequest{
+					Namespace: "default",
+					Name:      "task-dlp-guide",
+					Message:   tc.msg,
+				}))
+				require.Error(t, gErr)
+				assert.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(gErr))
+				assert.Contains(t, gErr.Error(), tc.code)
+				assert.NotContains(t, gErr.Error(), tc.marker)
+			})
+		}
+
+		// Clean engineering guidance still succeeds.
+		res, err := svc.GuideTask(ctx, connect.NewRequest(&pb.GuideTaskRequest{
+			Namespace: "default",
+			Name:      "task-dlp-guide",
+			Message:   "Add exponential backoff capped at 30 seconds and keep unit tests green.",
+		}))
+		require.NoError(t, err)
+		assert.True(t, res.Msg.Accepted)
+	})
+}
