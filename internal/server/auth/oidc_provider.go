@@ -33,6 +33,9 @@ type OIDCProviderConfig struct {
 	// CLIClientID is an optional additional OIDC client ID (e.g. a public PKCE CLI client)
 	// accepted as a valid token audience alongside ClientID.
 	CLIClientID string
+	// MobileClientID is an optional additional OIDC client ID (e.g. a public PKCE mobile client
+	// such as Diverge Remote) accepted as a valid token audience alongside ClientID and CLIClientID.
+	MobileClientID string
 	// UsernameClaim is the JWT claim used for the username. Defaults to "preferred_username".
 	UsernameClaim string
 	// GroupsClaim is the JWT claim used for group membership. Defaults to "groups".
@@ -80,15 +83,18 @@ func IsReservedOIDCPrincipal(principal string) bool {
 // NewOIDCProvider creates a new OIDC authentication provider. It performs
 // OpenID Connect discovery on the issuer URL to fetch the JWKS keys.
 func NewOIDCProvider(ctx context.Context, cfg OIDCProviderConfig, session *SessionManager, logger *slog.Logger) (*OIDCProvider, error) {
-	clientIDs := make([]string, 0, 2)
+	clientIDs := make([]string, 0, 3)
 	if id := strings.TrimSpace(cfg.ClientID); id != "" {
 		clientIDs = append(clientIDs, id)
 	}
 	if cliID := strings.TrimSpace(cfg.CLIClientID); cliID != "" && !slices.Contains(clientIDs, cliID) {
 		clientIDs = append(clientIDs, cliID)
 	}
+	if mobileID := strings.TrimSpace(cfg.MobileClientID); mobileID != "" && !slices.Contains(clientIDs, mobileID) {
+		clientIDs = append(clientIDs, mobileID)
+	}
 	if len(clientIDs) == 0 {
-		return nil, fmt.Errorf("oidc provider requires client_id or cli_client_id")
+		return nil, fmt.Errorf("oidc provider requires client_id, cli_client_id, or mobile_client_id")
 	}
 
 	provider, err := oidc.NewProvider(ctx, cfg.IssuerURL)

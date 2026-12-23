@@ -627,10 +627,11 @@ func TestOIDCProvider_DualAudienceClientIDs(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	provider, err := NewOIDCProvider(context.Background(), OIDCProviderConfig{
-		IssuerURL:     issuer,
-		ClientID:      "diverge-web",
-		CLIClientID:   "diverge-cli",
-		AllowedGroups: []string{"engineering"},
+		IssuerURL:      issuer,
+		ClientID:       "diverge-web",
+		CLIClientID:    "diverge-cli",
+		MobileClientID: "diverge-mobile",
+		AllowedGroups:  []string{"engineering"},
 	}, sm, logger)
 	require.NoError(t, err)
 
@@ -680,6 +681,21 @@ func TestOIDCProvider_DualAudienceClientIDs(t *testing.T) {
 	multiUser, err := provider.Authenticate(context.Background(), multiAudTok)
 	require.NoError(t, err)
 	assert.Equal(t, "oidc:alice", multiUser.Username)
+
+	mobileTok := sign(map[string]any{
+		"iss":                issuer,
+		"aud":                "diverge-mobile",
+		"sub":                "sub-alice",
+		"preferred_username": "alice",
+		"email":              "alice@example.com",
+		"groups":             []string{"engineering"},
+		"exp":                exp.Unix(),
+		"iat":                time.Now().Add(-time.Minute).Unix(),
+	})
+	mobileUser, err := provider.Authenticate(context.Background(), mobileTok)
+	require.NoError(t, err)
+	assert.Equal(t, "oidc:alice", mobileUser.Username)
+	assert.Equal(t, []string{"oidc:engineering"}, mobileUser.Groups)
 
 	otherAudTok := sign(map[string]any{
 		"iss":                issuer,

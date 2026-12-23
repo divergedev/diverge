@@ -64,18 +64,21 @@ func main() {
 		shutdownTimeout    time.Duration
 		dashboardEnabled   bool
 		// OIDC SSO flags
-		oidcIssuerURL      string
-		oidcClientID       string
-		oidcCLIClientID    string
-		oidcClientSecret   string
-		oidcRedirectURL    string
-		oidcScopes         string
-		oidcProviderName   string
-		oidcUsernameClaim  string
-		oidcGroupsClaim    string
-		oidcAllowedGroups  string
-		oidcUsernamePrefix string
-		oidcGroupsPrefix   string
+		oidcIssuerURL         string
+		oidcClientID          string
+		oidcCLIClientID       string
+		oidcMobileClientID    string
+		oidcMobileRedirectURI string
+		oidcUniversalLinkHost string
+		oidcClientSecret      string
+		oidcRedirectURL       string
+		oidcScopes            string
+		oidcProviderName      string
+		oidcUsernameClaim     string
+		oidcGroupsClaim       string
+		oidcAllowedGroups     string
+		oidcUsernamePrefix    string
+		oidcGroupsPrefix      string
 		// Session flags
 		sessionSecret string
 		sessionMaxAge time.Duration
@@ -116,6 +119,9 @@ func main() {
 	flag.StringVar(&oidcIssuerURL, "oidc-issuer-url", "", "OIDC provider issuer URL (empty = SSO disabled)")
 	flag.StringVar(&oidcClientID, "oidc-client-id", "", "OIDC client ID")
 	flag.StringVar(&oidcCLIClientID, "oidc-cli-client-id", "", "Optional public PKCE client ID for CLI OIDC login (falls back to --oidc-client-id; or DIVERGE_OIDC_CLI_CLIENT_ID)")
+	flag.StringVar(&oidcMobileClientID, "oidc-mobile-client-id", "", "Optional public PKCE client ID for mobile OIDC login (advertised via /auth/config; or DIVERGE_OIDC_MOBILE_CLIENT_ID)")
+	flag.StringVar(&oidcMobileRedirectURI, "oidc-mobile-redirect-uri", "", "Optional Universal Link / App Link callback URI for mobile OIDC login (advertised via /auth/config as redirectUri; or DIVERGE_OIDC_MOBILE_REDIRECT_URI)")
+	flag.StringVar(&oidcUniversalLinkHost, "oidc-universal-link-host", "", "Optional Universal Link / App Link host advertised via /auth/config (defaults to host of --oidc-mobile-redirect-uri; or DIVERGE_OIDC_UNIVERSAL_LINK_HOST)")
 	flag.StringVar(&oidcClientSecret, "oidc-client-secret", "", "OIDC client secret (or set DIVERGE_OIDC_CLIENT_SECRET env)")
 	flag.StringVar(&oidcRedirectURL, "oidc-redirect-url", "", "OIDC callback URL (e.g. https://diverge.example.com/auth/callback)")
 	flag.StringVar(&oidcScopes, "oidc-scopes", "openid,profile,email,groups", "Comma-separated OIDC scopes")
@@ -160,6 +166,15 @@ func main() {
 	}
 	if !explicitFlags["oidc-cli-client-id"] && oidcCLIClientID == "" {
 		oidcCLIClientID = os.Getenv("DIVERGE_OIDC_CLI_CLIENT_ID")
+	}
+	if !explicitFlags["oidc-mobile-client-id"] && oidcMobileClientID == "" {
+		oidcMobileClientID = os.Getenv("DIVERGE_OIDC_MOBILE_CLIENT_ID")
+	}
+	if !explicitFlags["oidc-mobile-redirect-uri"] && oidcMobileRedirectURI == "" {
+		oidcMobileRedirectURI = os.Getenv("DIVERGE_OIDC_MOBILE_REDIRECT_URI")
+	}
+	if !explicitFlags["oidc-universal-link-host"] && oidcUniversalLinkHost == "" {
+		oidcUniversalLinkHost = os.Getenv("DIVERGE_OIDC_UNIVERSAL_LINK_HOST")
 	}
 	if !explicitFlags["tunnel-namespaces"] && tunnelNamespaces == "" {
 		tunnelNamespaces = os.Getenv("DIVERGE_TUNNEL_NAMESPACES")
@@ -398,6 +413,7 @@ func main() {
 			IssuerURL:      oidcIssuerURL,
 			ClientID:       oidcClientID,
 			CLIClientID:    oidcCLIClientID,
+			MobileClientID: oidcMobileClientID,
 			UsernameClaim:  oidcUsernameClaim,
 			GroupsClaim:    oidcGroupsClaim,
 			AllowedGroups:  allowedGroups,
@@ -425,20 +441,23 @@ func main() {
 				"hint", "set --secure-cookies=true when TLS is terminated in front of this server")
 		}
 		oidcHandler, err = server.NewOIDCHandler(server.OIDCHandlerConfig{
-			IssuerURL:      oidcIssuerURL,
-			ClientID:       oidcClientID,
-			CLIClientID:    oidcCLIClientID,
-			ClientSecret:   oidcClientSecret,
-			RedirectURL:    oidcRedirectURL,
-			Scopes:         scopes,
-			ProviderName:   oidcProviderName,
-			SessionManager: sessionMgr,
-			SessionMaxAge:  sessionMaxAge,
-			SecureCookies:  cookiePolicy.Secure,
-			UsernameClaim:  oidcUsernameClaim,
-			GroupsClaim:    oidcGroupsClaim,
-			AllowedGroups:  allowedGroups,
-			Logger:         logger,
+			IssuerURL:         oidcIssuerURL,
+			ClientID:          oidcClientID,
+			CLIClientID:       oidcCLIClientID,
+			MobileClientID:    oidcMobileClientID,
+			MobileRedirectURI: oidcMobileRedirectURI,
+			UniversalLinkHost: oidcUniversalLinkHost,
+			ClientSecret:      oidcClientSecret,
+			RedirectURL:       oidcRedirectURL,
+			Scopes:            scopes,
+			ProviderName:      oidcProviderName,
+			SessionManager:    sessionMgr,
+			SessionMaxAge:     sessionMaxAge,
+			SecureCookies:     cookiePolicy.Secure,
+			UsernameClaim:     oidcUsernameClaim,
+			GroupsClaim:       oidcGroupsClaim,
+			AllowedGroups:     allowedGroups,
+			Logger:            logger,
 		})
 		if err != nil {
 			logger.Error("failed to create OIDC handler", "error", err)
