@@ -58,6 +58,15 @@ spec:
             {{- if .Values.server.auth.oidc.cliClientId }}
             - {{ printf "--oidc-cli-client-id=%s" .Values.server.auth.oidc.cliClientId | quote }}
             {{- end }}
+            {{- if .Values.server.auth.oidc.mobileClientId }}
+            - {{ printf "--oidc-mobile-client-id=%s" .Values.server.auth.oidc.mobileClientId | quote }}
+            {{- end }}
+            {{- if .Values.server.auth.oidc.mobileRedirectUri }}
+            - {{ printf "--oidc-mobile-redirect-uri=%s" .Values.server.auth.oidc.mobileRedirectUri | quote }}
+            {{- end }}
+            {{- if .Values.server.auth.oidc.universalLinkHost }}
+            - {{ printf "--oidc-universal-link-host=%s" .Values.server.auth.oidc.universalLinkHost | quote }}
+            {{- end }}
             - --oidc-redirect-url={{ .Values.server.auth.oidc.redirectUrl }}
             - "--oidc-provider-name={{ .Values.server.auth.oidc.providerName }}"
             - --oidc-scopes={{ .Values.server.auth.oidc.scopes }}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +31,14 @@ type OIDCHandlerConfig struct {
 	// CLIClientID is an optional public PKCE client ID published via /auth/config for CLI login.
 	// Falls back to ClientID when empty.
 	CLIClientID string
+	// MobileClientID is an optional public PKCE client ID published via /auth/config as mobileClientId.
+	MobileClientID string
+	// MobileRedirectURI is an optional Universal Link / App Link callback URI published via /auth/config as redirectUri
+	// (e.g. https://diverge.example.com/auth/mobile/callback).
+	MobileRedirectURI string
+	// UniversalLinkHost is an optional Universal Link / App Link host published via /auth/config as universalLinkHost.
+	// Defaults to the host of MobileRedirectURI when MobileRedirectURI is set.
+	UniversalLinkHost string
 	// ClientSecret is the OIDC client secret.
 	ClientSecret string
 	// RedirectURL is the callback URL (e.g. https://diverge.example.com/auth/callback).
@@ -57,21 +66,24 @@ type OIDCHandlerConfig struct {
 
 // OIDCHandler implements the OIDC authorization code flow endpoints.
 type OIDCHandler struct {
-	config         OIDCHandlerConfig
-	provider       *oidc.Provider
-	oauth2Config   oauth2.Config
-	verifier       *oidc.IDTokenVerifier
-	sessionManager *auth.SessionManager
-	sessionMaxAge  time.Duration
-	secureCookies  bool
-	usernameClaim  string
-	groupsClaim    string
-	allowedGroups  []string
-	providerName   string
-	issuerURL      string
-	cliClientID    string
-	scopes         []string
-	logger         *slog.Logger
+	config            OIDCHandlerConfig
+	provider          *oidc.Provider
+	oauth2Config      oauth2.Config
+	verifier          *oidc.IDTokenVerifier
+	sessionManager    *auth.SessionManager
+	sessionMaxAge     time.Duration
+	secureCookies     bool
+	usernameClaim     string
+	groupsClaim       string
+	allowedGroups     []string
+	providerName      string
+	issuerURL         string
+	cliClientID       string
+	mobileClientID    string
+	mobileRedirectURI string
+	universalLinkHost string
+	scopes            []string
+	logger            *slog.Logger
 }
 
 // NewOIDCHandler creates a new OIDC handler. It performs OIDC discovery on startup.
@@ -111,6 +123,20 @@ func NewOIDCHandler(cfg OIDCHandlerConfig) (*OIDCHandler, error) {
 		cliClientID = strings.TrimSpace(cfg.ClientID)
 	}
 
+	mobileClientID := strings.TrimSpace(cfg.MobileClientID)
+	var mobileRedirectURI, derivedHost string
+	if raw := strings.TrimSpace(cfg.MobileRedirectURI); raw != "" {
+		var err error
+		mobileRedirectURI, derivedHost, err = validateMobileRedirectURI(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mobile redirect URI: %w", err)
+		}
+	}
+	universalLinkHost := strings.ToLower(strings.TrimSpace(cfg.UniversalLinkHost))
+	if universalLinkHost == "" {
+		universalLinkHost = derivedHost
+	}
+
 	return &OIDCHandler{
 		config:   cfg,
 		provider: provider,
@@ -121,18 +147,21 @@ func NewOIDCHandler(cfg OIDCHandlerConfig) (*OIDCHandler, error) {
 			Endpoint:     provider.Endpoint(),
 			Scopes:       scopes,
 		},
-		verifier:       provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
-		sessionManager: cfg.SessionManager,
-		sessionMaxAge:  sessionMaxAge,
-		secureCookies:  cfg.SecureCookies,
-		usernameClaim:  usernameClaim,
-		groupsClaim:    groupsClaim,
-		allowedGroups:  cfg.AllowedGroups,
-		providerName:   providerName,
-		issuerURL:      strings.TrimSpace(cfg.IssuerURL),
-		cliClientID:    cliClientID,
-		scopes:         scopes,
-		logger:         cfg.Logger,
+		verifier:          provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		sessionManager:    cfg.SessionManager,
+		sessionMaxAge:     sessionMaxAge,
+		secureCookies:     cfg.SecureCookies,
+		usernameClaim:     usernameClaim,
+		groupsClaim:       groupsClaim,
+		allowedGroups:     cfg.AllowedGroups,
+		providerName:      providerName,
+		issuerURL:         strings.TrimSpace(cfg.IssuerURL),
+		cliClientID:       cliClientID,
+		mobileClientID:    mobileClientID,
+		mobileRedirectURI: mobileRedirectURI,
+		universalLinkHost: universalLinkHost,
+		scopes:            scopes,
+		logger:            cfg.Logger,
 	}, nil
 }
 
@@ -144,6 +173,45 @@ func normalizeOIDCScopes(raw []string) []string {
 		}
 	}
 	return out
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// validateMobileRedirectURI validates a configured mobile OAuth callback URI and returns
+// the trimmed URI verbatim (preserving RFC 6749 exact matching) and its lowercase host
+// (including port if present).
+func validateMobileRedirectURI(raw string) (string, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("mobile redirect URI is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("parse %q: %w", trimmed, err)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", "", fmt.Errorf("mobile redirect URI %q must include a host", trimmed)
+	}
+	if u.User != nil {
+		return "", "", fmt.Errorf("mobile redirect URI must not contain embedded credentials")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", fmt.Errorf("mobile redirect URI must not contain query parameters or fragments")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && (scheme != "http" || !isLoopbackHostname(u.Hostname())) {
+		return "", "", fmt.Errorf("mobile redirect URI must use https (http allowed only for loopback hosts)")
+	}
+	return trimmed, strings.ToLower(u.Host), nil
 }
 
 // sanitizeReturnURL ensures a return URL is a safe relative path and prevents open redirects.
@@ -367,17 +435,21 @@ func (h *OIDCHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
-// authConfigResponse is returned by /auth/config for the frontend and CLI PKCE login.
+// authConfigResponse is returned by /auth/config for the frontend, CLI, and mobile PKCE login.
 type authConfigResponse struct {
-	OIDCEnabled  bool     `json:"oidcEnabled"`
-	ProviderName string   `json:"providerName,omitempty"`
-	LoginURL     string   `json:"loginUrl,omitempty"`
-	IssuerURL    string   `json:"issuerUrl,omitempty"`
-	CLIClientID  string   `json:"cliClientId,omitempty"`
-	Scopes       []string `json:"scopes,omitempty"`
+	Plane             string   `json:"plane"`
+	OIDCEnabled       bool     `json:"oidcEnabled"`
+	ProviderName      string   `json:"providerName,omitempty"`
+	LoginURL          string   `json:"loginUrl,omitempty"`
+	IssuerURL         string   `json:"issuerUrl,omitempty"`
+	CLIClientID       string   `json:"cliClientId,omitempty"`
+	MobileClientID    string   `json:"mobileClientId,omitempty"`
+	RedirectURI       string   `json:"redirectUri,omitempty"`
+	UniversalLinkHost string   `json:"universalLinkHost,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
 }
 
-// HandleConfig returns the public auth configuration for the frontend and CLI.
+// HandleConfig returns the public auth configuration for the frontend, CLI, and mobile clients.
 func (h *OIDCHandler) HandleConfig(w http.ResponseWriter, r *http.Request) {
 	issuerURL := h.issuerURL
 	if issuerURL == "" {
@@ -390,6 +462,23 @@ func (h *OIDCHandler) HandleConfig(w http.ResponseWriter, r *http.Request) {
 	if cliClientID == "" {
 		cliClientID = strings.TrimSpace(h.config.ClientID)
 	}
+	mobileClientID := h.mobileClientID
+	if mobileClientID == "" {
+		mobileClientID = strings.TrimSpace(h.config.MobileClientID)
+	}
+	mobileRedirectURI := h.mobileRedirectURI
+	if mobileRedirectURI == "" {
+		mobileRedirectURI = strings.TrimSpace(h.config.MobileRedirectURI)
+	}
+	universalLinkHost := strings.ToLower(strings.TrimSpace(h.universalLinkHost))
+	if universalLinkHost == "" {
+		universalLinkHost = strings.ToLower(strings.TrimSpace(h.config.UniversalLinkHost))
+	}
+	if universalLinkHost == "" && mobileRedirectURI != "" {
+		if u, err := url.Parse(mobileRedirectURI); err == nil && u.Host != "" {
+			universalLinkHost = strings.ToLower(u.Host)
+		}
+	}
 	scopes := h.scopes
 	if len(scopes) == 0 {
 		scopes = normalizeOIDCScopes(h.config.Scopes)
@@ -400,12 +489,16 @@ func (h *OIDCHandler) HandleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := authConfigResponse{
-		OIDCEnabled:  true,
-		ProviderName: h.providerName,
-		LoginURL:     "/auth/login",
-		IssuerURL:    issuerURL,
-		CLIClientID:  cliClientID,
-		Scopes:       scopesCopy,
+		Plane:             "diverge",
+		OIDCEnabled:       true,
+		ProviderName:      h.providerName,
+		LoginURL:          "/auth/login",
+		IssuerURL:         issuerURL,
+		CLIClientID:       cliClientID,
+		MobileClientID:    mobileClientID,
+		RedirectURI:       mobileRedirectURI,
+		UniversalLinkHost: universalLinkHost,
+		Scopes:            scopesCopy,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)

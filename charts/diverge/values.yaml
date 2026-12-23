@@ -316,6 +316,13 @@ server:
       allowedGroups: ""
       # -- Public PKCE client ID published for diverge login CLI
       cliClientId: ""
+      # -- Public PKCE client ID published for mobile clients (e.g. Diverge Remote)
+      mobileClientId: ""
+      # -- Universal Link / App Link callback URI published as redirectUri in /auth/config
+      # e.g. https://diverge.example.com/auth/mobile/callback
+      mobileRedirectUri: ""
+      # -- Universal Link / App Link host published in /auth/config (defaults to mobileRedirectUri host)
+      universalLinkHost: ""
       # -- Prefix applied to OIDC/session usernames before K8s SAR ('-' disables)
       usernamePrefix: "oidc:"
       # -- Prefix applied to OIDC/session groups before K8s SAR ('-' disables)

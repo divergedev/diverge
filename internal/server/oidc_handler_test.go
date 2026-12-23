@@ -53,6 +53,9 @@ func TestOIDCHandler_HandleConfig(t *testing.T) {
 	if !config.OIDCEnabled {
 		t.Error("OIDCEnabled = false, want true")
 	}
+	if config.Plane != "diverge" {
+		t.Errorf("Plane = %q, want %q", config.Plane, "diverge")
+	}
 	if config.ProviderName != "TestProvider" {
 		t.Errorf("ProviderName = %q, want %q", config.ProviderName, "TestProvider")
 	}
@@ -62,8 +65,62 @@ func TestOIDCHandler_HandleConfig(t *testing.T) {
 	if config.CLIClientID != "diverge-cli" {
 		t.Errorf("CLIClientID = %q, want %q", config.CLIClientID, "diverge-cli")
 	}
+	if config.MobileClientID != "" || config.RedirectURI != "" || config.UniversalLinkHost != "" {
+		t.Errorf("expected unconfigured mobile fields to be omitted, got mobileClientId=%q redirectUri=%q universalLinkHost=%q",
+			config.MobileClientID, config.RedirectURI, config.UniversalLinkHost)
+	}
 	if len(config.Scopes) != 4 {
 		t.Errorf("Scopes len = %d, want 4", len(config.Scopes))
+	}
+
+	// Mobile discovery fields with derived universalLinkHost.
+	mobileHandler := &OIDCHandler{
+		config: OIDCHandlerConfig{
+			IssuerURL:         "https://idp.example.com",
+			ClientID:          "diverge-web",
+			MobileClientID:    "diverge-mobile",
+			MobileRedirectURI: "https://diverge.example.com/auth/mobile/callback",
+		},
+		providerName: "MobileProvider",
+	}
+	recMobile := httptest.NewRecorder()
+	mobileHandler.HandleConfig(recMobile, httptest.NewRequest("GET", "/auth/config", nil))
+	var mobileCfg authConfigResponse
+	if err := json.NewDecoder(recMobile.Body).Decode(&mobileCfg); err != nil {
+		t.Fatalf("failed to decode mobile config response: %v", err)
+	}
+	if mobileCfg.Plane != "diverge" {
+		t.Errorf("mobileCfg.Plane = %q, want %q", mobileCfg.Plane, "diverge")
+	}
+	if mobileCfg.MobileClientID != "diverge-mobile" {
+		t.Errorf("mobileCfg.MobileClientID = %q, want %q", mobileCfg.MobileClientID, "diverge-mobile")
+	}
+	if mobileCfg.RedirectURI != "https://diverge.example.com/auth/mobile/callback" {
+		t.Errorf("mobileCfg.RedirectURI = %q, want %q", mobileCfg.RedirectURI, "https://diverge.example.com/auth/mobile/callback")
+	}
+	if mobileCfg.UniversalLinkHost != "diverge.example.com" {
+		t.Errorf("mobileCfg.UniversalLinkHost = %q, want %q", mobileCfg.UniversalLinkHost, "diverge.example.com")
+	}
+
+	// Explicit universalLinkHost overrides derived host.
+	mobileOverride := &OIDCHandler{
+		config: OIDCHandlerConfig{
+			IssuerURL:         "https://idp.example.com",
+			ClientID:          "diverge-web",
+			MobileClientID:    "diverge-mobile",
+			MobileRedirectURI: "https://diverge.example.com/auth/mobile/callback",
+			UniversalLinkHost: "LINKS.EXAMPLE.COM",
+		},
+		providerName: "MobileProvider",
+	}
+	recOverride := httptest.NewRecorder()
+	mobileOverride.HandleConfig(recOverride, httptest.NewRequest("GET", "/auth/config", nil))
+	var overrideCfg authConfigResponse
+	if err := json.NewDecoder(recOverride.Body).Decode(&overrideCfg); err != nil {
+		t.Fatalf("failed to decode override config response: %v", err)
+	}
+	if overrideCfg.UniversalLinkHost != "links.example.com" {
+		t.Errorf("overrideCfg.UniversalLinkHost = %q, want %q", overrideCfg.UniversalLinkHost, "links.example.com")
 	}
 
 	// Fallback CLIClientID to ClientID when omitted.
@@ -445,4 +502,92 @@ func TestSanitizeReturnURL_PBT(t *testing.T) {
 			t.Fatalf("sanitizeReturnURL is not idempotent: sanitizeReturnURL(%q) = %q != %q", out, idempotent, out)
 		}
 	})
+}
+
+func TestValidateMobileRedirectURI(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		wantURI  string
+		wantHost string
+		wantErr  bool
+	}{
+		{
+			name:     "valid https preserves URI casing",
+			raw:      "https://Diverge.Example.com/auth/mobile/callback",
+			wantURI:  "https://Diverge.Example.com/auth/mobile/callback",
+			wantHost: "diverge.example.com",
+		},
+		{
+			name:     "valid loopback http",
+			raw:      "http://127.0.0.1:8080/auth/mobile/callback",
+			wantURI:  "http://127.0.0.1:8080/auth/mobile/callback",
+			wantHost: "127.0.0.1:8080",
+		},
+		{
+			name:     "valid loopback 127.0.0.2",
+			raw:      "http://127.0.0.2:8080/auth/mobile/callback",
+			wantURI:  "http://127.0.0.2:8080/auth/mobile/callback",
+			wantHost: "127.0.0.2:8080",
+		},
+		{
+			name:     "valid expanded ipv6 loopback",
+			raw:      "http://[0:0:0:0:0:0:0:1]:8080/auth/mobile/callback",
+			wantURI:  "http://[0:0:0:0:0:0:0:1]:8080/auth/mobile/callback",
+			wantHost: "[0:0:0:0:0:0:0:1]:8080",
+		},
+		{
+			name:    "reject port-only host",
+			raw:     "https://:443/auth/mobile/callback",
+			wantErr: true,
+		},
+		{
+			name:    "reject trailing empty query",
+			raw:     "https://diverge.example.com/auth/mobile/callback?",
+			wantErr: true,
+		},
+		{
+			name:    "reject non-loopback http",
+			raw:     "http://diverge.example.com/auth/mobile/callback",
+			wantErr: true,
+		},
+		{
+			name:    "reject embedded userinfo",
+			raw:     "https://user:pass@diverge.example.com/auth/mobile/callback",
+			wantErr: true,
+		},
+		{
+			name:    "reject query params",
+			raw:     "https://diverge.example.com/auth/mobile/callback?foo=bar",
+			wantErr: true,
+		},
+		{
+			name:    "reject fragment",
+			raw:     "https://diverge.example.com/auth/mobile/callback#frag",
+			wantErr: true,
+		},
+		{
+			name:    "reject missing host",
+			raw:     "/auth/mobile/callback",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURI, gotHost, err := validateMobileRedirectURI(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateMobileRedirectURI(%q) expected error, got uri=%q host=%q", tc.raw, gotURI, gotHost)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateMobileRedirectURI(%q) unexpected error: %v", tc.raw, err)
+			}
+			if gotURI != tc.wantURI || gotHost != tc.wantHost {
+				t.Errorf("validateMobileRedirectURI(%q) = (%q, %q), want (%q, %q)", tc.raw, gotURI, gotHost, tc.wantURI, tc.wantHost)
+			}
+		})
+	}
 }
