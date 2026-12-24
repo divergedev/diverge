@@ -356,6 +356,7 @@
             "enabled": { "type": "boolean" }
           }
         },
+        "streamKeepaliveInterval": { "type": "string" },
         "rbac": {
           "type": "object",
           "properties": {

@@ -33,16 +33,17 @@ import (
 )
 
 type EnvironmentService struct {
-	client            client.Client
-	k8sClient         kubernetes.Interface
-	clusterClients    multicluster.Resolver
-	informerMgr       *streaming.InformerManager
-	logStreamer       *streaming.LogStreamer
-	limiter           *StreamLimiter
-	logger            *slog.Logger
-	auditLogger       *AuditLogger
-	allowedCRDVerbs   CRDVerbPolicy
-	maxEnvironmentTTL time.Duration
+	client                  client.Client
+	k8sClient               kubernetes.Interface
+	clusterClients          multicluster.Resolver
+	informerMgr             *streaming.InformerManager
+	logStreamer             *streaming.LogStreamer
+	limiter                 *StreamLimiter
+	logger                  *slog.Logger
+	auditLogger             *AuditLogger
+	allowedCRDVerbs         CRDVerbPolicy
+	maxEnvironmentTTL       time.Duration
+	streamKeepaliveInterval time.Duration
 }
 
 func validateClusterRefNamespace(env *v1alpha1.Environment, expectedNamespace string) error {
@@ -590,11 +591,18 @@ func (s *EnvironmentService) WatchEnvironments(ctx context.Context, req *connect
 		}
 	}
 
+	keepaliveCh, stopKeepalive := newKeepaliveTicker(s.streamKeepaliveInterval)
+	defer stopKeepalive()
+
 	// Stream deltas, deduplicating events already covered by the List
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-keepaliveCh:
+			if err := stream.Send(&pb.WatchEnvironmentsResponse{}); err != nil {
+				return err
+			}
 		case event, ok := <-sub.Events():
 			if !ok {
 				if s.informerMgr.EnvBroadcaster.IsClosed() {
@@ -898,11 +906,18 @@ func (s *EnvironmentService) StreamLogs(ctx context.Context, req *connect.Reques
 		close(logCh)
 	}()
 
+	keepaliveCh, stopKeepalive := newKeepaliveTicker(s.streamKeepaliveInterval)
+	defer stopKeepalive()
+
 	// Send logs to stream
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-keepaliveCh:
+			if err := stream.Send(&pb.StreamLogsResponse{}); err != nil {
+				return err
+			}
 		case err := <-errCh:
 			return SanitizeK8sError(s.logger, err)
 		case msg, ok := <-logCh:

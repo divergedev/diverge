@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -30,13 +31,14 @@ import (
 
 // AgentTaskService implements the ConnectRPC divergev1alpha1connect.AgentTaskServiceHandler interface.
 type AgentTaskService struct {
-	client          client.Client
-	k8sClient       kubernetes.Interface
-	logStreamer     *streaming.LogStreamer
-	limiter         *StreamLimiter
-	logger          *slog.Logger
-	auditLogger     *AuditLogger
-	allowedCRDVerbs CRDVerbPolicy
+	client                  client.Client
+	k8sClient               kubernetes.Interface
+	logStreamer             *streaming.LogStreamer
+	limiter                 *StreamLimiter
+	logger                  *slog.Logger
+	auditLogger             *AuditLogger
+	allowedCRDVerbs         CRDVerbPolicy
+	streamKeepaliveInterval time.Duration
 }
 
 var _ divergev1alpha1connect.AgentTaskServiceHandler = (*AgentTaskService)(nil)
@@ -610,31 +612,76 @@ func (s *AgentTaskService) StreamTaskLogs(
 	if err != nil {
 		return SanitizeK8sError(s.logger, err)
 	}
-	defer func() { _ = readCloser.Close() }()
 
-	reader := bufio.NewReaderSize(readCloser, 16*1024)
-	buf := make([]byte, 16*1024)
+	type logReadResult struct {
+		chunk []byte
+		err   error
+	}
+	readCh := make(chan logReadResult, 1)
+	done := make(chan struct{})
+	var readWG sync.WaitGroup
+	readWG.Add(1)
+	go func() {
+		defer readWG.Done()
+		defer close(readCh)
+		reader := bufio.NewReaderSize(readCloser, 16*1024)
+		buf := make([]byte, 16*1024)
+		for {
+			n, rErr := reader.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case readCh <- logReadResult{chunk: chunk}:
+				case <-done:
+					return
+				}
+			}
+			if rErr != nil {
+				if !errors.Is(rErr, io.EOF) {
+					select {
+					case readCh <- logReadResult{err: rErr}:
+					case <-done:
+					}
+				}
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(done)
+		_ = readCloser.Close()
+		readWG.Wait()
+	}()
+
+	keepaliveCh, stopKeepalive := newKeepaliveTicker(s.streamKeepaliveInterval)
+	defer stopKeepalive()
+
 	for {
-		n, rErr := reader.Read(buf)
-		if n > 0 {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			if sendErr := stream.Send(&pb.StreamTaskLogsResponse{
-				Chunk:     chunk,
-				Timestamp: timestamppb.Now(),
-			}); sendErr != nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-keepaliveCh:
+			if sendErr := stream.Send(&pb.StreamTaskLogsResponse{}); sendErr != nil {
 				return sendErr
 			}
-		}
-		if rErr != nil {
-			if errors.Is(rErr, io.EOF) {
-				break
+		case res, ok := <-readCh:
+			if !ok {
+				return nil
 			}
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("read pod log stream: %w", rErr))
+			if len(res.chunk) > 0 {
+				if sendErr := stream.Send(&pb.StreamTaskLogsResponse{
+					Chunk:     res.chunk,
+					Timestamp: timestamppb.Now(),
+				}); sendErr != nil {
+					return sendErr
+				}
+			}
+			if res.err != nil {
+				return connect.NewError(connect.CodeInternal, fmt.Errorf("read pod log stream: %w", res.err))
+			}
 		}
 	}
-
-	return nil
 }
 
 // toProtoAgentTask converts a Kubernetes v1alpha1.AgentTask resource into its protobuf representation.

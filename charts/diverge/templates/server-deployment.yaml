@@ -91,6 +91,9 @@ spec:
             {{- if .Values.server.maxEnvironmentTTL }}
             - --max-environment-ttl={{ .Values.server.maxEnvironmentTTL }}
             {{- end }}
+            {{- if .Values.server.streamKeepaliveInterval }}
+            - --stream-keepalive-interval={{ .Values.server.streamKeepaliveInterval }}
+            {{- end }}
             {{- if and .Values.server.rbac .Values.server.rbac.crdVerbs }}
             - --allowed-crd-verbs={{ join "," .Values.server.rbac.crdVerbs }}
             {{- end }}

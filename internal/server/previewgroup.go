@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -31,13 +32,14 @@ import (
 const IfMatchHeader = "If-Match"
 
 type PreviewGroupService struct {
-	client          client.Client
-	k8sClient       kubernetes.Interface
-	informerMgr     *streaming.InformerManager
-	limiter         *StreamLimiter
-	logger          *slog.Logger
-	auditLogger     *AuditLogger
-	allowedCRDVerbs CRDVerbPolicy
+	client                  client.Client
+	k8sClient               kubernetes.Interface
+	informerMgr             *streaming.InformerManager
+	limiter                 *StreamLimiter
+	logger                  *slog.Logger
+	auditLogger             *AuditLogger
+	allowedCRDVerbs         CRDVerbPolicy
+	streamKeepaliveInterval time.Duration
 }
 
 func NewPreviewGroupService(c client.Client, k8s kubernetes.Interface, informerMgr *streaming.InformerManager, limiter *StreamLimiter, logger *slog.Logger, audit *AuditLogger) divergev1alpha1connect.PreviewGroupServiceHandler {
@@ -1192,10 +1194,17 @@ func (s *PreviewGroupService) WatchPreviewGroups(ctx context.Context, req *conne
 		}
 	}
 
+	keepaliveCh, stopKeepalive := newKeepaliveTicker(s.streamKeepaliveInterval)
+	defer stopKeepalive()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-keepaliveCh:
+			if err := stream.Send(&pb.WatchPreviewGroupsResponse{}); err != nil {
+				return err
+			}
 		case event, ok := <-sub.Events():
 			if !ok {
 				if s.informerMgr.PgBroadcaster.IsClosed() {

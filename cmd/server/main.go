@@ -97,6 +97,7 @@ func main() {
 		tunnelLegacyEnvSAR          bool
 		disableTokenReview          bool
 		maxEnvironmentTTL           time.Duration
+		streamKeepaliveInterval     time.Duration
 	)
 
 	flag.StringVar(&addr, "addr", ":8443", "Main server listen address")
@@ -148,6 +149,7 @@ func main() {
 	flag.BoolVar(&tunnelLegacyEnvSAR, "tunnel-legacy-env-sar", true, "Fall back to divergedev.com/environments SAR when divergedev.com/tunnels is denied (or DIVERGE_TUNNEL_LEGACY_ENV_SAR)")
 	flag.BoolVar(&disableTokenReview, "disable-token-review", false, "Disable Kubernetes TokenReview bearer authentication (requires OIDC or Macaroon auth; or DIVERGE_DISABLE_TOKEN_REVIEW)")
 	flag.DurationVar(&maxEnvironmentTTL, "max-environment-ttl", 0, "Maximum cumulative Environment lifetime enforced on ExtendTTL (0 = unlimited; or DIVERGE_MAX_ENVIRONMENT_TTL)")
+	flag.DurationVar(&streamKeepaliveInterval, "stream-keepalive-interval", server.DefaultStreamKeepaliveInterval, "Interval between empty keepalive frames on Watch and Log streams (0 disables; or DIVERGE_STREAM_KEEPALIVE_INTERVAL)")
 	flag.Parse()
 
 	explicitFlags := make(map[string]bool)
@@ -238,6 +240,17 @@ func main() {
 			}
 		}
 	}
+	var streamKeepaliveEnvErr error
+	if !explicitFlags["stream-keepalive-interval"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_STREAM_KEEPALIVE_INTERVAL")); v != "" {
+			parsed, parseErr := time.ParseDuration(v)
+			if parseErr != nil {
+				streamKeepaliveEnvErr = fmt.Errorf("invalid DIVERGE_STREAM_KEEPALIVE_INTERVAL %q: %w", v, parseErr)
+			} else {
+				streamKeepaliveInterval = parsed
+			}
+		}
+	}
 
 	// Structured logger
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -262,6 +275,7 @@ func main() {
 		"token_cache_ttl", tokenCacheTTL,
 		"max_streams", maxStreams,
 		"max_streams_per_user", maxStreamsPerUser,
+		"stream_keepalive_interval", streamKeepaliveInterval,
 	)
 
 	if resolverPortEnvErr != nil {
@@ -274,6 +288,14 @@ func main() {
 	}
 	if maxEnvironmentTTL < 0 {
 		logger.Error("invalid max-environment-ttl: must be non-negative", "max_environment_ttl", maxEnvironmentTTL)
+		os.Exit(1)
+	}
+	if streamKeepaliveEnvErr != nil {
+		logger.Error("invalid stream keepalive interval", "error", streamKeepaliveEnvErr)
+		os.Exit(1)
+	}
+	if streamKeepaliveInterval < 0 {
+		logger.Error("invalid stream-keepalive-interval: must be non-negative", "stream_keepalive_interval", streamKeepaliveInterval)
 		os.Exit(1)
 	}
 	crdVerbPolicy, err := server.ParseAllowedCRDVerbs(allowedCRDVerbs)
@@ -502,20 +524,21 @@ func main() {
 
 	// Build the ConnectRPC mux
 	mux, tunnelMgr := server.NewServeMux(server.ServeMuxConfig{
-		Client:            crClient,
-		K8sClient:         k8sClient,
-		ClusterClients:    multicluster.NewManager(crClient, k8sClient, cfg, scheme),
-		InformerMgr:       informerMgr,
-		LogStreamer:       logStreamer,
-		StreamLimiter:     streamLimiter,
-		Logger:            logger,
-		AuditLogger:       auditLogger,
-		Version:           version,
-		DashboardEnabled:  dashboardEnabled,
-		MacaroonVerifier:  macaroonProvider,
-		TokenStore:        tokenStore,
-		AllowedCRDVerbs:   crdVerbPolicy,
-		MaxEnvironmentTTL: maxEnvironmentTTL,
+		Client:                  crClient,
+		K8sClient:               k8sClient,
+		ClusterClients:          multicluster.NewManager(crClient, k8sClient, cfg, scheme),
+		InformerMgr:             informerMgr,
+		LogStreamer:             logStreamer,
+		StreamLimiter:           streamLimiter,
+		Logger:                  logger,
+		AuditLogger:             auditLogger,
+		Version:                 version,
+		DashboardEnabled:        dashboardEnabled,
+		MacaroonVerifier:        macaroonProvider,
+		TokenStore:              tokenStore,
+		AllowedCRDVerbs:         crdVerbPolicy,
+		MaxEnvironmentTTL:       maxEnvironmentTTL,
+		StreamKeepaliveInterval: streamKeepaliveInterval,
 		TunnelConfig: &server.TunnelManagerConfig{
 			AllowedNamespaces:       parsedTunnelNamespaces,
 			DefaultNamespace:        defaultTunnelNamespace,
