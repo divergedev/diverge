@@ -17,23 +17,40 @@ import (
 	pkgauth "github.com/divergedev/diverge/pkg/auth"
 )
 
+// DefaultStreamKeepaliveInterval is the default interval between empty
+// keepalive frames sent on long-lived Watch and Log streams to keep reverse
+// proxies and load balancers from closing idle connections.
+const DefaultStreamKeepaliveInterval = 25 * time.Second
+
+// newKeepaliveTicker returns a channel that ticks every d and a stop function
+// that must be deferred. When d <= 0, it returns (nil, func(){}) so select
+// cases on the returned channel are disabled without allocating a ticker.
+func newKeepaliveTicker(d time.Duration) (<-chan time.Time, func()) {
+	if d <= 0 {
+		return nil, func() {}
+	}
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
 // ServeMuxConfig holds all dependencies for the ConnectRPC server mux.
 type ServeMuxConfig struct {
-	Client            client.Client
-	K8sClient         kubernetes.Interface
-	ClusterClients    multicluster.Resolver
-	InformerMgr       *streaming.InformerManager
-	LogStreamer       *streaming.LogStreamer
-	StreamLimiter     *StreamLimiter
-	Logger            *slog.Logger
-	AuditLogger       *AuditLogger
-	Version           string
-	DashboardEnabled  bool
-	MacaroonVerifier  *pkgauth.MacaroonProvider
-	TokenStore        pkgauth.TokenStore
-	TunnelConfig      *TunnelManagerConfig
-	AllowedCRDVerbs   CRDVerbPolicy
-	MaxEnvironmentTTL time.Duration
+	Client                  client.Client
+	K8sClient               kubernetes.Interface
+	ClusterClients          multicluster.Resolver
+	InformerMgr             *streaming.InformerManager
+	LogStreamer             *streaming.LogStreamer
+	StreamLimiter           *StreamLimiter
+	Logger                  *slog.Logger
+	AuditLogger             *AuditLogger
+	Version                 string
+	DashboardEnabled        bool
+	MacaroonVerifier        *pkgauth.MacaroonProvider
+	TokenStore              pkgauth.TokenStore
+	TunnelConfig            *TunnelManagerConfig
+	AllowedCRDVerbs         CRDVerbPolicy
+	MaxEnvironmentTTL       time.Duration
+	StreamKeepaliveInterval time.Duration
 }
 
 // NewServeMux creates the ConnectRPC service mux with all handlers registered.
@@ -70,6 +87,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 		}
 		es.allowedCRDVerbs = cfg.AllowedCRDVerbs
 		es.maxEnvironmentTTL = cfg.MaxEnvironmentTTL
+		es.streamKeepaliveInterval = cfg.StreamKeepaliveInterval
 	}
 	envPath, envHandler := divergev1alpha1connect.NewEnvironmentServiceHandler(envService, interceptors)
 	mux.Handle(envPath, envHandler)
@@ -77,6 +95,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	pgService := NewPreviewGroupService(cfg.Client, cfg.K8sClient, cfg.InformerMgr, cfg.StreamLimiter, cfg.Logger, cfg.AuditLogger)
 	if pgs, ok := pgService.(*PreviewGroupService); ok {
 		pgs.allowedCRDVerbs = cfg.AllowedCRDVerbs
+		pgs.streamKeepaliveInterval = cfg.StreamKeepaliveInterval
 	}
 	pgPath, pgHandler := divergev1alpha1connect.NewPreviewGroupServiceHandler(pgService, interceptors)
 	mux.Handle(pgPath, pgHandler)
@@ -119,6 +138,7 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 
 	taskService := NewAgentTaskService(cfg.Client, cfg.K8sClient, cfg.LogStreamer, cfg.StreamLimiter, cfg.Logger, cfg.AuditLogger)
 	taskService.allowedCRDVerbs = cfg.AllowedCRDVerbs
+	taskService.streamKeepaliveInterval = cfg.StreamKeepaliveInterval
 	taskPath, taskHandler := divergev1alpha1connect.NewAgentTaskServiceHandler(taskService, interceptors)
 	mux.Handle(taskPath, taskHandler)
 

@@ -348,6 +348,8 @@ server:
     enabled: true
   # -- Optional maximum cumulative Environment lifetime enforced on ExtendTTL (e.g. "168h")
   maxEnvironmentTTL: ""
+  # -- Optional interval between empty keepalive frames on Watch and Log streams (e.g. "25s", "0" disables; empty uses server default 25s)
+  streamKeepaliveInterval: ""
   rbac:
     # -- Kubernetes CRD verbs granted to diverge-server's ServiceAccount and enforced at the API handler
     crdVerbs:
