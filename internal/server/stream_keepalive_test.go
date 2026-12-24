@@ -53,9 +53,10 @@ func TestDefaultStreamKeepaliveAndHelper(t *testing.T) {
 // newIdleLogK8sServer starts a mock Kubernetes API server that allows all
 // SubjectAccessReviews and holds pod log streams open (idle) until the
 // request context is cancelled.
-func newIdleLogK8sServer(t *testing.T) (kubernetes.Interface, *atomic.Int64) {
+func newIdleLogK8sServer(t *testing.T) (kubernetes.Interface, *atomic.Int64, *atomic.Int64) {
 	t.Helper()
 	var openStreams atomic.Int64
+	var openedStreams atomic.Int64
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/subjectaccessreviews") {
@@ -70,6 +71,7 @@ func newIdleLogK8sServer(t *testing.T) (kubernetes.Interface, *atomic.Int64) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/log") {
+			openedStreams.Add(1)
 			openStreams.Add(1)
 			defer openStreams.Add(-1)
 			w.Header().Set("Content-Type", "text/plain")
@@ -91,15 +93,16 @@ func newIdleLogK8sServer(t *testing.T) (kubernetes.Interface, *atomic.Int64) {
 		},
 	})
 	require.NoError(t, err)
-	return cs, &openStreams
+	return cs, &openStreams, &openedStreams
 }
 
 type keepaliveTestFixture struct {
-	mux         *http.ServeMux
-	srv         *httptest.Server
-	handlerDone chan struct{}
-	openStreams *atomic.Int64
-	informerMgr *streaming.InformerManager
+	mux           *http.ServeMux
+	srv           *httptest.Server
+	handlerDone   chan struct{}
+	openStreams   *atomic.Int64
+	openedStreams *atomic.Int64
+	informerMgr   *streaming.InformerManager
 }
 
 func newKeepaliveTestFixture(t *testing.T, interval time.Duration) *keepaliveTestFixture {
@@ -135,7 +138,7 @@ func newKeepaliveTestFixture(t *testing.T, interval time.Duration) *keepaliveTes
 	}
 
 	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(envObj, envPod, taskObj).Build()
-	k8sClient, openStreams := newIdleLogK8sServer(t)
+	k8sClient, openStreams, openedStreams := newIdleLogK8sServer(t)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	informerMgr := streaming.NewInformerManager(logger, streaming.BroadcasterMetrics{})
@@ -168,11 +171,12 @@ func newKeepaliveTestFixture(t *testing.T, interval time.Duration) *keepaliveTes
 	t.Cleanup(srv.Close)
 
 	return &keepaliveTestFixture{
-		mux:         mux,
-		srv:         srv,
-		handlerDone: handlerDone,
-		openStreams: openStreams,
-		informerMgr: informerMgr,
+		mux:           mux,
+		srv:           srv,
+		handlerDone:   handlerDone,
+		openStreams:   openStreams,
+		openedStreams: openedStreams,
+		informerMgr:   informerMgr,
 	}
 }
 
@@ -223,8 +227,10 @@ func TestStreamKeepalive_WatchEnvironments(t *testing.T) {
 		f := newKeepaliveTestFixture(t, 0)
 		client := divergev1alpha1connect.NewEnvironmentServiceClient(f.srv.Client(), f.srv.URL)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		cancelTimer := time.AfterFunc(120*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
 
 		stream, err := client.WatchEnvironments(ctx, connect.NewRequest(&pb.WatchEnvironmentsRequest{Namespace: "default"}))
 		require.NoError(t, err)
@@ -240,7 +246,10 @@ func TestStreamKeepalive_WatchEnvironments(t *testing.T) {
 			}
 		}
 		assert.Zero(t, keepalives, "expected no keepalive frames when interval is 0, err=%v", stream.Err())
-		assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(stream.Err()), "expected deadline exceeded (not RPC error): %v", stream.Err())
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "stream ended before client cancel; err=%v", stream.Err())
+		if err := stream.Err(); err != nil {
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
+		}
 		waitHandlerExit(t, f.handlerDone)
 	})
 }
@@ -276,13 +285,16 @@ func TestStreamKeepalive_WatchPreviewGroups(t *testing.T) {
 		f := newKeepaliveTestFixture(t, 0)
 		client := divergev1alpha1connect.NewPreviewGroupServiceClient(f.srv.Client(), f.srv.URL)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		cancelTimer := time.AfterFunc(120*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
 
 		stream, err := client.WatchPreviewGroups(ctx, connect.NewRequest(&pb.WatchPreviewGroupsRequest{Namespace: "default"}))
 		if err != nil {
-			// With zero initial events and no keepalive frames, HTTP response headers are never flushed before deadline.
-			assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err), "expected deadline exceeded (not RPC error): %v", err)
+			// With zero initial events and no keepalive frames, HTTP response headers are never flushed before cancel.
+			require.ErrorIs(t, ctx.Err(), context.Canceled, "stream failed before client cancel; err=%v", err)
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
 			waitHandlerExit(t, f.handlerDone)
 			return
 		}
@@ -298,7 +310,10 @@ func TestStreamKeepalive_WatchPreviewGroups(t *testing.T) {
 			}
 		}
 		assert.Zero(t, keepalives, "expected no keepalive frames when interval is 0, err=%v", stream.Err())
-		assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(stream.Err()), "expected deadline exceeded (not RPC error): %v", stream.Err())
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "stream ended before client cancel; err=%v", stream.Err())
+		if err := stream.Err(); err != nil {
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
+		}
 		waitHandlerExit(t, f.handlerDone)
 	})
 }
@@ -328,6 +343,9 @@ func TestStreamKeepalive_StreamLogs(t *testing.T) {
 				msg.GetContent() == "" &&
 				msg.GetTimestamp() == nil {
 				gotKeepalive = true
+				require.Eventually(t, func() bool {
+					return f.openedStreams.Load() >= 1
+				}, 2*time.Second, 10*time.Millisecond, "expected upstream pod log stream to open")
 				cancel()
 				break
 			}
@@ -341,8 +359,10 @@ func TestStreamKeepalive_StreamLogs(t *testing.T) {
 		f := newKeepaliveTestFixture(t, 0)
 		client := divergev1alpha1connect.NewEnvironmentServiceClient(f.srv.Client(), f.srv.URL)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		cancelTimer := time.AfterFunc(120*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
 
 		stream, err := client.StreamLogs(ctx, connect.NewRequest(&pb.StreamLogsRequest{
 			Namespace:       "default",
@@ -350,9 +370,11 @@ func TestStreamKeepalive_StreamLogs(t *testing.T) {
 			Follow:          true,
 		}))
 		if err != nil {
-			assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err), "expected deadline exceeded (not RPC error): %v", err)
+			require.ErrorIs(t, ctx.Err(), context.Canceled, "stream failed before client cancel; err=%v", err)
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
 			waitHandlerExit(t, f.handlerDone)
 			waitStreamsDrained(t, f.openStreams)
+			assert.GreaterOrEqual(t, f.openedStreams.Load(), int64(1), "expected upstream pod log stream to have opened")
 			return
 		}
 		defer func() { _ = stream.Close() }()
@@ -362,9 +384,13 @@ func TestStreamKeepalive_StreamLogs(t *testing.T) {
 			frames++
 		}
 		assert.Zero(t, frames, "expected no keepalive frames when interval is 0, err=%v", stream.Err())
-		assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(stream.Err()), "expected deadline exceeded (not RPC error): %v", stream.Err())
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "stream ended before client cancel; err=%v", stream.Err())
+		if err := stream.Err(); err != nil {
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
+		}
 		waitHandlerExit(t, f.handlerDone)
 		waitStreamsDrained(t, f.openStreams)
+		assert.GreaterOrEqual(t, f.openedStreams.Load(), int64(1), "expected upstream pod log stream to have opened")
 	})
 }
 
@@ -389,6 +415,9 @@ func TestStreamKeepalive_StreamTaskLogs(t *testing.T) {
 			msg := stream.Msg()
 			if len(msg.GetChunk()) == 0 && msg.GetTimestamp() == nil {
 				gotKeepalive = true
+				require.Eventually(t, func() bool {
+					return f.openedStreams.Load() >= 1
+				}, 2*time.Second, 10*time.Millisecond, "expected upstream pod log stream to open")
 				cancel()
 				break
 			}
@@ -402,8 +431,10 @@ func TestStreamKeepalive_StreamTaskLogs(t *testing.T) {
 		f := newKeepaliveTestFixture(t, 0)
 		client := divergev1alpha1connect.NewAgentTaskServiceClient(f.srv.Client(), f.srv.URL)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		cancelTimer := time.AfterFunc(120*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
 
 		stream, err := client.StreamTaskLogs(ctx, connect.NewRequest(&pb.StreamTaskLogsRequest{
 			Namespace: "default",
@@ -411,9 +442,11 @@ func TestStreamKeepalive_StreamTaskLogs(t *testing.T) {
 			Follow:    true,
 		}))
 		if err != nil {
-			assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err), "expected deadline exceeded (not RPC error): %v", err)
+			require.ErrorIs(t, ctx.Err(), context.Canceled, "stream failed before client cancel; err=%v", err)
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
 			waitHandlerExit(t, f.handlerDone)
 			waitStreamsDrained(t, f.openStreams)
+			assert.GreaterOrEqual(t, f.openedStreams.Load(), int64(1), "expected upstream pod log stream to have opened")
 			return
 		}
 		defer func() { _ = stream.Close() }()
@@ -423,8 +456,12 @@ func TestStreamKeepalive_StreamTaskLogs(t *testing.T) {
 			frames++
 		}
 		assert.Zero(t, frames, "expected no keepalive frames when interval is 0, err=%v", stream.Err())
-		assert.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(stream.Err()), "expected deadline exceeded (not RPC error): %v", stream.Err())
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "stream ended before client cancel; err=%v", stream.Err())
+		if err := stream.Err(); err != nil {
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err), "expected canceled (not RPC error): %v", err)
+		}
 		waitHandlerExit(t, f.handlerDone)
 		waitStreamsDrained(t, f.openStreams)
+		assert.GreaterOrEqual(t, f.openedStreams.Load(), int64(1), "expected upstream pod log stream to have opened")
 	})
 }

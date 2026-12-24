@@ -343,6 +343,9 @@ func main() {
 	}
 	for stream.Receive() {
 		msg := stream.Msg()
+		if msg.Environment == nil {
+			continue
+		}
 		fmt.Printf("Watch Event [%v]: %s (RV: %s)\n", msg.Type, msg.Environment.Name, msg.ResourceVersion)
 	}
 	if err := stream.Err(); err != nil {

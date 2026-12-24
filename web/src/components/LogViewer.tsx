@@ -20,6 +20,7 @@ export function LogViewer({ namespace, environmentName, hookType, className }: {
           { namespace, environmentName, hookType: hookType ?? '', follow: true, tailLines: BigInt(hookType ? 100 : 200) },
           { signal: ac.signal },
         )) {
+          if (!msg.podName && !msg.content && !msg.timestamp) continue
           setLines((prev) => {
             const ts = msg.timestamp ? msg.timestamp.toDate().toISOString() : ''
             const next = [...prev, { pod: msg.podName, timestamp: ts, message: msg.content }]
