@@ -157,6 +157,9 @@ message TunnelInfo {
   map<string, string> metadata = 8;
   google.protobuf.Timestamp started_at = 9;
   google.protobuf.Timestamp expires_at = 10;
+  google.protobuf.Timestamp last_heartbeat_at = 11;
+  int64 idle_seconds = 12;
+  string entry_url = 13;
 }
 
 message ListTunnelsResponse {
