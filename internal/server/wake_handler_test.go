@@ -609,6 +609,46 @@ func TestTunnelProxy_WakeEndpointIntegration(t *testing.T) {
 		})
 	}
 
+	t.Run("dedicated WakeAuthToken succeeds in resolverOnly mode while ProxyAuthToken is rejected", func(t *testing.T) {
+		for _, dedicatedResolverPort := range []bool{false, true} {
+			name := "shared-port"
+			if dedicatedResolverPort {
+				name = "dedicated-resolver-port"
+			}
+			t.Run(name, func(t *testing.T) {
+				localClient := newWakeTestClient(t, newWakeTestEnv("default", "demo", true, nil))
+				tm := NewTunnelManagerWithConfig(TunnelManagerConfig{
+					CRDClient:             localClient,
+					ProxyAuthToken:        "resolver-only-token",
+					WakeAuthToken:         "dedicated-wake-token",
+					ProxyAuthResolverOnly: true,
+					DedicatedResolverPort: dedicatedResolverPort,
+					ProxyServiceAddr:      "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081",
+				})
+				srv := NewTunnelProxyServer(tm, 18081, slog.Default())
+
+				// Resolver-only ProxyAuthToken must still be rejected with 401.
+				reqResolverTok := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+				reqResolverTok.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+				reqResolverTok.Header.Set("X-Diverge-Proxy-Token", "resolver-only-token")
+				recResolverTok := httptest.NewRecorder()
+				srv.Handler.ServeHTTP(recResolverTok, reqResolverTok)
+				assert.Equal(t, http.StatusUnauthorized, recResolverTok.Code)
+				assert.Zero(t, localClient.updateCalls.Load())
+
+				// Dedicated WakeAuthToken must succeed with 202.
+				reqWakeTok := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+				reqWakeTok.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+				reqWakeTok.Header.Set("X-Diverge-Proxy-Token", "dedicated-wake-token")
+				recWakeTok := httptest.NewRecorder()
+				srv.Handler.ServeHTTP(recWakeTok, reqWakeTok)
+				assert.Equal(t, http.StatusAccepted, recWakeTok.Code)
+				assert.Empty(t, reqWakeTok.Header.Get("X-Diverge-Proxy-Token"))
+				assert.Equal(t, int64(1), localClient.updateCalls.Load())
+			})
+		}
+	})
+
 	t.Run("global proxy token", func(t *testing.T) {
 		localClient := newWakeTestClient(t,
 			newWakeTestEnv("allowed-ns", "demo", true, nil),

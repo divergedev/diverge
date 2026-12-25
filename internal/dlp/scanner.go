@@ -22,7 +22,43 @@ var (
 	fhirResourceRe = regexp.MustCompile(`(?i)"resourceType"\s*:\s*"(?:Patient|Observation|DiagnosticReport|DocumentReference|Condition|Encounter|MedicationRequest|AllergyIntolerance)"`)
 	clinicalIDRe   = regexp.MustCompile(`(?i)\b(?:acc(?:ession)?|enc(?:ounter)?|chart)[\s_-]?(?:number|no|id)\s*[:=#]\s*[A-Z0-9-]{4,}`)
 	encodedHL7Re   = regexp.MustCompile(`(?:TVNIf|UElEf)[A-Za-z0-9+/=]{6,}`)
+
+	// Redaction-only patterns (broader than CheckText to avoid leaking values in log snapshots).
+	privateKeyBlockRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	bearerTokenRe     = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]+=*`)
+	awsAccessKeyRe    = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	slackTokenRe      = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]+\b`)
+	secretKVRe        = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
 )
+
+// RedactText replaces detected secrets, PII, HL7 segments, FHIR resource markers,
+// and PHI patterns with redaction placeholders for safe bounded log snapshots.
+func RedactText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	out := raw
+	out = privateKeyBlockRe.ReplaceAllString(out, "[REDACTED:private_key_material]")
+	out = privateKeyRe.ReplaceAllString(out, "[REDACTED:private_key_material]")
+	out = bearerTokenRe.ReplaceAllString(out, "$1 [REDACTED:secret_token_pattern]")
+	out = awsAccessKeyRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
+	out = slackTokenRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
+	out = tokenRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
+	out = secretKVRe.ReplaceAllString(out, "$1$2[REDACTED:secret_value]")
+	out = hl7MSHRe.ReplaceAllString(out, "[REDACTED:phi_hl7_msh]")
+	out = hl7PIDRe.ReplaceAllString(out, "[REDACTED:phi_hl7_pid]")
+	out = hl7SegmentRe.ReplaceAllString(out, "[REDACTED:phi_hl7_segment]")
+	out = encodedHL7Re.ReplaceAllString(out, "[REDACTED:phi_encoded_hl7]")
+	out = fhirResourceRe.ReplaceAllString(out, "[REDACTED:phi_fhir_resource]")
+	out = ssnRe.ReplaceAllString(out, "[REDACTED:phi_ssn_pattern]")
+	out = mrnRe.ReplaceAllString(out, "[REDACTED:phi_mrn_pattern]")
+	out = patientDOBRe.ReplaceAllString(out, "[REDACTED:phi_patient_dob]")
+	out = patientNameRe.ReplaceAllString(out, "[REDACTED:phi_patient_identifier]")
+	out = clinicalIDRe.ReplaceAllString(out, "[REDACTED:phi_clinical_identifier]")
+	out = emailRe.ReplaceAllString(out, "[REDACTED:pii_email_pattern]")
+	out = phoneRe.ReplaceAllString(out, "[REDACTED:pii_phone_pattern]")
+	return out
+}
 
 // CheckText scans arbitrary text for secrets, PII, HL7 segments, FHIR payloads, and PHI patterns,
 // returning sorted deduplicated violation codes. Scanning is strictly fail-closed (no sanitization).
