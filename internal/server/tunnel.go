@@ -130,6 +130,8 @@ type activeTunnel struct {
 	metadata         map[string]string
 	startedAt        time.Time
 	expiresAt        time.Time
+	lastHeartbeatAt  atomic.Int64
+	entryURL         string
 
 	// Protocol v3 reverse HTTP/2 state
 	bidiConn    *bidiStreamConn
@@ -152,6 +154,33 @@ type activeTunnel struct {
 	sendCloseFn func(pb.CloseCode, string)
 	ctx         context.Context
 	cancel      context.CancelFunc
+}
+
+func (at *activeTunnel) touchHeartbeat(t time.Time) {
+	if at == nil || t.IsZero() {
+		return
+	}
+	ns := t.UnixNano()
+	for {
+		prev := at.lastHeartbeatAt.Load()
+		if ns <= prev {
+			return
+		}
+		if at.lastHeartbeatAt.CompareAndSwap(prev, ns) {
+			return
+		}
+	}
+}
+
+func (at *activeTunnel) getLastHeartbeat() time.Time {
+	if at == nil {
+		return time.Time{}
+	}
+	ns := at.lastHeartbeatAt.Load()
+	if ns == 0 {
+		return at.startedAt
+	}
+	return time.Unix(0, ns)
 }
 
 func NewTunnelManager(crdClient client.Client, k8s kubernetes.Interface, logger *slog.Logger, audit *AuditLogger) *TunnelManager {
@@ -639,10 +668,12 @@ func (tm *TunnelManager) Tunnel(ctx context.Context, stream *connect.BidiStream[
 		metadata:         metaCopy,
 		startedAt:        startedAt,
 		expiresAt:        expiresAt,
+		entryURL:         endpoint,
 		lastPong:         startedAt,
 		ctx:              tCtx,
 		cancel:           tCancel,
 	}
+	at.lastHeartbeatAt.Store(startedAt.UnixNano())
 
 	if protoVer >= 3 {
 		return tm.runV3Tunnel(tCtx, tCancel, stream, at, ready, user)
@@ -773,6 +804,7 @@ func (tm *TunnelManager) startTunnelLifetimeAndMaintenance(
 				switch renewState {
 				case RenewOK:
 					consecutiveTransient = 0
+					at.touchHeartbeat(time.Now())
 				case RenewEvicted:
 					tm.logger.Info("lease lost, closing tunnel", "preview-id", at.previewID, "service", at.service)
 					at.sendCloseFn(pb.CloseCode_CLOSE_CODE_EVICTED, "tunnel lease lost or evicted")
@@ -807,6 +839,9 @@ func (tm *TunnelManager) runV3Tunnel(
 	}
 
 	bidiConn := newBidiStreamConn(&serverPacketStream{stream: stream})
+	bidiConn.SetOnTraffic(func() {
+		at.touchHeartbeat(time.Now())
+	})
 	cc, err := newTunnelHTTP2ClientConn(tCtx, bidiConn, 15*time.Second, 30*time.Second)
 	if err != nil {
 		_ = bidiConn.Close()
@@ -1087,9 +1122,11 @@ func (tm *TunnelManager) runV2Tunnel(
 					at.chunkMu.Unlock()
 				}
 			case *pb.TunnelServiceTunnelRequest_Pong:
+				now := time.Now()
 				at.lastPongMu.Lock()
-				at.lastPong = time.Now()
+				at.lastPong = now
 				at.lastPongMu.Unlock()
+				at.touchHeartbeat(now)
 			case *pb.TunnelServiceTunnelRequest_Close:
 				tm.logger.Info("tunnel closed by client", "reason", p.Close.Reason, "preview-id", at.previewID)
 				errCh <- nil

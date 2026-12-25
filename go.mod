@@ -6,7 +6,7 @@ require (
 	connectrpc.com/connect v1.20.0
 	connectrpc.com/otelconnect v0.9.0
 	github.com/coreos/go-oidc/v3 v3.20.0
-	github.com/divergedev/diverge/api/gen v0.0.0-20261127065627-d48e002b17af
+	github.com/divergedev/diverge/api/gen v0.43.1-0.20261225080235-09c8fcf46890
 	github.com/fatih/color v1.19.0
 	github.com/go-logr/logr v1.4.4
 	github.com/gofrs/flock v0.13.0
