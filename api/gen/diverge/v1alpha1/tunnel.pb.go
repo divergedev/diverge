@@ -1151,19 +1151,22 @@ func (x *ListTunnelsRequest) GetService() string {
 }
 
 type TunnelInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TunnelId      string                 `protobuf:"bytes,1,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
-	Namespace     string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	PreviewId     string                 `protobuf:"bytes,3,opt,name=preview_id,json=previewId,proto3" json:"preview_id,omitempty"`
-	Service       string                 `protobuf:"bytes,4,opt,name=service,proto3" json:"service,omitempty"`
-	Port          int32                  `protobuf:"varint,5,opt,name=port,proto3" json:"port,omitempty"`
-	Owner         string                 `protobuf:"bytes,6,opt,name=owner,proto3" json:"owner,omitempty"`
-	HolderPod     string                 `protobuf:"bytes,7,opt,name=holder_pod,json=holderPod,proto3" json:"holder_pod,omitempty"`
-	Metadata      map[string]string      `protobuf:"bytes,8,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	TunnelId        string                 `protobuf:"bytes,1,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
+	Namespace       string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	PreviewId       string                 `protobuf:"bytes,3,opt,name=preview_id,json=previewId,proto3" json:"preview_id,omitempty"`
+	Service         string                 `protobuf:"bytes,4,opt,name=service,proto3" json:"service,omitempty"`
+	Port            int32                  `protobuf:"varint,5,opt,name=port,proto3" json:"port,omitempty"`
+	Owner           string                 `protobuf:"bytes,6,opt,name=owner,proto3" json:"owner,omitempty"`
+	HolderPod       string                 `protobuf:"bytes,7,opt,name=holder_pod,json=holderPod,proto3" json:"holder_pod,omitempty"`
+	Metadata        map[string]string      `protobuf:"bytes,8,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	StartedAt       *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	ExpiresAt       *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	LastHeartbeatAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=last_heartbeat_at,json=lastHeartbeatAt,proto3" json:"last_heartbeat_at,omitempty"`
+	IdleSeconds     int64                  `protobuf:"varint,12,opt,name=idle_seconds,json=idleSeconds,proto3" json:"idle_seconds,omitempty"`
+	EntryUrl        string                 `protobuf:"bytes,13,opt,name=entry_url,json=entryUrl,proto3" json:"entry_url,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *TunnelInfo) Reset() {
@@ -1264,6 +1267,27 @@ func (x *TunnelInfo) GetExpiresAt() *timestamppb.Timestamp {
 		return x.ExpiresAt
 	}
 	return nil
+}
+
+func (x *TunnelInfo) GetLastHeartbeatAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastHeartbeatAt
+	}
+	return nil
+}
+
+func (x *TunnelInfo) GetIdleSeconds() int64 {
+	if x != nil {
+		return x.IdleSeconds
+	}
+	return 0
+}
+
+func (x *TunnelInfo) GetEntryUrl() string {
+	if x != nil {
+		return x.EntryUrl
+	}
+	return ""
 }
 
 type ListTunnelsResponse struct {
@@ -1629,7 +1653,7 @@ const file_diverge_v1alpha1_tunnel_proto_rawDesc = "" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x1d\n" +
 	"\n" +
 	"preview_id\x18\x02 \x01(\tR\tpreviewId\x12\x18\n" +
-	"\aservice\x18\x03 \x01(\tR\aservice\"\xc4\x03\n" +
+	"\aservice\x18\x03 \x01(\tR\aservice\"\xcc\x04\n" +
 	"\n" +
 	"TunnelInfo\x12\x1b\n" +
 	"\ttunnel_id\x18\x01 \x01(\tR\btunnelId\x12\x1c\n" +
@@ -1646,7 +1670,10 @@ const file_diverge_v1alpha1_tunnel_proto_rawDesc = "" +
 	"started_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x129\n" +
 	"\n" +
 	"expires_at\x18\n" +
-	" \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x1a;\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12F\n" +
+	"\x11last_heartbeat_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\x0flastHeartbeatAt\x12!\n" +
+	"\fidle_seconds\x18\f \x01(\x03R\vidleSeconds\x12\x1b\n" +
+	"\tentry_url\x18\r \x01(\tR\bentryUrl\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"M\n" +
@@ -1757,22 +1784,23 @@ var file_diverge_v1alpha1_tunnel_proto_depIdxs = []int32{
 	21, // 16: diverge.v1alpha1.TunnelInfo.metadata:type_name -> diverge.v1alpha1.TunnelInfo.MetadataEntry
 	24, // 17: diverge.v1alpha1.TunnelInfo.started_at:type_name -> google.protobuf.Timestamp
 	24, // 18: diverge.v1alpha1.TunnelInfo.expires_at:type_name -> google.protobuf.Timestamp
-	15, // 19: diverge.v1alpha1.ListTunnelsResponse.tunnels:type_name -> diverge.v1alpha1.TunnelInfo
-	1,  // 20: diverge.v1alpha1.ResolvedTarget.mode:type_name -> diverge.v1alpha1.ResolvedTargetMode
-	22, // 21: diverge.v1alpha1.ResolvedTarget.proxy_headers:type_name -> diverge.v1alpha1.ResolvedTarget.ProxyHeadersEntry
-	23, // 22: diverge.v1alpha1.ResolvedTarget.metadata:type_name -> diverge.v1alpha1.ResolvedTarget.MetadataEntry
-	18, // 23: diverge.v1alpha1.ResolvePreviewResponse.targets:type_name -> diverge.v1alpha1.ResolvedTarget
-	2,  // 24: diverge.v1alpha1.TunnelService.Tunnel:input_type -> diverge.v1alpha1.TunnelServiceTunnelRequest
-	14, // 25: diverge.v1alpha1.TunnelService.ListTunnels:input_type -> diverge.v1alpha1.ListTunnelsRequest
-	17, // 26: diverge.v1alpha1.PreviewResolverService.ResolvePreview:input_type -> diverge.v1alpha1.ResolvePreviewRequest
-	3,  // 27: diverge.v1alpha1.TunnelService.Tunnel:output_type -> diverge.v1alpha1.TunnelServiceTunnelResponse
-	16, // 28: diverge.v1alpha1.TunnelService.ListTunnels:output_type -> diverge.v1alpha1.ListTunnelsResponse
-	19, // 29: diverge.v1alpha1.PreviewResolverService.ResolvePreview:output_type -> diverge.v1alpha1.ResolvePreviewResponse
-	27, // [27:30] is the sub-list for method output_type
-	24, // [24:27] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	24, // 19: diverge.v1alpha1.TunnelInfo.last_heartbeat_at:type_name -> google.protobuf.Timestamp
+	15, // 20: diverge.v1alpha1.ListTunnelsResponse.tunnels:type_name -> diverge.v1alpha1.TunnelInfo
+	1,  // 21: diverge.v1alpha1.ResolvedTarget.mode:type_name -> diverge.v1alpha1.ResolvedTargetMode
+	22, // 22: diverge.v1alpha1.ResolvedTarget.proxy_headers:type_name -> diverge.v1alpha1.ResolvedTarget.ProxyHeadersEntry
+	23, // 23: diverge.v1alpha1.ResolvedTarget.metadata:type_name -> diverge.v1alpha1.ResolvedTarget.MetadataEntry
+	18, // 24: diverge.v1alpha1.ResolvePreviewResponse.targets:type_name -> diverge.v1alpha1.ResolvedTarget
+	2,  // 25: diverge.v1alpha1.TunnelService.Tunnel:input_type -> diverge.v1alpha1.TunnelServiceTunnelRequest
+	14, // 26: diverge.v1alpha1.TunnelService.ListTunnels:input_type -> diverge.v1alpha1.ListTunnelsRequest
+	17, // 27: diverge.v1alpha1.PreviewResolverService.ResolvePreview:input_type -> diverge.v1alpha1.ResolvePreviewRequest
+	3,  // 28: diverge.v1alpha1.TunnelService.Tunnel:output_type -> diverge.v1alpha1.TunnelServiceTunnelResponse
+	16, // 29: diverge.v1alpha1.TunnelService.ListTunnels:output_type -> diverge.v1alpha1.ListTunnelsResponse
+	19, // 30: diverge.v1alpha1.PreviewResolverService.ResolvePreview:output_type -> diverge.v1alpha1.ResolvePreviewResponse
+	28, // [28:31] is the sub-list for method output_type
+	25, // [25:28] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_diverge_v1alpha1_tunnel_proto_init() }
