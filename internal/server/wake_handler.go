@@ -1,0 +1,327 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/metrics"
+)
+
+const (
+	// WakePathPrefix is the cluster-internal HTTP path prefix for waking hibernated environments.
+	WakePathPrefix = "/internal/v1/wake/"
+	// defaultWakeCooldown deduplicates burst wake requests per (namespace, name).
+	defaultWakeCooldown = 15 * time.Second
+	// defaultWakeMaxEntries bounds in-memory cooldown state so it cannot grow unbounded.
+	defaultWakeMaxEntries = 4096
+)
+
+type wakeKey struct {
+	namespace string
+	name      string
+}
+
+// WakeResponse is the JSON payload returned by POST /internal/v1/wake/{env}.
+type WakeResponse struct {
+	Environment  string `json:"environment"`
+	Namespace    string `json:"namespace"`
+	Status       string `json:"status"`
+	Deduplicated bool   `json:"deduplicated,omitempty"`
+}
+
+// WakeHandler serves POST /internal/v1/wake/{env}[?namespace=<ns>] on the internal proxy listener.
+// Authentication is always fail-closed: an unset/empty expected token rejects every request.
+type WakeHandler struct {
+	client      client.Client
+	token       []byte
+	logger      *slog.Logger
+	auditLogger *AuditLogger
+	cooldown    time.Duration
+	maxEntries  int
+	nowFn       func() time.Time
+
+	mu        sync.Mutex
+	lastWake  map[wakeKey]time.Time
+	lastPrune time.Time
+}
+
+// NewWakeHandler creates a WakeHandler guarded by X-Diverge-Proxy-Token.
+func NewWakeHandler(c client.Client, expectedToken string, logger *slog.Logger, auditLogger *AuditLogger) *WakeHandler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &WakeHandler{
+		client:      c,
+		token:       []byte(strings.TrimSpace(expectedToken)),
+		logger:      logger,
+		auditLogger: auditLogger,
+		cooldown:    defaultWakeCooldown,
+		maxEntries:  defaultWakeMaxEntries,
+		nowFn:       func() time.Time { return time.Now().UTC() },
+		lastWake:    make(map[wakeKey]time.Time),
+	}
+}
+
+func isWakePath(rawPath string) bool {
+	cleanedPath := path.Clean(rawPath)
+	return strings.HasPrefix(rawPath, WakePathPrefix) || strings.HasPrefix(cleanedPath, WakePathPrefix)
+}
+
+func (h *WakeHandler) now() time.Time {
+	if h.nowFn != nil {
+		return h.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (h *WakeHandler) writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (h *WakeHandler) writeError(w http.ResponseWriter, status int, msg string) {
+	h.writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (h *WakeHandler) authenticate(w http.ResponseWriter, r *http.Request) bool {
+	if len(h.token) == 0 {
+		h.logger.Warn("wake request rejected: proxy auth token is not configured",
+			"remote_addr", r.RemoteAddr,
+			"method", r.Method,
+			"path", r.URL.Path,
+		)
+		if h.auditLogger != nil {
+			h.auditLogger.LogAuth(r.Context(), "auth.failure", nil, r, slog.String("reason", "proxy_token_unconfigured"))
+		}
+		h.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+
+	vals := r.Header.Values("X-Diverge-Proxy-Token")
+	if len(vals) != 1 || subtle.ConstantTimeCompare([]byte(vals[0]), h.token) != 1 {
+		h.logger.Warn("wake request rejected: invalid or duplicate proxy token",
+			"remote_addr", r.RemoteAddr,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"header_count", len(vals),
+		)
+		if h.auditLogger != nil {
+			h.auditLogger.LogAuth(r.Context(), "auth.failure", nil, r, slog.String("reason", "invalid_proxy_token"))
+		}
+		h.writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+
+	r.Header.Del("X-Diverge-Proxy-Token")
+	return true
+}
+
+// reserveWake checks and atomically records a wake timestamp for key under the cooldown window.
+// It returns true if the caller should execute the Kubernetes Update, or false if deduplicated.
+func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) bool {
+	cooldown := h.cooldown
+	if cooldown <= 0 {
+		cooldown = defaultWakeCooldown
+	}
+	maxEntries := h.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultWakeMaxEntries
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.lastWake == nil {
+		h.lastWake = make(map[wakeKey]time.Time)
+	}
+
+	if last, exists := h.lastWake[key]; exists && now.Sub(last) < cooldown {
+		return false
+	}
+
+	// Periodically prune expired entries to keep memory bounded even under steady churn.
+	if len(h.lastWake) > 0 && (len(h.lastWake) >= maxEntries || now.Sub(h.lastPrune) >= cooldown) {
+		for k, ts := range h.lastWake {
+			if now.Sub(ts) >= cooldown {
+				delete(h.lastWake, k)
+			}
+		}
+		h.lastPrune = now
+	}
+
+	// Hard cap: if every entry is still inside the cooldown window, evict the oldest entry.
+	if _, exists := h.lastWake[key]; !exists && len(h.lastWake) >= maxEntries {
+		var oldestKey wakeKey
+		var oldestTime time.Time
+		first := true
+		for k, ts := range h.lastWake {
+			if first || ts.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ts
+				first = false
+			}
+		}
+		if !first {
+			delete(h.lastWake, oldestKey)
+		}
+	}
+
+	h.lastWake[key] = now
+	return true
+}
+
+// releaseWake removes a reservation if it still matches reservedAt so failed updates can be retried.
+func (h *WakeHandler) releaseWake(key wakeKey, reservedAt time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cur, exists := h.lastWake[key]; exists && cur.Equal(reservedAt) {
+		delete(h.lastWake, key)
+	}
+}
+
+func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authenticate(w, r) {
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		h.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if !strings.HasPrefix(r.URL.Path, WakePathPrefix) {
+		h.writeError(w, http.StatusBadRequest, "invalid wake path")
+		return
+	}
+
+	envName := strings.TrimPrefix(r.URL.Path, WakePathPrefix)
+	if err := ValidateDNS1123Label(envName, "env"); err != nil {
+		h.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	q := r.URL.Query()
+	var namespace string
+	if q.Has("namespace") {
+		nsVals := q["namespace"]
+		if len(nsVals) > 1 {
+			h.writeError(w, http.StatusBadRequest, "duplicate namespace query parameter")
+			return
+		}
+		namespace = strings.TrimSpace(nsVals[0])
+		if err := ValidateDNS1123Label(namespace, "namespace"); err != nil {
+			h.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	if h.client == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "environment client unavailable")
+		return
+	}
+
+	ctx := r.Context()
+	var env v1alpha1.Environment
+	if namespace != "" {
+		if err := h.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: envName}, &env); err != nil {
+			if apierrors.IsNotFound(err) {
+				h.writeError(w, http.StatusNotFound, "environment not found")
+				return
+			}
+			h.logger.Error("failed to get environment for wake", "environment", envName, "namespace", namespace, "error", err)
+			h.writeError(w, http.StatusInternalServerError, "failed to look up environment")
+			return
+		}
+	} else {
+		var envList v1alpha1.EnvironmentList
+		if err := h.client.List(ctx, &envList); err != nil {
+			h.logger.Error("failed to list environments for wake", "environment", envName, "error", err)
+			h.writeError(w, http.StatusInternalServerError, "failed to look up environment")
+			return
+		}
+		var matches []v1alpha1.Environment
+		for i := range envList.Items {
+			if envList.Items[i].Name == envName {
+				matches = append(matches, envList.Items[i])
+			}
+		}
+		switch len(matches) {
+		case 0:
+			h.writeError(w, http.StatusNotFound, "environment not found")
+			return
+		case 1:
+			env = matches[0]
+		default:
+			h.writeError(w, http.StatusConflict, "environment exists in multiple namespaces; specify ?namespace=<ns>")
+			return
+		}
+	}
+
+	if env.Annotations[metrics.AnnotationHibernated] != "true" {
+		h.writeJSON(w, http.StatusOK, WakeResponse{
+			Environment: env.Name,
+			Namespace:   env.Namespace,
+			Status:      "awake",
+		})
+		return
+	}
+
+	now := h.now()
+	key := wakeKey{namespace: env.Namespace, name: env.Name}
+	if !h.reserveWake(key, now) {
+		h.logger.Debug("wake request deduplicated within cooldown window",
+			"environment", env.Name,
+			"namespace", env.Namespace,
+			"cooldown", h.cooldown,
+		)
+		h.writeJSON(w, http.StatusAccepted, WakeResponse{
+			Environment:  env.Name,
+			Namespace:    env.Namespace,
+			Status:       "waking",
+			Deduplicated: true,
+		})
+		return
+	}
+
+	delete(env.Annotations, metrics.AnnotationHibernated)
+	if env.Annotations == nil {
+		env.Annotations = make(map[string]string)
+	}
+	env.Annotations[metrics.AnnotationLastTrafficAt] = now.Format(time.RFC3339)
+	env.Annotations = metrics.RecordEnvironmentWake(env.Annotations, now)
+
+	if err := h.client.Update(ctx, &env); err != nil {
+		h.releaseWake(key, now)
+		if apierrors.IsConflict(err) {
+			h.logger.Warn("conflict waking environment", "environment", env.Name, "namespace", env.Namespace, "error", err)
+			h.writeError(w, http.StatusConflict, "environment was modified, please retry")
+			return
+		}
+		h.logger.Error("failed to update environment to wake", "environment", env.Name, "namespace", env.Namespace, "error", err)
+		h.writeError(w, http.StatusInternalServerError, "failed to wake environment")
+		return
+	}
+
+	if h.auditLogger != nil {
+		h.auditLogger.LogMutation(ctx, "resource.woken", "environment", env.Name, env.Namespace)
+	}
+	h.logger.Info("environment wake triggered", "environment", env.Name, "namespace", env.Namespace)
+
+	h.writeJSON(w, http.StatusAccepted, WakeResponse{
+		Environment: env.Name,
+		Namespace:   env.Namespace,
+		Status:      "waking",
+	})
+}

@@ -117,6 +117,17 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 	if token != "" && !resolverOnly {
 		handler = tunnelProxyAuthMiddleware(token, logger, mux)
 	}
+	if tm != nil {
+		wakeHandler := NewWakeHandler(tm.crdClient, token, logger, tm.auditLogger)
+		downstream := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isWakePath(r.URL.Path) {
+				wakeHandler.ServeHTTP(w, r)
+				return
+			}
+			downstream.ServeHTTP(w, r)
+		})
+	}
 
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
