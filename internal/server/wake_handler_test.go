@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +24,8 @@ import (
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/metrics"
+	"github.com/divergedev/diverge/internal/previewgroup"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type wakeCountingClient struct {
@@ -167,6 +168,7 @@ func TestWakeHandler_ValidationErrors(t *testing.T) {
 		{name: "invalid namespace param", path: "/internal/v1/wake/demo?namespace=Bad_NS"},
 		{name: "too long namespace param", path: "/internal/v1/wake/demo?namespace=" + longName},
 		{name: "duplicate namespace param", path: "/internal/v1/wake/demo?namespace=ns-a&namespace=ns-b"},
+		{name: "malformed query string", path: "/internal/v1/wake/demo?namespace=%ZZ"},
 	}
 
 	for _, tc := range cases {
@@ -289,13 +291,80 @@ func TestWakeHandler_WakesHibernatedEnvAndRecordsMetrics(t *testing.T) {
 	assert.Contains(t, logBuf.String(), `"namespace":"preview"`)
 }
 
+func TestWakeHandler_NamespaceAllowlistAndPreviewGroupGuard(t *testing.T) {
+	t.Run("disallowed explicit namespace returns 403", func(t *testing.T) {
+		c := newWakeTestClient(t, newWakeTestEnv("blocked-ns", "demo", true, nil))
+		h := NewWakeHandler(c, "secret-token", slog.Default(), nil).WithNamespaceFilter(func(ns string) bool {
+			return ns == "allowed-ns"
+		})
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo?namespace=blocked-ns", nil)
+		req.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Zero(t, c.updateCalls.Load())
+	})
+
+	t.Run("disallowed namespaces excluded from unscoped lookup", func(t *testing.T) {
+		envBlocked := newWakeTestEnv("blocked-ns", "shared-env", true, nil)
+		envAllowed := newWakeTestEnv("allowed-ns", "shared-env", true, nil)
+		envOnlyBlocked := newWakeTestEnv("blocked-ns", "only-blocked", true, nil)
+		c := newWakeTestClient(t, envBlocked, envAllowed, envOnlyBlocked)
+		h := NewWakeHandler(c, "secret-token", slog.Default(), nil).WithNamespaceFilter(func(ns string) bool {
+			return ns == "allowed-ns"
+		})
+
+		// Resolves only allowed-ns instead of returning 409 Conflict.
+		reqShared := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/shared-env", nil)
+		reqShared.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+		recShared := httptest.NewRecorder()
+		h.ServeHTTP(recShared, reqShared)
+		assert.Equal(t, http.StatusAccepted, recShared.Code)
+		var resp WakeResponse
+		require.NoError(t, json.Unmarshal(recShared.Body.Bytes(), &resp))
+		assert.Equal(t, "allowed-ns", resp.Namespace)
+		assert.Equal(t, int64(1), c.updateCalls.Load())
+
+		// Environment existing only in disallowed namespace returns 404.
+		reqBlocked := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/only-blocked", nil)
+		reqBlocked.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+		recBlocked := httptest.NewRecorder()
+		h.ServeHTTP(recBlocked, reqBlocked)
+		assert.Equal(t, http.StatusNotFound, recBlocked.Code)
+		assert.Equal(t, int64(1), c.updateCalls.Load())
+	})
+
+	t.Run("PreviewGroup-attached hibernated env returns 409 without mutating annotations", func(t *testing.T) {
+		env := newWakeTestEnv("default", "attached-env", true, map[string]string{
+			previewgroup.AnnotationAttachedPreviewGroup: "pg-main",
+		})
+		c := newWakeTestClient(t, env)
+		h := NewWakeHandler(c, "secret-token", slog.Default(), nil)
+
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/attached-env", nil)
+		req.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusConflict, rec.Code)
+		assert.Contains(t, rec.Body.String(), "PreviewGroup")
+		assert.Zero(t, c.updateCalls.Load())
+
+		var stored v1alpha1.Environment
+		require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "attached-env"}, &stored))
+		assert.Equal(t, "true", stored.Annotations[metrics.AnnotationHibernated])
+		assert.Equal(t, "pg-main", stored.Annotations[previewgroup.AnnotationAttachedPreviewGroup])
+	})
+}
+
 func TestWakeHandler_CooldownDeduplicationAndExpiry(t *testing.T) {
 	baseTime := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	current := baseTime
+	hibAt := baseTime.Add(-5 * time.Minute).Format(time.RFC3339)
 
 	env := newWakeTestEnv("default", "demo", true, map[string]string{
-		metrics.AnnotationHibernatedAt: baseTime.Add(-5 * time.Minute).Format(time.RFC3339),
+		metrics.AnnotationHibernatedAt: hibAt,
 	})
+	env.UID = types.UID("uid-1")
 	c := newWakeTestClient(t, env)
 	h := NewWakeHandler(c, "secret-token", slog.Default(), nil)
 	h.nowFn = func() time.Time { return current }
@@ -308,11 +377,11 @@ func TestWakeHandler_CooldownDeduplicationAndExpiry(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, rec1.Code)
 	assert.Equal(t, int64(1), c.updateCalls.Load())
 
-	// Simulate controller not having cleared hibernation yet during burst requests.
+	// Simulate controller not having cleared hibernation yet during burst requests (same episode).
 	var stored v1alpha1.Environment
 	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "demo"}, &stored))
 	stored.Annotations[metrics.AnnotationHibernated] = "true"
-	stored.Annotations[metrics.AnnotationHibernatedAt] = baseTime.Format(time.RFC3339)
+	stored.Annotations[metrics.AnnotationHibernatedAt] = hibAt
 	require.NoError(t, c.Client.Update(context.Background(), &stored))
 
 	// Within 15s cooldown -> 202 deduplicated, NO second Update.
@@ -331,8 +400,46 @@ func TestWakeHandler_CooldownDeduplicationAndExpiry(t *testing.T) {
 	}
 	assert.Equal(t, int64(1), c.updateCalls.Load())
 
-	// After 15s cooldown expires -> second Update fires.
-	current = baseTime.Add(15 * time.Second)
+	// Re-hibernated with a new hibernated-at timestamp within the cooldown window wakes immediately.
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "demo"}, &stored))
+	newHibAt := baseTime.Add(10 * time.Second).Format(time.RFC3339)
+	stored.Annotations[metrics.AnnotationHibernatedAt] = newHibAt
+	require.NoError(t, c.Client.Update(context.Background(), &stored))
+
+	reqNewEpisode := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+	reqNewEpisode.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+	recNewEpisode := httptest.NewRecorder()
+	h.ServeHTTP(recNewEpisode, reqNewEpisode)
+	assert.Equal(t, http.StatusAccepted, recNewEpisode.Code)
+	var respNewEpisode WakeResponse
+	require.NoError(t, json.Unmarshal(recNewEpisode.Body.Bytes(), &respNewEpisode))
+	assert.False(t, respNewEpisode.Deduplicated)
+	assert.Equal(t, int64(2), c.updateCalls.Load())
+
+	// Recreated env with a new UID within the cooldown window wakes immediately even with same hibernated-at.
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "demo"}, &stored))
+	stored.Annotations[metrics.AnnotationHibernated] = "true"
+	stored.Annotations[metrics.AnnotationHibernatedAt] = newHibAt
+	stored.UID = types.UID("uid-2")
+	require.NoError(t, c.Client.Update(context.Background(), &stored))
+
+	reqNewUID := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+	reqNewUID.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+	recNewUID := httptest.NewRecorder()
+	h.ServeHTTP(recNewUID, reqNewUID)
+	assert.Equal(t, http.StatusAccepted, recNewUID.Code)
+	var respNewUID WakeResponse
+	require.NoError(t, json.Unmarshal(recNewUID.Body.Bytes(), &respNewUID))
+	assert.False(t, respNewUID.Deduplicated)
+	assert.Equal(t, int64(3), c.updateCalls.Load())
+
+	// Simulate same episode still hibernated after 15s cooldown expires -> Update fires.
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "demo"}, &stored))
+	stored.Annotations[metrics.AnnotationHibernated] = "true"
+	stored.Annotations[metrics.AnnotationHibernatedAt] = newHibAt
+	require.NoError(t, c.Client.Update(context.Background(), &stored))
+
+	current = baseTime.Add(30 * time.Second)
 	reqAfter := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
 	reqAfter.Header.Set("X-Diverge-Proxy-Token", "secret-token")
 	recAfter := httptest.NewRecorder()
@@ -341,7 +448,7 @@ func TestWakeHandler_CooldownDeduplicationAndExpiry(t *testing.T) {
 	var respAfter WakeResponse
 	require.NoError(t, json.Unmarshal(recAfter.Body.Bytes(), &respAfter))
 	assert.False(t, respAfter.Deduplicated)
-	assert.Equal(t, int64(2), c.updateCalls.Load())
+	assert.Equal(t, int64(4), c.updateCalls.Load())
 }
 
 func TestWakeHandler_FailedUpdateReleasesCooldown(t *testing.T) {
@@ -373,22 +480,45 @@ func TestWakeHandler_FailedUpdateReleasesCooldown(t *testing.T) {
 }
 
 func TestWakeHandler_BoundedStateCleanupAndConcurrentStress(t *testing.T) {
-	t.Run("prunes expired and caps active entries", func(t *testing.T) {
+	t.Run("fails closed with 429 when full without evicting active reservations", func(t *testing.T) {
 		now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
-		h := NewWakeHandler(nil, "secret-token", slog.Default(), nil)
-		h.maxEntries = 10
+		overflowEnv := newWakeTestEnv("ns", "overflow-env", true, nil)
+		c := newWakeTestClient(t, overflowEnv)
+		h := NewWakeHandler(c, "secret-token", slog.Default(), nil)
+		h.maxEntries = 3
 		h.cooldown = 15 * time.Second
+		h.nowFn = func() time.Time { return now }
 
-		for i := range 25 {
-			assert.True(t, h.reserveWake(wakeKey{namespace: "ns", name: fmt.Sprintf("env-%d", i)}, now.Add(time.Duration(i)*100*time.Millisecond)))
-			h.mu.Lock()
-			assert.LessOrEqual(t, len(h.lastWake), 10)
-			h.mu.Unlock()
+		// Fill all 3 active cooldown slots.
+		activeKeys := []wakeKey{
+			{namespace: "ns", name: "env-0"},
+			{namespace: "ns", name: "env-1"},
+			{namespace: "ns", name: "env-2"},
+		}
+		for _, k := range activeKeys {
+			assert.Equal(t, wakeReserved, h.reserveWake(k, now))
 		}
 
-		// Advance past cooldown: expired entries are pruned on next reserve.
+		// 4th distinct key must return 429 Too Many Requests with Retry-After: 15.
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/overflow-env?namespace=ns", nil)
+		req.Header.Set("X-Diverge-Proxy-Token", "secret-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		assert.Equal(t, "15", rec.Header().Get("Retry-After"))
+		assert.Zero(t, c.updateCalls.Load())
+
+		// Active reservations must remain intact (not evicted).
+		for _, k := range activeKeys {
+			assert.Equal(t, wakeDeduplicated, h.reserveWake(k, now.Add(time.Second)))
+		}
+		h.mu.Lock()
+		assert.Equal(t, 3, len(h.lastWake))
+		h.mu.Unlock()
+
+		// Advance past cooldown: expired entries are pruned and a new key succeeds.
 		later := now.Add(30 * time.Second)
-		assert.True(t, h.reserveWake(wakeKey{namespace: "ns", name: "fresh"}, later))
+		assert.Equal(t, wakeReserved, h.reserveWake(wakeKey{namespace: "ns", name: "fresh"}, later))
 		h.mu.Lock()
 		assert.Equal(t, 1, len(h.lastWake))
 		h.mu.Unlock()
@@ -455,9 +585,8 @@ func TestTunnelProxy_WakeEndpointIntegration(t *testing.T) {
 		resolverOnly          bool
 		dedicatedResolverPort bool
 	}{
-		{name: "global proxy token", resolverOnly: false, dedicatedResolverPort: false},
-		{name: "resolver-only token still guards wake", resolverOnly: true, dedicatedResolverPort: false},
-		{name: "dedicated resolver port still serves wake", resolverOnly: true, dedicatedResolverPort: true},
+		{name: "resolver-only token rejected on wake", resolverOnly: true, dedicatedResolverPort: false},
+		{name: "dedicated resolver port with resolver-only rejects wake", resolverOnly: true, dedicatedResolverPort: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			localClient := newWakeTestClient(t, newWakeTestEnv("default", "demo", true, nil))
@@ -470,39 +599,74 @@ func TestTunnelProxy_WakeEndpointIntegration(t *testing.T) {
 			})
 			srv := NewTunnelProxyServer(tm, 18081, slog.Default())
 
-			// Missing token -> 401
-			reqNoTok := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
-			recNoTok := httptest.NewRecorder()
-			srv.Handler.ServeHTTP(recNoTok, reqNoTok)
-			assert.Equal(t, http.StatusUnauthorized, recNoTok.Code)
-
-			// Routing intent blocks wake handler and routes to proxy (502).
-			reqIntent := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
-			reqIntent.Header.Set("X-Diverge-Env", "demo")
-			reqIntent.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
-			recIntent := httptest.NewRecorder()
-			srv.Handler.ServeHTTP(recIntent, reqIntent)
-			assert.Equal(t, http.StatusBadGateway, recIntent.Code)
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+			req.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+			req.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+			rec := httptest.NewRecorder()
+			srv.Handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
 			assert.Zero(t, localClient.updateCalls.Load())
-
-			// Per-tunnel Host blocks wake handler and routes to proxy (502).
-			reqHost := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
-			reqHost.Host = "diverge-tunnel-demo.default.svc.cluster.local:8081"
-			reqHost.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
-			recHost := httptest.NewRecorder()
-			srv.Handler.ServeHTTP(recHost, reqHost)
-			assert.Equal(t, http.StatusBadGateway, recHost.Code)
-			assert.Zero(t, localClient.updateCalls.Load())
-
-			// Valid control-plane wake request succeeds (202) and strips token.
-			reqOK := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
-			reqOK.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
-			reqOK.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
-			recOK := httptest.NewRecorder()
-			srv.Handler.ServeHTTP(recOK, reqOK)
-			assert.Equal(t, http.StatusAccepted, recOK.Code)
-			assert.Empty(t, reqOK.Header.Get("X-Diverge-Proxy-Token"))
-			assert.Equal(t, int64(1), localClient.updateCalls.Load())
 		})
 	}
+
+	t.Run("global proxy token", func(t *testing.T) {
+		localClient := newWakeTestClient(t,
+			newWakeTestEnv("allowed-ns", "demo", true, nil),
+			newWakeTestEnv("blocked-ns", "demo", true, nil),
+		)
+		tm := NewTunnelManagerWithConfig(TunnelManagerConfig{
+			CRDClient:         localClient,
+			ProxyAuthToken:    "secret-proxy-token",
+			AllowedNamespaces: []string{"allowed-ns"},
+			ProxyServiceAddr:  "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081",
+		})
+		srv := NewTunnelProxyServer(tm, 18081, slog.Default())
+
+		// Missing token -> 401
+		reqNoTok := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+		recNoTok := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recNoTok, reqNoTok)
+		assert.Equal(t, http.StatusUnauthorized, recNoTok.Code)
+
+		// Routing intent blocks wake handler and routes to proxy (502).
+		reqIntent := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+		reqIntent.Header.Set("X-Diverge-Env", "demo")
+		reqIntent.Header.Set("X-Diverge-Namespace", "allowed-ns")
+		reqIntent.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+		recIntent := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recIntent, reqIntent)
+		assert.Equal(t, http.StatusBadGateway, recIntent.Code)
+		assert.Zero(t, localClient.updateCalls.Load())
+
+		// Per-tunnel Host blocks wake handler and routes to proxy (502).
+		reqHost := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+		reqHost.Host = "diverge-tunnel-demo.allowed-ns.svc.cluster.local:8081"
+		reqHost.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+		recHost := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recHost, reqHost)
+		assert.Equal(t, http.StatusBadGateway, recHost.Code)
+		assert.Zero(t, localClient.updateCalls.Load())
+
+		// Disallowed explicit namespace -> 403.
+		reqBlocked := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo?namespace=blocked-ns", nil)
+		reqBlocked.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+		reqBlocked.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+		recBlocked := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recBlocked, reqBlocked)
+		assert.Equal(t, http.StatusForbidden, recBlocked.Code)
+		assert.Zero(t, localClient.updateCalls.Load())
+
+		// Valid unscoped wake request excludes blocked-ns, wakes allowed-ns (202), and strips token.
+		reqOK := httptest.NewRequest(http.MethodPost, "/internal/v1/wake/demo", nil)
+		reqOK.Host = "diverge-tunnel-proxy.diverge-system.svc.cluster.local:8081"
+		reqOK.Header.Set("X-Diverge-Proxy-Token", "secret-proxy-token")
+		recOK := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(recOK, reqOK)
+		assert.Equal(t, http.StatusAccepted, recOK.Code)
+		assert.Empty(t, reqOK.Header.Get("X-Diverge-Proxy-Token"))
+		var resp WakeResponse
+		require.NoError(t, json.Unmarshal(recOK.Body.Bytes(), &resp))
+		assert.Equal(t, "allowed-ns", resp.Namespace)
+		assert.Equal(t, int64(1), localClient.updateCalls.Load())
+	})
 }

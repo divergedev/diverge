@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/metrics"
+	"github.com/divergedev/diverge/internal/previewgroup"
 )
 
 const (
@@ -27,9 +30,19 @@ const (
 )
 
 type wakeKey struct {
-	namespace string
-	name      string
+	namespace    string
+	name         string
+	uid          string
+	hibernatedAt string
 }
+
+type wakeReservation uint8
+
+const (
+	wakeReserved wakeReservation = iota
+	wakeDeduplicated
+	wakeAtCapacity
+)
 
 // WakeResponse is the JSON payload returned by POST /internal/v1/wake/{env}.
 type WakeResponse struct {
@@ -42,17 +55,31 @@ type WakeResponse struct {
 // WakeHandler serves POST /internal/v1/wake/{env}[?namespace=<ns>] on the internal proxy listener.
 // Authentication is always fail-closed: an unset/empty expected token rejects every request.
 type WakeHandler struct {
-	client      client.Client
-	token       []byte
-	logger      *slog.Logger
-	auditLogger *AuditLogger
-	cooldown    time.Duration
-	maxEntries  int
-	nowFn       func() time.Time
+	client           client.Client
+	token            []byte
+	logger           *slog.Logger
+	auditLogger      *AuditLogger
+	namespaceAllowed func(string) bool
+	cooldown         time.Duration
+	maxEntries       int
+	nowFn            func() time.Time
 
 	mu        sync.Mutex
 	lastWake  map[wakeKey]time.Time
 	lastPrune time.Time
+}
+
+// WithNamespaceFilter configures an optional namespace allowlist predicate enforced on wake lookups.
+func (h *WakeHandler) WithNamespaceFilter(fn func(string) bool) *WakeHandler {
+	h.namespaceAllowed = fn
+	return h
+}
+
+func (h *WakeHandler) isNamespaceAllowed(ns string) bool {
+	if h.namespaceAllowed == nil {
+		return true
+	}
+	return h.namespaceAllowed(ns)
 }
 
 // NewWakeHandler creates a WakeHandler guarded by X-Diverge-Proxy-Token.
@@ -128,8 +155,8 @@ func (h *WakeHandler) authenticate(w http.ResponseWriter, r *http.Request) bool 
 }
 
 // reserveWake checks and atomically records a wake timestamp for key under the cooldown window.
-// It returns true if the caller should execute the Kubernetes Update, or false if deduplicated.
-func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) bool {
+// It fails closed with wakeAtCapacity rather than evicting active reservations when full.
+func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) wakeReservation {
 	cooldown := h.cooldown
 	if cooldown <= 0 {
 		cooldown = defaultWakeCooldown
@@ -147,7 +174,7 @@ func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) bool {
 	}
 
 	if last, exists := h.lastWake[key]; exists && now.Sub(last) < cooldown {
-		return false
+		return wakeDeduplicated
 	}
 
 	// Periodically prune expired entries to keep memory bounded even under steady churn.
@@ -160,25 +187,13 @@ func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) bool {
 		h.lastPrune = now
 	}
 
-	// Hard cap: if every entry is still inside the cooldown window, evict the oldest entry.
+	// Fail closed if every slot is occupied by an active cooldown reservation.
 	if _, exists := h.lastWake[key]; !exists && len(h.lastWake) >= maxEntries {
-		var oldestKey wakeKey
-		var oldestTime time.Time
-		first := true
-		for k, ts := range h.lastWake {
-			if first || ts.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ts
-				first = false
-			}
-		}
-		if !first {
-			delete(h.lastWake, oldestKey)
-		}
+		return wakeAtCapacity
 	}
 
 	h.lastWake[key] = now
-	return true
+	return wakeReserved
 }
 
 // releaseWake removes a reservation if it still matches reservedAt so failed updates can be retried.
@@ -212,7 +227,11 @@ func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		h.writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
 	var namespace string
 	if q.Has("namespace") {
 		nsVals := q["namespace"]
@@ -223,6 +242,10 @@ func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		namespace = strings.TrimSpace(nsVals[0])
 		if err := ValidateDNS1123Label(namespace, "namespace"); err != nil {
 			h.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !h.isNamespaceAllowed(namespace) {
+			h.writeError(w, http.StatusForbidden, "namespace not allowed")
 			return
 		}
 	}
@@ -253,7 +276,7 @@ func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var matches []v1alpha1.Environment
 		for i := range envList.Items {
-			if envList.Items[i].Name == envName {
+			if envList.Items[i].Name == envName && h.isNamespaceAllowed(envList.Items[i].Namespace) {
 				matches = append(matches, envList.Items[i])
 			}
 		}
@@ -278,9 +301,20 @@ func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(env.Annotations[previewgroup.AnnotationAttachedPreviewGroup]) != "" {
+		h.writeError(w, http.StatusConflict, "environment is attached to a PreviewGroup and cannot be woken standalone")
+		return
+	}
+
 	now := h.now()
-	key := wakeKey{namespace: env.Namespace, name: env.Name}
-	if !h.reserveWake(key, now) {
+	key := wakeKey{
+		namespace:    env.Namespace,
+		name:         env.Name,
+		uid:          string(env.UID),
+		hibernatedAt: strings.TrimSpace(env.Annotations[metrics.AnnotationHibernatedAt]),
+	}
+	switch h.reserveWake(key, now) {
+	case wakeDeduplicated:
 		h.logger.Debug("wake request deduplicated within cooldown window",
 			"environment", env.Name,
 			"namespace", env.Namespace,
@@ -292,6 +326,19 @@ func (h *WakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Status:       "waking",
 			Deduplicated: true,
 		})
+		return
+	case wakeAtCapacity:
+		h.logger.Warn("wake request rejected: cooldown tracker at capacity",
+			"environment", env.Name,
+			"namespace", env.Namespace,
+			"max_entries", h.maxEntries,
+		)
+		cooldownSecs := int(h.cooldown.Seconds())
+		if cooldownSecs <= 0 {
+			cooldownSecs = int(defaultWakeCooldown.Seconds())
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(cooldownSecs))
+		h.writeError(w, http.StatusTooManyRequests, "wake cooldown tracker at capacity, please retry")
 		return
 	}
 

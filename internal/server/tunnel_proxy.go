@@ -118,7 +118,11 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 		handler = tunnelProxyAuthMiddleware(token, logger, mux)
 	}
 	if tm != nil {
-		wakeHandler := NewWakeHandler(tm.crdClient, token, logger, tm.auditLogger)
+		wakeToken := token
+		if resolverOnly {
+			wakeToken = ""
+		}
+		wakeHandler := NewWakeHandler(tm.crdClient, wakeToken, logger, tm.auditLogger).WithNamespaceFilter(tm.isNamespaceAllowed)
 		downstream := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isWakePath(r.URL.Path) {
