@@ -724,6 +724,10 @@ func TestTunnelService_ListTunnels_PerNamespaceSARAndFilters(t *testing.T) {
 	require.NotNil(t, t1.StartedAt)
 	require.NotNil(t, t1.ExpiresAt)
 	assert.True(t, t1.ExpiresAt.AsTime().After(t1.StartedAt.AsTime()))
+	require.NotNil(t, t1.LastHeartbeatAt)
+	assert.False(t, t1.LastHeartbeatAt.AsTime().Before(t1.StartedAt.AsTime()))
+	assert.GreaterOrEqual(t, t1.IdleSeconds, int64(0))
+	assert.Equal(t, readyA1.Endpoint, t1.EntryUrl)
 
 	t2 := listAllResp.Msg.Tunnels[1]
 	assert.Equal(t, readyA2.TunnelId, t2.TunnelId)
@@ -1099,4 +1103,177 @@ func TestResolvePreview_CloneBaselineUsesConfigNamespace(t *testing.T) {
 	require.Len(t, resp.Msg.Targets, 1)
 	assert.Equal(t, "directory-service", resp.Msg.Targets[0].Service)
 	assert.Equal(t, "http://mr-99-directory-service.directory-service.svc.cluster.local:8080", resp.Msg.Targets[0].UpstreamUrl)
+}
+
+func TestTunnelService_ListTunnels_HeartbeatIdleAndEntryURL(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	t.Run("stub directory idle_seconds bounds and entry_url", func(t *testing.T) {
+		dir := &stubTunnelDirectory{
+			records: []TunnelRecord{
+				{
+					TunnelID:        "t-past",
+					Namespace:       "apps",
+					PreviewID:       "pr-hb",
+					Service:         "api",
+					Port:            8080,
+					StartedAt:       now.Add(-60 * time.Second),
+					ExpiresAt:       now.Add(time.Hour),
+					LastHeartbeatAt: now.Add(-15 * time.Second),
+					EntryURL:        "10.0.0.5:8081",
+				},
+				{
+					TunnelID:        "t-future",
+					Namespace:       "apps",
+					PreviewID:       "pr-hb",
+					Service:         "web",
+					Port:            3000,
+					StartedAt:       now,
+					ExpiresAt:       now.Add(time.Hour),
+					LastHeartbeatAt: now.Add(30 * time.Second),
+					EntryURL:        "10.0.0.6:8081",
+				},
+				{
+					TunnelID:  "t-zero",
+					Namespace: "apps",
+					PreviewID: "pr-hb",
+					Service:   "worker",
+					Port:      9090,
+					StartedAt: now,
+					ExpiresAt: now.Add(time.Hour),
+					EntryURL:  "10.0.0.7:8081",
+				},
+			},
+		}
+		fx, _, _ := setupResolverFixture(t, nil, func(cfg *TunnelManagerConfig) {
+			cfg.Directory = dir
+			cfg.AllowedNamespaces = []string{"apps"}
+		}, nil, nil)
+
+		resp, err := fx.client.ListTunnels(context.Background(), connect.NewRequest(&pb.ListTunnelsRequest{
+			Namespace: "apps",
+		}))
+		require.NoError(t, err)
+		require.Len(t, resp.Msg.Tunnels, 3)
+
+		// Sorted by service: api, web, worker
+		api := resp.Msg.Tunnels[0]
+		require.NotNil(t, api.LastHeartbeatAt)
+		assert.Equal(t, now.Add(-15*time.Second).Unix(), api.LastHeartbeatAt.AsTime().Unix())
+		assert.GreaterOrEqual(t, api.IdleSeconds, int64(14))
+		assert.Equal(t, "10.0.0.5:8081", api.EntryUrl)
+
+		web := resp.Msg.Tunnels[1]
+		require.NotNil(t, web.LastHeartbeatAt)
+		assert.Equal(t, int64(0), web.IdleSeconds)
+		assert.Equal(t, "10.0.0.6:8081", web.EntryUrl)
+
+		worker := resp.Msg.Tunnels[2]
+		assert.Nil(t, worker.LastHeartbeatAt)
+		assert.Equal(t, int64(0), worker.IdleSeconds)
+		assert.Equal(t, "10.0.0.7:8081", worker.EntryUrl)
+	})
+
+	t.Run("active v3 tunnel updates lastHeartbeatAt on traffic and stays race-free", func(t *testing.T) {
+		fx, _, _ := setupResolverFixture(t, nil, func(cfg *TunnelManagerConfig) {
+			cfg.AllowedNamespaces = []string{"apps"}
+		}, nil, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		ready, _, err := dialV3TestTunnel(t, ctx, fx.client, &pb.TunnelRegister{
+			Service:         "api",
+			Namespace:       "apps",
+			Port:            8080,
+			PreviewId:       "pr-live",
+			ProtocolVersion: 3,
+		}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("pong"))
+		}))
+		require.NoError(t, err)
+
+		var initial *pb.TunnelInfo
+		require.Eventually(t, func() bool {
+			resp, lErr := fx.client.ListTunnels(ctx, connect.NewRequest(&pb.ListTunnelsRequest{
+				Namespace: "apps",
+				PreviewId: "pr-live",
+			}))
+			if lErr != nil || len(resp.Msg.Tunnels) != 1 {
+				return false
+			}
+			initial = resp.Msg.Tunnels[0]
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+
+		require.NotNil(t, initial.LastHeartbeatAt)
+		assert.Equal(t, ready.Endpoint, initial.EntryUrl)
+		assert.GreaterOrEqual(t, initial.IdleSeconds, int64(0))
+		initialHB := initial.LastHeartbeatAt.AsTime()
+
+		// Older timestamps must not regress the recorded heartbeat.
+		fx.tm.mu.RLock()
+		at := fx.tm.tunnels[tunnelMapKey("apps", "pr-live", "api")]
+		fx.tm.mu.RUnlock()
+		require.NotNil(t, at)
+		beforeRegress := at.getLastHeartbeat()
+		at.touchHeartbeat(beforeRegress.Add(-10 * time.Second))
+		assert.False(t, at.getLastHeartbeat().Before(beforeRegress))
+
+		// Wait briefly and send v3 proxy traffic to advance lastHeartbeatAt.
+		time.Sleep(20 * time.Millisecond)
+		req, err := http.NewRequest(http.MethodGet, fx.proxyServer.URL+"/ping", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Diverge-Env", "pr-live")
+		req.Header.Set("X-Diverge-Namespace", "apps")
+		req.Header.Set("X-Diverge-Service", "api")
+		httpResp, err := fx.proxyServer.Client().Do(req)
+		require.NoError(t, err)
+		_ = httpResp.Body.Close()
+		assert.Equal(t, http.StatusOK, httpResp.StatusCode)
+
+		require.Eventually(t, func() bool {
+			resp, lErr := fx.client.ListTunnels(ctx, connect.NewRequest(&pb.ListTunnelsRequest{
+				Namespace: "apps",
+				PreviewId: "pr-live",
+			}))
+			if lErr != nil || len(resp.Msg.Tunnels) != 1 || resp.Msg.Tunnels[0].LastHeartbeatAt == nil {
+				return false
+			}
+			return resp.Msg.Tunnels[0].LastHeartbeatAt.AsTime().After(initialHB)
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Concurrent heartbeat updates and ListTunnels reads under -race.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := range 200 {
+				at.touchHeartbeat(time.Now().Add(time.Duration(i) * time.Microsecond))
+			}
+		}()
+		for range 50 {
+			resp, lErr := fx.client.ListTunnels(ctx, connect.NewRequest(&pb.ListTunnelsRequest{
+				Namespace: "apps",
+				PreviewId: "pr-live",
+			}))
+			require.NoError(t, lErr)
+			require.Len(t, resp.Msg.Tunnels, 1)
+			assert.GreaterOrEqual(t, resp.Msg.Tunnels[0].IdleSeconds, int64(0))
+		}
+		<-done
+	})
+
+	t.Run("activeTunnel getLastHeartbeat falls back to startedAt when unset", func(t *testing.T) {
+		at := &activeTunnel{startedAt: now}
+		assert.Equal(t, now, at.getLastHeartbeat())
+
+		at.touchHeartbeat(now.Add(10 * time.Second))
+		expected := now.Add(10 * time.Second)
+		assert.Equal(t, expected.UnixNano(), at.getLastHeartbeat().UnixNano())
+
+		// Older timestamp must not regress lastHeartbeatAt.
+		at.touchHeartbeat(now.Add(-5 * time.Second))
+		assert.Equal(t, expected.UnixNano(), at.getLastHeartbeat().UnixNano())
+	})
 }

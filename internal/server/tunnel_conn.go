@@ -125,6 +125,8 @@ type bidiStreamConn struct {
 	onCloseMu sync.Mutex
 	onClose   func()
 
+	onTraffic atomic.Pointer[func()]
+
 	remoteMu       sync.Mutex
 	remoteClose    *TunnelCloseEvent
 	remoteCloseEvt chan TunnelCloseEvent
@@ -163,6 +165,16 @@ func (c *bidiStreamConn) SetOnClose(fn func()) {
 		return
 	}
 	c.onClose = fn
+}
+
+// SetOnTraffic registers a callback invoked whenever non-empty inbound raw_data
+// traffic is received on the tunnel stream.
+func (c *bidiStreamConn) SetOnTraffic(fn func()) {
+	if fn == nil {
+		c.onTraffic.Store(nil)
+		return
+	}
+	c.onTraffic.Store(&fn)
 }
 
 // BeginDrain instructs readLoop to keep reading control frames (like TunnelClose)
@@ -220,6 +232,9 @@ func (c *bidiStreamConn) readLoop() {
 		}
 		if len(raw) == 0 || !pipeOpen {
 			continue
+		}
+		if fn := c.onTraffic.Load(); fn != nil && *fn != nil {
+			(*fn)()
 		}
 		if c.connClosed.Load() {
 			if c.draining.Load() && !c.streamClosed.Load() {

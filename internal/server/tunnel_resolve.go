@@ -35,6 +35,8 @@ type TunnelRecord struct {
 	Metadata         map[string]string
 	StartedAt        time.Time
 	ExpiresAt        time.Time
+	LastHeartbeatAt  time.Time
+	EntryURL         string
 }
 
 // TunnelFilter constrains TunnelDirectory.List queries (empty fields match all).
@@ -82,6 +84,8 @@ func tunnelRecordFromActive(at *activeTunnel, podName string) TunnelRecord {
 		Metadata:         cloneStringMap(at.metadata),
 		StartedAt:        at.startedAt,
 		ExpiresAt:        at.expiresAt,
+		LastHeartbeatAt:  at.getLastHeartbeat(),
+		EntryURL:         at.entryURL,
 	}
 }
 
@@ -410,6 +414,11 @@ func (tm *TunnelManager) ListTunnels(ctx context.Context, req *connect.Request[p
 		if !rec.ExpiresAt.IsZero() {
 			info.ExpiresAt = timestamppb.New(rec.ExpiresAt)
 		}
+		if !rec.LastHeartbeatAt.IsZero() {
+			info.LastHeartbeatAt = timestamppb.New(rec.LastHeartbeatAt)
+			info.IdleSeconds = max(0, int64(time.Since(rec.LastHeartbeatAt).Seconds()))
+		}
+		info.EntryUrl = rec.EntryURL
 		out = append(out, info)
 	}
 
