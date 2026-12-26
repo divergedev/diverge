@@ -9,7 +9,11 @@ import (
 )
 
 func newDoctorCmd(app *App) *cobra.Command {
-	var outputJSON bool
+	var (
+		outputJSON      bool
+		lockdownProfile string
+		postureFile     string
+	)
 
 	cmd := &cobra.Command{
 		Use:   "doctor [environment]",
@@ -24,10 +28,47 @@ failures, and missing configurations with actionable remediation advice.`,
 	diverge doctor pr-42 -n default
 
 	# Machine-readable output for AI agents & CI
-	diverge doctor pr-42 --json`,
+	diverge doctor pr-42 --json
+
+	# Offline lockdown profile posture check
+	diverge doctor --lockdown-profile sovereign_cell --posture-file posture.yaml --json`,
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeEnvironmentNames(app),
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if lockdownProfile != "" {
+				return nil
+			}
+			return app.ResolveNamespace()
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if lockdownProfile != "" {
+				var posture doctor.ClusterPosture
+				if postureFile != "" {
+					loaded, err := doctor.LoadClusterPostureFile(postureFile)
+					if err != nil {
+						return err
+					}
+					posture = loaded
+				}
+				report, err := doctor.EvaluateLockdownProfile(lockdownProfile, posture)
+				if err != nil {
+					return err
+				}
+				if outputJSON {
+					if err := doctor.FormatLockdownJSON(cmd.OutOrStdout(), report); err != nil {
+						return err
+					}
+				} else {
+					if err := doctor.FormatLockdownTable(cmd.OutOrStdout(), report); err != nil {
+						return err
+					}
+				}
+				if !report.Passed {
+					return fmt.Errorf("lockdown profile %q failed posture checks", report.Profile)
+				}
+				return nil
+			}
+
 			var envName string
 			if len(args) > 0 {
 				envName = args[0]
@@ -63,5 +104,7 @@ failures, and missing configurations with actionable remediation advice.`,
 	}
 
 	cmd.Flags().BoolVar(&outputJSON, "json", false, "Output results in JSON format")
+	cmd.Flags().StringVar(&lockdownProfile, "lockdown-profile", "", "Evaluate cluster posture against a lockdown profile (standard|regulated|sovereign_cell)")
+	cmd.Flags().StringVar(&postureFile, "posture-file", "", "Path to JSON/YAML ClusterPosture snapshot for --lockdown-profile")
 	return cmd
 }
