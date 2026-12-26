@@ -227,6 +227,15 @@ proxy:
   previewDomain: ""
   upstream: ""
   headerKey: "x-preview-env"
+  wake:
+    # -- Enable wake-on-HTTP against diverge-server's internal POST /internal/v1/wake/{env} endpoint
+    enabled: false
+    # -- Optional override for --wake-url (defaults to http://<fullname>-tunnel-proxy.<namespace>.svc.cluster.local:<port>)
+    url: ""
+    # -- Kubernetes Secret holding the shared wake secret injected via DIVERGE_WAKE_AUTH_TOKEN (required when wake.enabled=true)
+    authTokenSecretRef:
+      name: ""
+      key: "token"
   resources:
     limits:
       cpu: 200m
@@ -414,6 +423,11 @@ server:
       enabled: false
       port: 8082
       appProtocol: "http"
+  wake:
+    # -- Optional dedicated Kubernetes Secret holding the shared secret injected via DIVERGE_WAKE_AUTH_TOKEN on diverge-server
+    authTokenSecretRef:
+      name: ""
+      key: "token"
   metrics:
     serviceMonitor:
       enabled: false

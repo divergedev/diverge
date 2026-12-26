@@ -51,6 +51,9 @@ const (
 	// EnvironmentServiceExtendTTLProcedure is the fully-qualified name of the EnvironmentService's
 	// ExtendTTL RPC.
 	EnvironmentServiceExtendTTLProcedure = "/diverge.v1alpha1.EnvironmentService/ExtendTTL"
+	// EnvironmentServiceWakeEnvironmentProcedure is the fully-qualified name of the
+	// EnvironmentService's WakeEnvironment RPC.
+	EnvironmentServiceWakeEnvironmentProcedure = "/diverge.v1alpha1.EnvironmentService/WakeEnvironment"
 	// EnvironmentServiceWatchEnvironmentsProcedure is the fully-qualified name of the
 	// EnvironmentService's WatchEnvironments RPC.
 	EnvironmentServiceWatchEnvironmentsProcedure = "/diverge.v1alpha1.EnvironmentService/WatchEnvironments"
@@ -73,6 +76,7 @@ type EnvironmentServiceClient interface {
 	UpdateEnvironment(context.Context, *connect.Request[v1alpha1.UpdateEnvironmentRequest]) (*connect.Response[v1alpha1.UpdateEnvironmentResponse], error)
 	DeleteEnvironment(context.Context, *connect.Request[v1alpha1.DeleteEnvironmentRequest]) (*connect.Response[v1alpha1.DeleteEnvironmentResponse], error)
 	ExtendTTL(context.Context, *connect.Request[v1alpha1.ExtendTTLRequest]) (*connect.Response[v1alpha1.ExtendTTLResponse], error)
+	WakeEnvironment(context.Context, *connect.Request[v1alpha1.WakeEnvironmentRequest]) (*connect.Response[v1alpha1.WakeEnvironmentResponse], error)
 	WatchEnvironments(context.Context, *connect.Request[v1alpha1.WatchEnvironmentsRequest]) (*connect.ServerStreamForClient[v1alpha1.WatchEnvironmentsResponse], error)
 	StreamLogs(context.Context, *connect.Request[v1alpha1.StreamLogsRequest]) (*connect.ServerStreamForClient[v1alpha1.StreamLogsResponse], error)
 	ListHookJobs(context.Context, *connect.Request[v1alpha1.ListHookJobsRequest]) (*connect.Response[v1alpha1.ListHookJobsResponse], error)
@@ -126,6 +130,12 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(environmentServiceMethods.ByName("ExtendTTL")),
 			connect.WithClientOptions(opts...),
 		),
+		wakeEnvironment: connect.NewClient[v1alpha1.WakeEnvironmentRequest, v1alpha1.WakeEnvironmentResponse](
+			httpClient,
+			baseURL+EnvironmentServiceWakeEnvironmentProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("WakeEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
 		watchEnvironments: connect.NewClient[v1alpha1.WatchEnvironmentsRequest, v1alpha1.WatchEnvironmentsResponse](
 			httpClient,
 			baseURL+EnvironmentServiceWatchEnvironmentsProcedure,
@@ -161,6 +171,7 @@ type environmentServiceClient struct {
 	updateEnvironment *connect.Client[v1alpha1.UpdateEnvironmentRequest, v1alpha1.UpdateEnvironmentResponse]
 	deleteEnvironment *connect.Client[v1alpha1.DeleteEnvironmentRequest, v1alpha1.DeleteEnvironmentResponse]
 	extendTTL         *connect.Client[v1alpha1.ExtendTTLRequest, v1alpha1.ExtendTTLResponse]
+	wakeEnvironment   *connect.Client[v1alpha1.WakeEnvironmentRequest, v1alpha1.WakeEnvironmentResponse]
 	watchEnvironments *connect.Client[v1alpha1.WatchEnvironmentsRequest, v1alpha1.WatchEnvironmentsResponse]
 	streamLogs        *connect.Client[v1alpha1.StreamLogsRequest, v1alpha1.StreamLogsResponse]
 	listHookJobs      *connect.Client[v1alpha1.ListHookJobsRequest, v1alpha1.ListHookJobsResponse]
@@ -197,6 +208,11 @@ func (c *environmentServiceClient) ExtendTTL(ctx context.Context, req *connect.R
 	return c.extendTTL.CallUnary(ctx, req)
 }
 
+// WakeEnvironment calls diverge.v1alpha1.EnvironmentService.WakeEnvironment.
+func (c *environmentServiceClient) WakeEnvironment(ctx context.Context, req *connect.Request[v1alpha1.WakeEnvironmentRequest]) (*connect.Response[v1alpha1.WakeEnvironmentResponse], error) {
+	return c.wakeEnvironment.CallUnary(ctx, req)
+}
+
 // WatchEnvironments calls diverge.v1alpha1.EnvironmentService.WatchEnvironments.
 func (c *environmentServiceClient) WatchEnvironments(ctx context.Context, req *connect.Request[v1alpha1.WatchEnvironmentsRequest]) (*connect.ServerStreamForClient[v1alpha1.WatchEnvironmentsResponse], error) {
 	return c.watchEnvironments.CallServerStream(ctx, req)
@@ -226,6 +242,7 @@ type EnvironmentServiceHandler interface {
 	UpdateEnvironment(context.Context, *connect.Request[v1alpha1.UpdateEnvironmentRequest]) (*connect.Response[v1alpha1.UpdateEnvironmentResponse], error)
 	DeleteEnvironment(context.Context, *connect.Request[v1alpha1.DeleteEnvironmentRequest]) (*connect.Response[v1alpha1.DeleteEnvironmentResponse], error)
 	ExtendTTL(context.Context, *connect.Request[v1alpha1.ExtendTTLRequest]) (*connect.Response[v1alpha1.ExtendTTLResponse], error)
+	WakeEnvironment(context.Context, *connect.Request[v1alpha1.WakeEnvironmentRequest]) (*connect.Response[v1alpha1.WakeEnvironmentResponse], error)
 	WatchEnvironments(context.Context, *connect.Request[v1alpha1.WatchEnvironmentsRequest], *connect.ServerStream[v1alpha1.WatchEnvironmentsResponse]) error
 	StreamLogs(context.Context, *connect.Request[v1alpha1.StreamLogsRequest], *connect.ServerStream[v1alpha1.StreamLogsResponse]) error
 	ListHookJobs(context.Context, *connect.Request[v1alpha1.ListHookJobsRequest]) (*connect.Response[v1alpha1.ListHookJobsResponse], error)
@@ -275,6 +292,12 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		connect.WithSchema(environmentServiceMethods.ByName("ExtendTTL")),
 		connect.WithHandlerOptions(opts...),
 	)
+	environmentServiceWakeEnvironmentHandler := connect.NewUnaryHandler(
+		EnvironmentServiceWakeEnvironmentProcedure,
+		svc.WakeEnvironment,
+		connect.WithSchema(environmentServiceMethods.ByName("WakeEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
 	environmentServiceWatchEnvironmentsHandler := connect.NewServerStreamHandler(
 		EnvironmentServiceWatchEnvironmentsProcedure,
 		svc.WatchEnvironments,
@@ -313,6 +336,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceDeleteEnvironmentHandler.ServeHTTP(w, r)
 		case EnvironmentServiceExtendTTLProcedure:
 			environmentServiceExtendTTLHandler.ServeHTTP(w, r)
+		case EnvironmentServiceWakeEnvironmentProcedure:
+			environmentServiceWakeEnvironmentHandler.ServeHTTP(w, r)
 		case EnvironmentServiceWatchEnvironmentsProcedure:
 			environmentServiceWatchEnvironmentsHandler.ServeHTTP(w, r)
 		case EnvironmentServiceStreamLogsProcedure:
@@ -352,6 +377,10 @@ func (UnimplementedEnvironmentServiceHandler) DeleteEnvironment(context.Context,
 
 func (UnimplementedEnvironmentServiceHandler) ExtendTTL(context.Context, *connect.Request[v1alpha1.ExtendTTLRequest]) (*connect.Response[v1alpha1.ExtendTTLResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("diverge.v1alpha1.EnvironmentService.ExtendTTL is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) WakeEnvironment(context.Context, *connect.Request[v1alpha1.WakeEnvironmentRequest]) (*connect.Response[v1alpha1.WakeEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("diverge.v1alpha1.EnvironmentService.WakeEnvironment is not implemented"))
 }
 
 func (UnimplementedEnvironmentServiceHandler) WatchEnvironments(context.Context, *connect.Request[v1alpha1.WatchEnvironmentsRequest], *connect.ServerStream[v1alpha1.WatchEnvironmentsResponse]) error {

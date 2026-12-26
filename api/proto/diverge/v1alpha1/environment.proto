@@ -271,6 +271,7 @@ service EnvironmentService {
   rpc UpdateEnvironment(UpdateEnvironmentRequest) returns (UpdateEnvironmentResponse);
   rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentResponse);
   rpc ExtendTTL(ExtendTTLRequest) returns (ExtendTTLResponse);
+  rpc WakeEnvironment(WakeEnvironmentRequest) returns (WakeEnvironmentResponse);
   rpc WatchEnvironments(WatchEnvironmentsRequest) returns (stream WatchEnvironmentsResponse);
   rpc StreamLogs(StreamLogsRequest) returns (stream StreamLogsResponse);
   rpc ListHookJobs(ListHookJobsRequest) returns (ListHookJobsResponse);
@@ -329,6 +330,16 @@ message ExtendTTLRequest {
 }
 message ExtendTTLResponse {
   Environment environment = 1;
+}
+
+message WakeEnvironmentRequest {
+  string namespace = 1;
+  string name = 2;
+}
+message WakeEnvironmentResponse {
+  Environment environment = 1;
+  string status = 2;
+  bool deduplicated = 3;
 }
 
 message WatchEnvironmentsRequest {

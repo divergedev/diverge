@@ -15,6 +15,7 @@ type EnvironmentServiceMCPHandler interface {
 	UpdateEnvironment(ctx context.Context, req *UpdateEnvironmentRequest) (*UpdateEnvironmentResponse, error)
 	DeleteEnvironment(ctx context.Context, req *DeleteEnvironmentRequest) (*DeleteEnvironmentResponse, error)
 	ExtendTTL(ctx context.Context, req *ExtendTTLRequest) (*ExtendTTLResponse, error)
+	WakeEnvironment(ctx context.Context, req *WakeEnvironmentRequest) (*WakeEnvironmentResponse, error)
 	ListHookJobs(ctx context.Context, req *ListHookJobsRequest) (*ListHookJobsResponse, error)
 	RetryHook(ctx context.Context, req *RetryHookRequest) (*RetryHookResponse, error)
 }
@@ -48,6 +49,11 @@ const EnvironmentService_ExtendTTLName = "EnvironmentService_ExtendTTL"
 const EnvironmentService_ExtendTTLDescription = ""
 
 var EnvironmentService_ExtendTTLSchema = []byte("{\"type\":\"object\",\"properties\":{\"extendBy\":{\"description\":\"Duration (e.g., \\\"1.5s\\\")\",\"format\":\"duration\",\"title\":\"Duration\",\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"}},\"additionalProperties\":false}")
+
+const EnvironmentService_WakeEnvironmentName = "EnvironmentService_WakeEnvironment"
+const EnvironmentService_WakeEnvironmentDescription = ""
+
+var EnvironmentService_WakeEnvironmentSchema = []byte("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"}},\"additionalProperties\":false}")
 
 const EnvironmentService_ListHookJobsName = "EnvironmentService_ListHookJobs"
 const EnvironmentService_ListHookJobsDescription = ""
@@ -150,6 +156,21 @@ func RegisterEnvironmentServiceMCP(registry mcpruntime.Registry, handler Environ
 			return mcpruntime.InvalidParamsError(err), nil
 		}
 		resp, err := handler.ExtendTTL(ctx, &input)
+		if err != nil {
+			return connectbridge.MapConnectError(err), nil
+		}
+		return mcpruntime.MarshalToolResult(resp)
+	}))
+	registry.Register(mcpruntime.ToolDefinition{
+		Description: EnvironmentService_WakeEnvironmentDescription,
+		InputSchema: json.RawMessage(EnvironmentService_WakeEnvironmentSchema),
+		Name:        EnvironmentService_WakeEnvironmentName,
+	}, cfg.WrapHandler(EnvironmentService_WakeEnvironmentName, func(ctx context.Context, req mcpruntime.ToolRequest) (*mcpruntime.CallToolResult, error) {
+		var input WakeEnvironmentRequest
+		if err := mcpruntime.UnmarshalToolInput(req, &input); err != nil {
+			return mcpruntime.InvalidParamsError(err), nil
+		}
+		resp, err := handler.WakeEnvironment(ctx, &input)
 		if err != nil {
 			return connectbridge.MapConnectError(err), nil
 		}
