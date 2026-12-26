@@ -88,6 +88,7 @@ func main() {
 		tunnelNamespaces            string
 		defaultTunnelNamespace      string
 		tunnelCreateServices        bool
+		enableGammaTunnels          bool
 		tunnelProxyAuthToken        string
 		wakeAuthToken               string
 		tunnelProxyAuthResolverOnly bool
@@ -141,6 +142,7 @@ func main() {
 	flag.StringVar(&tunnelNamespaces, "tunnel-namespaces", "", "Optional comma-separated allowlist of namespaces for tunnels (empty = all allowed via SAR)")
 	flag.StringVar(&defaultTunnelNamespace, "default-tunnel-namespace", "", "Default namespace when omitted by tunnel clients")
 	flag.BoolVar(&tunnelCreateServices, "tunnel-create-services", true, "Create per-tunnel Kubernetes Services/EndpointSlices/Endpoints for v3 tunnels")
+	flag.BoolVar(&enableGammaTunnels, "enable-gamma-tunnels", false, "Emit opt-in east-west GAMMA HTTPRoute resources for active tunnels when --tunnel-create-services=false (or DIVERGE_ENABLE_GAMMA_TUNNELS)")
 	flag.StringVar(&tunnelProxyAuthToken, "tunnel-proxy-auth-token", "", "Optional shared secret checked via X-Diverge-Proxy-Token on :8081 (or DIVERGE_TUNNEL_PROXY_TOKEN)")
 	flag.StringVar(&wakeAuthToken, "wake-auth-token", "", "Optional dedicated shared secret checked via X-Diverge-Proxy-Token on POST /internal/v1/wake/{env} (or DIVERGE_WAKE_AUTH_TOKEN)")
 	flag.BoolVar(&tunnelProxyAuthResolverOnly, "tunnel-proxy-auth-resolver-only", false, "Check --tunnel-proxy-auth-token on PreviewResolverService only; allow data-plane tunnel requests on :8081 without it (or DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY)")
@@ -189,6 +191,11 @@ func main() {
 	if !explicitFlags["tunnel-create-services"] {
 		if v := strings.TrimSpace(os.Getenv("DIVERGE_TUNNEL_CREATE_SERVICES")); v != "" {
 			tunnelCreateServices = !strings.EqualFold(v, "false") && v != "0"
+		}
+	}
+	if !explicitFlags["enable-gamma-tunnels"] {
+		if v := strings.TrimSpace(os.Getenv("DIVERGE_ENABLE_GAMMA_TUNNELS")); v != "" {
+			enableGammaTunnels = strings.EqualFold(v, "true") || v == "1"
 		}
 	}
 	if !explicitFlags["tunnel-proxy-auth-token"] && tunnelProxyAuthToken == "" {
@@ -549,6 +556,8 @@ func main() {
 			AllowedNamespaces:       parsedTunnelNamespaces,
 			DefaultNamespace:        defaultTunnelNamespace,
 			CreatePerTunnelServices: &tunnelCreateServices,
+			EnableGammaTunnels:      enableGammaTunnels,
+			TunnelProxyNamespace:    strings.TrimSpace(os.Getenv("POD_NAMESPACE")),
 			ProxyAuthToken:          tunnelProxyAuthToken,
 			WakeAuthToken:           wakeAuthToken,
 			ProxyAuthResolverOnly:   tunnelProxyAuthResolverOnly,

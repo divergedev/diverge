@@ -398,6 +398,12 @@ server:
       key: "token"
     # -- Check the shared secret on PreviewResolverService only; data-plane requests on :8081 are served without it so gateway/waypoint routes can target the tunnel proxy
     authTokenResolverOnly: false
+    # -- Optional Kubernetes Secret holding dedicated shared secret checked via X-Diverge-Proxy-Token on POST /internal/v1/wake/{env} (sets DIVERGE_WAKE_AUTH_TOKEN; required when authTokenResolverOnly: true)
+    wakeAuthTokenSecretRef:
+      name: ""
+      key: "token"
+    # -- Emit opt-in east-west GAMMA HTTPRoute resources (parentRef: Service) for active tunnels when createPerTunnelServices is false (sets DIVERGE_ENABLE_GAMMA_TUNNELS)
+    enableGammaTunnels: false
     service:
       # -- Expose cluster-internal :8081 tunnel proxy & PreviewResolverService
       enabled: false

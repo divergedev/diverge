@@ -171,6 +171,14 @@ if grep -q 'DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY' <<< "$tunnel_default"; the
   echo 'FAIL: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY should not render by default'
   exit 1
 fi
+if grep -q 'DIVERGE_WAKE_AUTH_TOKEN' <<< "$tunnel_default"; then
+  echo 'FAIL: DIVERGE_WAKE_AUTH_TOKEN should not render when wakeAuthTokenSecretRef.name is empty'
+  exit 1
+fi
+if grep -q 'DIVERGE_ENABLE_GAMMA_TUNNELS' <<< "$tunnel_default"; then
+  echo 'FAIL: DIVERGE_ENABLE_GAMMA_TUNNELS should not render when enableGammaTunnels is false'
+  exit 1
+fi
 if grep -q -- '--resolver-port' <<< "$tunnel_default" || grep -q 'name: diverge-resolver' <<< "$tunnel_default"; then
   echo 'FAIL: Dedicated resolver port/service should not render when resolverService.enabled=false'
   exit 1
@@ -181,12 +189,21 @@ tunnel_custom=$(helm template diverge charts/diverge/ \
   --set server.enabled=true \
   --set server.tunnelProxy.service.port=18081 \
   --set server.tunnelProxy.authTokenResolverOnly=true \
+  --set server.tunnelProxy.wakeAuthTokenSecretRef.name=diverge-wake-secret \
+  --set server.tunnelProxy.wakeAuthTokenSecretRef.key=wake-token \
+  --set server.tunnelProxy.enableGammaTunnels=true \
   --set server.tunnelProxy.resolverService.enabled=true \
   --set server.tunnelProxy.resolverService.port=18082)
 for expected in \
   '--tunnel-server-service=diverge-system/diverge-server' \
   '--tunnel-proxy-port=18081' \
   'name: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY' \
+  'name: DIVERGE_WAKE_AUTH_TOKEN' \
+  'name: diverge-wake-secret' \
+  'key: wake-token' \
+  'name: DIVERGE_ENABLE_GAMMA_TUNNELS' \
+  'value: "true"' \
+  'resources: ["httproutes"]' \
   '--resolver-port=18082' \
   'containerPort: 18082' \
   'name: diverge-resolver' \
@@ -197,6 +214,17 @@ for expected in \
     exit 1
   fi
 done
+
+tunnel_gamma_ns=$(helm template diverge charts/diverge/ \
+  --namespace diverge-system \
+  --set server.enabled=true \
+  --set server.rbac.clusterWidePodAccess=false \
+  --set 'server.rbac.targetNamespaces={app-ns}' \
+  --set server.tunnelProxy.enableGammaTunnels=true)
+if ! grep -qF 'resources: ["httproutes"]' <<< "$tunnel_gamma_ns"; then
+  echo 'FAIL: Expected httproutes RBAC rule in namespace-scoped server-tunnels Role when enableGammaTunnels=true'
+  exit 1
+fi
 
 echo '✅ All Helm tests passed'
 

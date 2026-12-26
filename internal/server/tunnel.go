@@ -67,6 +67,10 @@ type TunnelManagerConfig struct {
 	AllowedNamespaces       []string
 	DefaultNamespace        string
 	CreatePerTunnelServices *bool
+	EnableGammaTunnels      bool
+	TunnelProxyServiceName  string
+	TunnelProxyNamespace    string
+	TunnelProxyPort         int32
 	ProxyAuthToken          string
 	WakeAuthToken           string
 	ProxyAuthResolverOnly   bool
@@ -97,6 +101,10 @@ type TunnelManager struct {
 	allowedNamespaces       map[string]bool
 	defaultNamespace        string
 	createPerTunnelServices bool
+	enableGammaTunnels      bool
+	tunnelProxyServiceName  string
+	tunnelProxyNamespace    string
+	tunnelProxyPort         int32
 	proxyAuthToken          string
 	wakeAuthToken           string
 	proxyAuthResolverOnly   bool
@@ -105,6 +113,8 @@ type TunnelManager struct {
 	sharedPreviewOwners     map[string]bool
 	sarRecheckInterval      time.Duration
 	maxTunnelLifetime       time.Duration
+	heartbeatInterval       time.Duration
+	heartbeatTimeout        time.Duration
 	legacyEnvSAR            bool
 
 	shuttingDown atomic.Bool
@@ -236,6 +246,36 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 		maxLifetime = defaultMaxTunnelLifetime
 	}
 
+	proxySvcAddr := strings.TrimSpace(cfg.ProxyServiceAddr)
+	parsedSvcName, parsedSvcNS, parsedSvcPort := parseTunnelProxyServiceAddr(proxySvcAddr)
+
+	gammaProxySvcName := strings.TrimSpace(cfg.TunnelProxyServiceName)
+	if gammaProxySvcName == "" {
+		gammaProxySvcName = parsedSvcName
+	}
+	if gammaProxySvcName == "" {
+		gammaProxySvcName = defaultTunnelProxyServiceName
+	}
+	gammaProxyNS := strings.TrimSpace(cfg.TunnelProxyNamespace)
+	if gammaProxyNS == "" {
+		gammaProxyNS = parsedSvcNS
+	}
+	if gammaProxyNS == "" {
+		if def := strings.TrimSpace(cfg.DefaultNamespace); def != "" {
+			gammaProxyNS = def
+		} else {
+			gammaProxyNS = "default"
+		}
+	}
+	gammaProxyPort := cfg.TunnelProxyPort
+	if gammaProxyPort <= 0 || gammaProxyPort > 65535 {
+		if parsedSvcPort > 0 {
+			gammaProxyPort = parsedSvcPort
+		} else {
+			gammaProxyPort = int32(TunnelProxyPort)
+		}
+	}
+
 	tm := &TunnelManager{
 		tunnels:                 make(map[string]*activeTunnel),
 		admitted:                make(map[string]context.CancelFunc),
@@ -252,14 +292,20 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 		allowedNamespaces:       allowedNS,
 		defaultNamespace:        strings.TrimSpace(cfg.DefaultNamespace),
 		createPerTunnelServices: createServices,
+		enableGammaTunnels:      cfg.EnableGammaTunnels,
+		tunnelProxyServiceName:  gammaProxySvcName,
+		tunnelProxyNamespace:    gammaProxyNS,
+		tunnelProxyPort:         gammaProxyPort,
 		proxyAuthToken:          strings.TrimSpace(cfg.ProxyAuthToken),
 		wakeAuthToken:           strings.TrimSpace(cfg.WakeAuthToken),
 		proxyAuthResolverOnly:   cfg.ProxyAuthResolverOnly,
 		dedicatedResolverPort:   cfg.DedicatedResolverPort,
-		proxyServiceAddr:        strings.TrimSpace(cfg.ProxyServiceAddr),
+		proxyServiceAddr:        proxySvcAddr,
 		sharedPreviewOwners:     sharedOwners,
 		sarRecheckInterval:      sarInterval,
 		maxTunnelLifetime:       maxLifetime,
+		heartbeatInterval:       tunnelHeartbeatInterval,
+		heartbeatTimeout:        tunnelHeartbeatTimeout,
 		legacyEnvSAR:            legacyEnvSAR,
 	}
 	if cfg.Directory != nil {
@@ -542,6 +588,7 @@ func (tm *TunnelManager) Tunnel(ctx context.Context, stream *connect.BidiStream[
 		protoVer = 3
 	}
 	createSvc := tm.createPerTunnelServices && (protoVer < 3 || !effectiveReg.SkipK8SService)
+	emitGamma := tm.shouldEmitGammaTunnelRoute() && effectiveReg.Service != ""
 
 	leaseService := effectiveReg.Service
 	if protoVer < 3 {
@@ -633,13 +680,25 @@ func (tm *TunnelManager) Tunnel(ctx context.Context, stream *connect.BidiStream[
 			cleanupCancel()
 			return fmt.Errorf("failed to create tunnel resources: %w", err)
 		}
+	} else if emitGamma {
+		if err := tm.reconcileGammaTunnelRoute(tCtx, namespace, effectiveReg.PreviewId, effectiveReg.Service, tunnelID, leaseName); err != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			tm.lease.Release(cleanupCtx, namespace, leaseName, tunnelID)
+			cleanupCancel()
+			return fmt.Errorf("failed to reconcile GAMMA tunnel HTTPRoute: %w", err)
+		}
 	}
 
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		if tm.lease.Release(cleanupCtx, namespace, leaseName, tunnelID) && createSvc {
-			tm.deleteTunnelResources(cleanupCtx, namespace, k8sSvcName, tunnelID)
+		if tm.lease.Release(cleanupCtx, namespace, leaseName, tunnelID) {
+			if createSvc {
+				tm.deleteTunnelResources(cleanupCtx, namespace, k8sSvcName, tunnelID)
+			}
+			if emitGamma {
+				tm.deleteGammaTunnelRoute(cleanupCtx, namespace, effectiveReg.PreviewId, effectiveReg.Service, tunnelID)
+			}
 		}
 	}()
 
@@ -763,8 +822,12 @@ func (tm *TunnelManager) startTunnelLifetimeAndMaintenance(
 		}
 	}
 
+	hbInterval := tm.heartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = tunnelHeartbeatInterval
+	}
 	lifetimeTimer := time.NewTimer(maxDur)
-	leaseTicker := time.NewTicker(tunnelHeartbeatInterval)
+	leaseTicker := time.NewTicker(hbInterval)
 	sarTicker := time.NewTicker(tm.sarRecheckInterval)
 
 	go func() {
@@ -1030,9 +1093,13 @@ func (tm *TunnelManager) runV2Tunnel(
 		return err
 	}
 
+	hbTimeout := tm.heartbeatTimeout
+	if hbTimeout <= 0 {
+		hbTimeout = tunnelHeartbeatTimeout
+	}
 	maintDone := tm.startTunnelLifetimeAndMaintenance(tCtx, tCancel, at, user, func() error {
 		at.lastPongMu.RLock()
-		stale := time.Since(at.lastPong) > tunnelHeartbeatTimeout
+		stale := time.Since(at.lastPong) > hbTimeout
 		at.lastPongMu.RUnlock()
 		if stale {
 			tm.logger.Warn("tunnel heartbeat timeout, closing", "preview-id", at.previewID)

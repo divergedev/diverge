@@ -207,6 +207,11 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "create", "update", "delete", "list"]
+  {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.enableGammaTunnels }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "create", "update", "patch", "delete", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -246,6 +251,11 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "create", "update", "delete", "list"]
+  {{- if and $.Values.server.tunnelProxy $.Values.server.tunnelProxy.enableGammaTunnels }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "create", "update", "patch", "delete", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
