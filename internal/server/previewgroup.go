@@ -1067,6 +1067,15 @@ func (s *PreviewGroupService) DeletePreviewGroup(ctx context.Context, req *conne
 		return nil, err
 	}
 
+	if policy, ok := mcpMutationPolicyFromContext(ctx); ok {
+		if policy.expectedUID != "" && crd.UID != policy.expectedUID {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("preview group %q was replaced concurrently; refresh and retry", crd.Name))
+		}
+		if !isCallerOwner(policy.expectedOwnerUsername, policy.expectedCallerHash, crd.Spec.Owner, crd.Annotations, crd.Labels) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied: caller does not own this resource"))
+		}
+	}
+
 	// Optional optimistic concurrency guard via If-Match header (prevents final-service detach from deleting a concurrent join).
 	if ifMatchRV := strings.TrimSpace(req.Header().Get(IfMatchHeader)); ifMatchRV != "" && crd.ResourceVersion != "" && crd.ResourceVersion != ifMatchRV {
 		return nil, connect.NewError(

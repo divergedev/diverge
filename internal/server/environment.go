@@ -413,7 +413,31 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, req *connect
 	var crd v1alpha1.Environment
 	crd.Name = req.Msg.Name
 	crd.Namespace = req.Msg.Namespace
-	if err := s.client.Delete(ctx, &crd); err != nil {
+	var delOpts []client.DeleteOption
+	if policy, ok := mcpMutationPolicyFromContext(ctx); ok {
+		if err := s.client.Get(ctx, client.ObjectKey{Name: req.Msg.Name, Namespace: req.Msg.Namespace}, &crd); err != nil {
+			return nil, SanitizeK8sError(s.logger, err)
+		}
+		if policy.expectedUID != "" && crd.UID != policy.expectedUID {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("environment %q was replaced concurrently; refresh and retry", crd.Name))
+		}
+		if !isCallerOwner(policy.expectedOwnerUsername, policy.expectedCallerHash, "", crd.Annotations, crd.Labels) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied: caller does not own this resource"))
+		}
+		if crd.UID != "" || crd.ResourceVersion != "" {
+			precond := &metav1.Preconditions{}
+			if crd.UID != "" {
+				uid := crd.UID
+				precond.UID = &uid
+			}
+			if crd.ResourceVersion != "" {
+				rv := crd.ResourceVersion
+				precond.ResourceVersion = &rv
+			}
+			delOpts = append(delOpts, &client.DeleteOptions{Preconditions: precond})
+		}
+	}
+	if err := s.client.Delete(ctx, &crd, delOpts...); err != nil {
 		return nil, SanitizeK8sError(s.logger, err)
 	}
 
@@ -455,6 +479,16 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 			return SanitizeK8sError(s.logger, err)
 		}
 
+		policy, hasMCPPolicy := mcpMutationPolicyFromContext(ctx)
+		if hasMCPPolicy {
+			if policy.expectedUID != "" && env.UID != policy.expectedUID {
+				return connect.NewError(connect.CodeAborted, fmt.Errorf("environment %q was replaced concurrently; refresh and retry", env.Name))
+			}
+			if !isCallerOwner(policy.expectedOwnerUsername, policy.expectedCallerHash, "", env.Annotations, env.Labels) {
+				return connect.NewError(connect.CodePermissionDenied, errors.New("permission denied: caller does not own this resource"))
+			}
+		}
+
 		if env.DeletionTimestamp != nil {
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("environment is being deleted"))
 		}
@@ -491,6 +525,9 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("requested extension exceeds max environment lifetime (%s)", s.maxEnvironmentTTL))
 		}
 		newTTL := newExpiry.Sub(anchor)
+		if hasMCPPolicy && policy.maxTTLFromAnchor > 0 && (newTTL > policy.maxTTLFromAnchor || newExpiry.Sub(now) > policy.maxTTLFromAnchor) {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("requested extension exceeds maximum MCP TTL ceiling (%s from creation)", policy.maxTTLFromAnchor))
+		}
 
 		env.Spec.Lifecycle.TTL = &metav1.Duration{Duration: newTTL}
 

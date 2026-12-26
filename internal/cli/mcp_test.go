@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"image"
 	"image/color"
 	"image/draw"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -475,4 +477,88 @@ func TestMCPVisualTestTool(t *testing.T) {
 	assert.Equal(t, 1, batchRes.TotalFiles)
 	assert.Equal(t, 0, batchRes.FailedFiles)
 	assert.FileExists(t, filepath.Join(diffDir, "batch", "home.png"))
+}
+
+func TestMCPServeIO_ForwardingAndValidation(t *testing.T) {
+	// Reject non-HTTPS URLs for non-loopback hosts.
+	var out bytes.Buffer
+	err := runMCPServeIO(
+		context.Background(),
+		"http://diverge.example.com:8443",
+		func() string { return "tok" },
+		strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"),
+		&out,
+		nil,
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "insecure HTTP scheme")
+
+	// Forward JSON-RPC requests over loopback HTTP with bearer auth and compact responses.
+	var gotAuth string
+	var gotPath string
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		if strings.Contains(gotBody, "notifications/initialized") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if strings.Contains(gotBody, "oversized") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("x", maxMCPServeResponseBytes+10)))
+			return
+		}
+		if strings.Contains(gotBody, "non-rpc-error") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		if strings.Contains(gotBody, "html-200") {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body>not json-rpc</body></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {\"tools\": []}\n}\n"))
+	}))
+	defer ts.Close()
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"oversized"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"non-rpc-error"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"html-200"}`,
+		"",
+	}, "\n")
+	out.Reset()
+	err = runMCPServeIO(
+		context.Background(),
+		ts.URL,
+		func() string { return "secret-bearer-token" },
+		strings.NewReader(input),
+		&out,
+		nil,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "/mcp", gotPath)
+	assert.Equal(t, "Bearer secret-bearer-token", gotAuth)
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	require.Len(t, lines, 4, "202 empty notification response should emit no output line")
+	assert.Equal(t, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`, lines[0])
+	assert.Contains(t, lines[1], "server response exceeds")
+	assert.Contains(t, lines[1], `"id":2`)
+	assert.Contains(t, lines[2], `"jsonrpc":"2.0"`)
+	assert.Contains(t, lines[2], `"id":3`)
+	assert.Contains(t, lines[2], "HTTP 401")
+	assert.Contains(t, lines[3], `"jsonrpc":"2.0"`)
+	assert.Contains(t, lines[3], `"id":4`)
+	assert.Contains(t, lines[3], "invalid JSON-RPC response")
 }

@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -71,6 +74,7 @@ Configure in your AI editor (Cursor, Claude, etc.):
 	cmd.Flags().StringVar(&serverURL, "server-url", "", "Diverge server URL (auto-discovered if empty)")
 	cmd.Flags().BoolVar(&allowDestructive, "allow-destructive", false, "Enable destructive tools (delete)")
 	cmd.AddCommand(newMCPSetupCmd(app))
+	cmd.AddCommand(newMCPServeCmd(app))
 	return cmd
 }
 
@@ -577,4 +581,216 @@ func runMCP(ctx context.Context, app *App, serverURL string, allowDestructive bo
 	mcpServer := newMCPServerWithCluster(envClient, pgClient, taskClient, clusterClient, allowDestructive, diagnoser)
 
 	return server.ServeStdio(mcpServer)
+}
+
+const (
+	maxMCPServeLineBytes     = 1 << 20 // 1 MiB per stdin JSON-RPC line
+	maxMCPServeResponseBytes = 2 << 20 // 2 MiB per HTTP response body
+)
+
+func newMCPServeCmd(_ *App) *cobra.Command {
+	var serverURL string
+	var token string
+
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Proxy newline-delimited JSON-RPC from stdin to <server>/mcp",
+		Long: `Reads newline-delimited JSON-RPC 2.0 messages from stdin and forwards each
+message via Streamable HTTP POST to <server>/mcp using the caller's bearer token.
+Non-HTTPS URLs are rejected except for loopback addresses.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			resolvedURL := resolveMCPServerURL(serverURL)
+			tokenFunc := resolveMCPBearerToken
+			if trimmed := strings.TrimSpace(token); trimmed != "" {
+				tokenFunc = func() string { return trimmed }
+			}
+			return runMCPServeIO(cmd.Context(), resolvedURL, tokenFunc, os.Stdin, os.Stdout, nil)
+		},
+	}
+
+	cmd.Flags().StringVar(&serverURL, "server-url", "", "Diverge server URL (or DIVERGE_SERVER_URL / DIVERGE_MCP_URL)")
+	cmd.Flags().StringVar(&token, "token", "", "Bearer token (defaults to DIVERGE_TOKEN / DIVERGE_MACAROON_TOKEN / DIVERGE_TOKEN_FILE)")
+	return cmd
+}
+
+func validateMCPServeURL(rawURL string) (string, error) {
+	base := resolveMCPServerURL(rawURL)
+	if base == "" {
+		return "", fmt.Errorf("server URL required: use --server-url or set DIVERGE_SERVER_URL")
+	}
+	parsed, err := url.Parse(base)
+	if err != nil || parsed.Host == "" {
+		return "", fmt.Errorf("invalid server URL %q", rawURL)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		// OK
+	case "http":
+		if !isLoopbackHost(parsed.Host) {
+			return "", fmt.Errorf("insecure HTTP scheme is only allowed for loopback addresses, got %q", parsed.Host)
+		}
+	default:
+		return "", fmt.Errorf("unsupported URL scheme %q (expected https or loopback http)", parsed.Scheme)
+	}
+	return strings.TrimRight(base, "/") + "/mcp", nil
+}
+
+func runMCPServeIO(ctx context.Context, serverURL string, tokenFunc func() string, in io.Reader, out io.Writer, httpClient *http.Client) error {
+	endpoint, err := validateMCPServeURL(serverURL)
+	if err != nil {
+		return err
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), maxMCPServeLineBytes)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		reqID := extractJSONRPCID(line)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(line))
+		if reqErr != nil {
+			if wErr := writeServeRPCError(out, reqID, -32603, reqErr.Error()); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if tokenFunc != nil {
+			if tok := strings.TrimSpace(tokenFunc()); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
+
+		resp, doErr := httpClient.Do(req)
+		if doErr != nil {
+			if wErr := writeServeRPCError(out, reqID, -32603, fmt.Sprintf("forward failed: %v", doErr)); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMCPServeResponseBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if wErr := writeServeRPCError(out, reqID, -32603, fmt.Sprintf("failed to read response: %v", readErr)); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		if len(body) > maxMCPServeResponseBytes {
+			if wErr := writeServeRPCError(out, reqID, -32603, fmt.Sprintf("server response exceeds %d byte limit", maxMCPServeResponseBytes)); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+
+		trimmed := bytes.TrimSpace(body)
+		if (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent) && len(trimmed) == 0 {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if len(trimmed) > 0 && isValidJSONRPCResponse(trimmed) {
+				var compact bytes.Buffer
+				if err := json.Compact(&compact, trimmed); err == nil {
+					if _, wErr := fmt.Fprintf(out, "%s\n", compact.Bytes()); wErr != nil {
+						return wErr
+					}
+					continue
+				}
+			}
+			msg := fmt.Sprintf("server returned HTTP %d", resp.StatusCode)
+			if len(trimmed) > 0 {
+				msg = fmt.Sprintf("%s: %s", msg, string(trimmed))
+			}
+			if wErr := writeServeRPCError(out, reqID, -32000, msg); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		if len(trimmed) == 0 {
+			continue
+		}
+		if !isValidJSONRPCResponse(trimmed) {
+			if wErr := writeServeRPCError(out, reqID, -32000, "server returned invalid JSON-RPC response"); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmed); err != nil {
+			if wErr := writeServeRPCError(out, reqID, -32000, "failed to compact JSON-RPC response"); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		if _, wErr := fmt.Fprintf(out, "%s\n", compact.Bytes()); wErr != nil {
+			return wErr
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("stdin read error: %w", err)
+	}
+	return nil
+}
+
+func isValidJSONRPCResponse(raw []byte) bool {
+	var envelope struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return false
+	}
+	if envelope.JSONRPC != "2.0" {
+		return false
+	}
+	hasResult := len(bytes.TrimSpace(envelope.Result)) > 0
+	hasError := len(bytes.TrimSpace(envelope.Error)) > 0
+	return hasResult != hasError
+}
+
+func extractJSONRPCID(line []byte) json.RawMessage {
+	var envelope struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(line, &envelope); err == nil && len(bytes.TrimSpace(envelope.ID)) > 0 {
+		return envelope.ID
+	}
+	return json.RawMessage("null")
+}
+
+func writeServeRPCError(out io.Writer, id json.RawMessage, code int, message string) error {
+	payload := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		JSONRPC: "2.0",
+		ID:      id,
+	}
+	payload.Error.Code = code
+	payload.Error.Message = message
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s\n", b)
+	return err
 }

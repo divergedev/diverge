@@ -151,6 +151,22 @@ func NewServeMux(cfg ServeMuxConfig) (*http.ServeMux, *TunnelManager) {
 	mux.HandleFunc("/api/v1/environments/verify", verifyReplayHandler.HandleVerify)
 	mux.HandleFunc("/api/v1/environments/replay", verifyReplayHandler.HandleReplay)
 
+	mcpHandler := NewMCPHandler(MCPHandlerConfig{
+		Client:          cfg.Client,
+		K8sClient:       cfg.K8sClient,
+		EnvService:      envService,
+		PGService:       pgService,
+		TaskService:     taskService,
+		EnvHTTPHandler:  envHandler,
+		TaskHTTPHandler: taskHandler,
+		TunnelMgr:       tunnelMgr,
+		Logger:          cfg.Logger,
+		AuditLogger:     cfg.AuditLogger,
+		AllowedCRDVerbs: cfg.AllowedCRDVerbs,
+		Version:         cfg.Version,
+	})
+	mux.Handle("/mcp", mcpHandler)
+
 	// Serve the embedded web dashboard at root when enabled.
 	// Go 1.22+ ServeMux uses most-specific-match routing, so the ConnectRPC
 	// service paths (e.g., /diverge.v1alpha1.EnvironmentService/) registered

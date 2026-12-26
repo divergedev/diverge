@@ -89,6 +89,7 @@ func main() {
 		defaultTunnelNamespace      string
 		tunnelCreateServices        bool
 		tunnelProxyAuthToken        string
+		wakeAuthToken               string
 		tunnelProxyAuthResolverOnly bool
 		tunnelProxyServiceAddr      string
 		tunnelSharedPreviewOwners   string
@@ -141,6 +142,7 @@ func main() {
 	flag.StringVar(&defaultTunnelNamespace, "default-tunnel-namespace", "", "Default namespace when omitted by tunnel clients")
 	flag.BoolVar(&tunnelCreateServices, "tunnel-create-services", true, "Create per-tunnel Kubernetes Services/EndpointSlices/Endpoints for v3 tunnels")
 	flag.StringVar(&tunnelProxyAuthToken, "tunnel-proxy-auth-token", "", "Optional shared secret checked via X-Diverge-Proxy-Token on :8081 (or DIVERGE_TUNNEL_PROXY_TOKEN)")
+	flag.StringVar(&wakeAuthToken, "wake-auth-token", "", "Optional dedicated shared secret checked via X-Diverge-Proxy-Token on POST /internal/v1/wake/{env} (or DIVERGE_WAKE_AUTH_TOKEN)")
 	flag.BoolVar(&tunnelProxyAuthResolverOnly, "tunnel-proxy-auth-resolver-only", false, "Check --tunnel-proxy-auth-token on PreviewResolverService only; allow data-plane tunnel requests on :8081 without it (or DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY)")
 	flag.StringVar(&tunnelProxyServiceAddr, "tunnel-proxy-service-addr", "", "Cluster-internal host:port of the tunnel proxy service returned to ConnectRPC callers (or DIVERGE_TUNNEL_PROXY_SERVICE_ADDR)")
 	flag.StringVar(&tunnelSharedPreviewOwners, "shared-preview-owners", "", "Comma-separated owner usernames onto whose disjoint multi-service previews other users may attach unforced")
@@ -193,6 +195,10 @@ func main() {
 		tunnelProxyAuthToken = os.Getenv("DIVERGE_TUNNEL_PROXY_TOKEN")
 	}
 	tunnelProxyAuthToken = strings.TrimSpace(tunnelProxyAuthToken)
+	if !explicitFlags["wake-auth-token"] && wakeAuthToken == "" {
+		wakeAuthToken = os.Getenv("DIVERGE_WAKE_AUTH_TOKEN")
+	}
+	wakeAuthToken = strings.TrimSpace(wakeAuthToken)
 	if !explicitFlags["tunnel-proxy-auth-resolver-only"] {
 		if v := strings.TrimSpace(os.Getenv("DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY")); v != "" {
 			tunnelProxyAuthResolverOnly = strings.EqualFold(v, "true") || v == "1"
@@ -544,6 +550,7 @@ func main() {
 			DefaultNamespace:        defaultTunnelNamespace,
 			CreatePerTunnelServices: &tunnelCreateServices,
 			ProxyAuthToken:          tunnelProxyAuthToken,
+			WakeAuthToken:           wakeAuthToken,
 			ProxyAuthResolverOnly:   tunnelProxyAuthResolverOnly,
 			DedicatedResolverPort:   resolverPort > 0,
 			ProxyServiceAddr:        tunnelProxyServiceAddr,

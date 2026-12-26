@@ -68,6 +68,7 @@ type TunnelManagerConfig struct {
 	DefaultNamespace        string
 	CreatePerTunnelServices *bool
 	ProxyAuthToken          string
+	WakeAuthToken           string
 	ProxyAuthResolverOnly   bool
 	DedicatedResolverPort   bool
 	ProxyServiceAddr        string
@@ -97,6 +98,7 @@ type TunnelManager struct {
 	defaultNamespace        string
 	createPerTunnelServices bool
 	proxyAuthToken          string
+	wakeAuthToken           string
 	proxyAuthResolverOnly   bool
 	dedicatedResolverPort   bool
 	proxyServiceAddr        string
@@ -251,6 +253,7 @@ func NewTunnelManagerWithConfig(cfg TunnelManagerConfig) *TunnelManager {
 		defaultNamespace:        strings.TrimSpace(cfg.DefaultNamespace),
 		createPerTunnelServices: createServices,
 		proxyAuthToken:          strings.TrimSpace(cfg.ProxyAuthToken),
+		wakeAuthToken:           strings.TrimSpace(cfg.WakeAuthToken),
 		proxyAuthResolverOnly:   cfg.ProxyAuthResolverOnly,
 		dedicatedResolverPort:   cfg.DedicatedResolverPort,
 		proxyServiceAddr:        strings.TrimSpace(cfg.ProxyServiceAddr),
@@ -274,6 +277,11 @@ func (tm *TunnelManager) holderIdentity(tunnelID string) string {
 // ProxyAuthToken returns the configured shared secret for :8081 tunnel proxy requests.
 func (tm *TunnelManager) ProxyAuthToken() string {
 	return tm.proxyAuthToken
+}
+
+// WakeAuthToken returns the dedicated shared secret for POST /internal/v1/wake/{env}, if configured.
+func (tm *TunnelManager) WakeAuthToken() string {
+	return tm.wakeAuthToken
 }
 
 // ProxyAuthResolverOnly reports whether ProxyAuthToken is enforced only on PreviewResolverService on :8081.

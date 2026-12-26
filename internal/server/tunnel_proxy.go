@@ -74,9 +74,11 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 		logger = slog.Default()
 	}
 	var token string
+	var wakeToken string
 	var resolverOnly bool
 	if tm != nil {
 		token = strings.TrimSpace(tm.ProxyAuthToken())
+		wakeToken = strings.TrimSpace(tm.WakeAuthToken())
 		resolverOnly = tm.ProxyAuthResolverOnly()
 	}
 
@@ -118,11 +120,11 @@ func NewTunnelProxyServer(tm *TunnelManager, port int, logger *slog.Logger) *htt
 		handler = tunnelProxyAuthMiddleware(token, logger, mux)
 	}
 	if tm != nil {
-		wakeToken := token
-		if resolverOnly {
-			wakeToken = ""
+		effectiveWakeToken := wakeToken
+		if effectiveWakeToken == "" && !resolverOnly {
+			effectiveWakeToken = token
 		}
-		wakeHandler := NewWakeHandler(tm.crdClient, wakeToken, logger, tm.auditLogger).WithNamespaceFilter(tm.isNamespaceAllowed)
+		wakeHandler := NewWakeHandler(tm.crdClient, effectiveWakeToken, logger, tm.auditLogger).WithNamespaceFilter(tm.isNamespaceAllowed)
 		downstream := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !hasTunnelProxyRoutingIntent(r, tm.proxyServiceAddr) && isWakePath(r.URL.Path) {
