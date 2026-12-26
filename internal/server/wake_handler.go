@@ -52,6 +52,89 @@ type WakeResponse struct {
 	Deduplicated bool   `json:"deduplicated,omitempty"`
 }
 
+type wakeCooldownTracker struct {
+	cooldown   time.Duration
+	maxEntries int
+	nowFn      func() time.Time
+
+	mu        sync.Mutex
+	lastWake  map[wakeKey]time.Time
+	lastPrune time.Time
+}
+
+func newWakeCooldownTracker(cooldown time.Duration, maxEntries int, nowFn func() time.Time) *wakeCooldownTracker {
+	if cooldown <= 0 {
+		cooldown = defaultWakeCooldown
+	}
+	if maxEntries <= 0 {
+		maxEntries = defaultWakeMaxEntries
+	}
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &wakeCooldownTracker{
+		cooldown:   cooldown,
+		maxEntries: maxEntries,
+		nowFn:      nowFn,
+		lastWake:   make(map[wakeKey]time.Time),
+	}
+}
+
+func (t *wakeCooldownTracker) now() time.Time {
+	if t != nil && t.nowFn != nil {
+		return t.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (t *wakeCooldownTracker) reserve(key wakeKey, now time.Time) wakeReservation {
+	cooldown := t.cooldown
+	if cooldown <= 0 {
+		cooldown = defaultWakeCooldown
+	}
+	maxEntries := t.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultWakeMaxEntries
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.lastWake == nil {
+		t.lastWake = make(map[wakeKey]time.Time)
+	}
+
+	if last, exists := t.lastWake[key]; exists && now.Sub(last) < cooldown {
+		return wakeDeduplicated
+	}
+
+	// Periodically prune expired entries to keep memory bounded even under steady churn.
+	if len(t.lastWake) > 0 && (len(t.lastWake) >= maxEntries || now.Sub(t.lastPrune) >= cooldown) {
+		for k, ts := range t.lastWake {
+			if now.Sub(ts) >= cooldown {
+				delete(t.lastWake, k)
+			}
+		}
+		t.lastPrune = now
+	}
+
+	// Fail closed if every slot is occupied by an active cooldown reservation.
+	if _, exists := t.lastWake[key]; !exists && len(t.lastWake) >= maxEntries {
+		return wakeAtCapacity
+	}
+
+	t.lastWake[key] = now
+	return wakeReserved
+}
+
+func (t *wakeCooldownTracker) release(key wakeKey, reservedAt time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cur, exists := t.lastWake[key]; exists && cur.Equal(reservedAt) {
+		delete(t.lastWake, key)
+	}
+}
+
 // WakeHandler serves POST /internal/v1/wake/{env}[?namespace=<ns>] on the internal proxy listener.
 // Authentication is always fail-closed: an unset/empty expected token rejects every request.
 type WakeHandler struct {
@@ -157,43 +240,18 @@ func (h *WakeHandler) authenticate(w http.ResponseWriter, r *http.Request) bool 
 // reserveWake checks and atomically records a wake timestamp for key under the cooldown window.
 // It fails closed with wakeAtCapacity rather than evicting active reservations when full.
 func (h *WakeHandler) reserveWake(key wakeKey, now time.Time) wakeReservation {
-	cooldown := h.cooldown
-	if cooldown <= 0 {
-		cooldown = defaultWakeCooldown
-	}
-	maxEntries := h.maxEntries
-	if maxEntries <= 0 {
-		maxEntries = defaultWakeMaxEntries
-	}
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	if h.lastWake == nil {
-		h.lastWake = make(map[wakeKey]time.Time)
+	tracker := wakeCooldownTracker{
+		cooldown:   h.cooldown,
+		maxEntries: h.maxEntries,
+		lastWake:   h.lastWake,
+		lastPrune:  h.lastPrune,
 	}
-
-	if last, exists := h.lastWake[key]; exists && now.Sub(last) < cooldown {
-		return wakeDeduplicated
-	}
-
-	// Periodically prune expired entries to keep memory bounded even under steady churn.
-	if len(h.lastWake) > 0 && (len(h.lastWake) >= maxEntries || now.Sub(h.lastPrune) >= cooldown) {
-		for k, ts := range h.lastWake {
-			if now.Sub(ts) >= cooldown {
-				delete(h.lastWake, k)
-			}
-		}
-		h.lastPrune = now
-	}
-
-	// Fail closed if every slot is occupied by an active cooldown reservation.
-	if _, exists := h.lastWake[key]; !exists && len(h.lastWake) >= maxEntries {
-		return wakeAtCapacity
-	}
-
-	h.lastWake[key] = now
-	return wakeReserved
+	res := tracker.reserve(key, now)
+	h.lastWake = tracker.lastWake
+	h.lastPrune = tracker.lastPrune
+	return res
 }
 
 // releaseWake removes a reservation if it still matches reservedAt so failed updates can be retried.
