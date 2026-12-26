@@ -52,6 +52,9 @@ func (m *mockEnvClient) DeleteEnvironment(ctx context.Context, req *connect.Requ
 func (m *mockEnvClient) ExtendTTL(ctx context.Context, req *connect.Request[divergev1alpha1.ExtendTTLRequest]) (*connect.Response[divergev1alpha1.ExtendTTLResponse], error) {
 	return nil, nil
 }
+func (m *mockEnvClient) WakeEnvironment(ctx context.Context, req *connect.Request[divergev1alpha1.WakeEnvironmentRequest]) (*connect.Response[divergev1alpha1.WakeEnvironmentResponse], error) {
+	return nil, nil
+}
 func (m *mockEnvClient) WatchEnvironments(ctx context.Context, req *connect.Request[divergev1alpha1.WatchEnvironmentsRequest]) (*connect.ServerStreamForClient[divergev1alpha1.WatchEnvironmentsResponse], error) {
 	return nil, nil
 }

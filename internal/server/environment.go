@@ -44,6 +44,17 @@ type EnvironmentService struct {
 	allowedCRDVerbs         CRDVerbPolicy
 	maxEnvironmentTTL       time.Duration
 	streamKeepaliveInterval time.Duration
+	wakeTracker             *wakeCooldownTracker
+	wakeTrackerOnce         sync.Once
+}
+
+func (s *EnvironmentService) getWakeTracker() *wakeCooldownTracker {
+	s.wakeTrackerOnce.Do(func() {
+		if s.wakeTracker == nil {
+			s.wakeTracker = newWakeCooldownTracker(defaultWakeCooldown, defaultWakeMaxEntries, nil)
+		}
+	})
+	return s.wakeTracker
 }
 
 func validateClusterRefNamespace(env *v1alpha1.Environment, expectedNamespace string) error {
@@ -552,6 +563,125 @@ func (s *EnvironmentService) ExtendTTL(ctx context.Context, req *connect.Request
 
 	return connect.NewResponse(&pb.ExtendTTLResponse{
 		Environment: envProto,
+	}), nil
+}
+
+func (s *EnvironmentService) WakeEnvironment(ctx context.Context, req *connect.Request[pb.WakeEnvironmentRequest]) (*connect.Response[pb.WakeEnvironmentResponse], error) {
+	if err := ValidateDNS1123Label(req.Msg.Name, "name"); err != nil {
+		return nil, err
+	}
+	if err := ValidateDNS1123Label(req.Msg.Namespace, "namespace"); err != nil {
+		return nil, err
+	}
+
+	// RBAC check matching ExtendTTL
+	if err := EnforceCRDVerb(ctx, s.auditLogger, s.allowedCRDVerbs, "update", req.Msg.Namespace, "environments"); err != nil {
+		return nil, err
+	}
+	if err := AuthorizeAction(ctx, s.k8sClient, s.auditLogger, "update", req.Msg.Namespace, "environments"); err != nil {
+		return nil, err
+	}
+
+	tracker := s.getWakeTracker()
+	var (
+		envProto     *pb.Environment
+		status       string
+		deduplicated bool
+		woke         bool
+	)
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deduplicated = false
+		woke = false
+
+		var env v1alpha1.Environment
+		if err := s.client.Get(ctx, client.ObjectKey{Name: req.Msg.Name, Namespace: req.Msg.Namespace}, &env); err != nil {
+			return SanitizeK8sError(s.logger, err)
+		}
+
+		policy, hasMCPPolicy := mcpMutationPolicyFromContext(ctx)
+		if hasMCPPolicy {
+			if policy.expectedUID != "" && env.UID != policy.expectedUID {
+				return connect.NewError(connect.CodeAborted, fmt.Errorf("environment %q was replaced concurrently; refresh and retry", env.Name))
+			}
+			if !isCallerOwner(policy.expectedOwnerUsername, policy.expectedCallerHash, "", env.Annotations, env.Labels) {
+				return connect.NewError(connect.CodePermissionDenied, errors.New("permission denied: caller does not own this resource"))
+			}
+		}
+
+		if env.DeletionTimestamp != nil {
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("environment is being deleted"))
+		}
+
+		if strings.TrimSpace(env.Annotations[previewgroup.AnnotationAttachedPreviewGroup]) != "" {
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("environment is attached to a PreviewGroup and cannot be woken standalone"))
+		}
+
+		if env.Annotations[metrics.AnnotationHibernated] != "true" {
+			converted, err := CRDEnvToProto(&env)
+			if err != nil {
+				return err
+			}
+			envProto = converted
+			status = "awake"
+			return nil
+		}
+
+		now := tracker.now()
+		key := wakeKey{
+			namespace:    env.Namespace,
+			name:         env.Name,
+			uid:          string(env.UID),
+			hibernatedAt: strings.TrimSpace(env.Annotations[metrics.AnnotationHibernatedAt]),
+		}
+		switch tracker.reserve(key, now) {
+		case wakeDeduplicated:
+			converted, err := CRDEnvToProto(&env)
+			if err != nil {
+				return err
+			}
+			envProto = converted
+			status = "waking"
+			deduplicated = true
+			return nil
+		case wakeAtCapacity:
+			return connect.NewError(connect.CodeResourceExhausted, errors.New("wake cooldown tracker at capacity, please retry"))
+		}
+
+		delete(env.Annotations, metrics.AnnotationHibernated)
+		if env.Annotations == nil {
+			env.Annotations = make(map[string]string)
+		}
+		env.Annotations[metrics.AnnotationLastTrafficAt] = now.Format(time.RFC3339)
+		env.Annotations = metrics.RecordEnvironmentWake(env.Annotations, now)
+
+		if err := s.client.Update(ctx, &env); err != nil {
+			tracker.release(key, now)
+			return err
+		}
+
+		converted, err := CRDEnvToProto(&env)
+		if err != nil {
+			return err
+		}
+		envProto = converted
+		status = "waking"
+		woke = true
+		return nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	if woke && s.auditLogger != nil {
+		s.auditLogger.LogMutation(ctx, "resource.woken", "environment", req.Msg.Name, req.Msg.Namespace)
+	}
+
+	return connect.NewResponse(&pb.WakeEnvironmentResponse{
+		Environment:  envProto,
+		Status:       status,
+		Deduplicated: deduplicated,
 	}), nil
 }
 
