@@ -226,6 +226,36 @@ if ! grep -qF 'resources: ["httproutes"]' <<< "$tunnel_gamma_ns"; then
   exit 1
 fi
 
+echo '=== Helm template (lockdownProfile positive & negative) ==='
+helm template diverge charts/diverge/ \
+  --namespace diverge-system \
+  --set global.lockdownProfile=sovereign_cell \
+  --set server.enabled=true \
+  --set server.rbac.clusterWidePodAccess=false \
+  --set 'server.rbac.targetNamespaces={app-ns}' \
+  --set server.tunnelProxy.service.enabled=true \
+  --set server.tunnelProxy.authTokenSecretRef.name=proxy-tok \
+  --set server.tunnelProxy.authTokenResolverOnly=true \
+  --set server.tunnelProxy.wakeAuthTokenSecretRef.name=wake-tok > /dev/null
+
+if helm template diverge charts/diverge/ \
+  --namespace diverge-system \
+  --set global.lockdownProfile=sovereign_cell \
+  --set server.enabled=true \
+  --set server.rbac.clusterWidePodAccess=true > /dev/null 2>&1; then
+  echo 'FAIL: sovereign_cell should reject clusterWidePodAccess=true'
+  exit 1
+fi
+
+if helm template diverge charts/diverge/ \
+  --namespace diverge-system \
+  --set global.lockdownProfile=regulated \
+  --set server.enabled=true \
+  --set server.tunnelProxy.service.enabled=true > /dev/null 2>&1; then
+  echo 'FAIL: regulated should reject tunnelProxy.service.enabled=true without authTokenSecretRef.name'
+  exit 1
+fi
+
 echo '✅ All Helm tests passed'
 
 

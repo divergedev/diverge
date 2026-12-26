@@ -1,4 +1,5 @@
 {{- if .Values.server.enabled }}
+{{- include "diverge.validateLockdownProfile" . }}
 {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.service .Values.server.tunnelProxy.service.enabled (gt (int .Values.server.replicaCount) 1) }}
 {{- fail "server.tunnelProxy.service.enabled requires server.replicaCount <= 1 in v0.30.0" }}
 {{- end }}

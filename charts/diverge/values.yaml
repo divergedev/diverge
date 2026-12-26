@@ -1,3 +1,7 @@
+global:
+  # -- Optional fail-closed lockdown posture profile: "", "standard", "regulated", or "sovereign_cell"
+  lockdownProfile: ""
+
 replicaCount: 1
 
 image:

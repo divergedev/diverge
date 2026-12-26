@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,6 +89,30 @@ func TestDoctorCmd_FailingPod(t *testing.T) {
 	assert.Contains(t, stdout.String(), "CrashLoopBackOff")
 	assert.Contains(t, stdout.String(), "diverge logs")
 	assert.Contains(t, stdout.String(), "https://divergedev.com/guides/troubleshooting/#div-105-crashloopbackoff")
+}
+
+func TestDoctorCmd_LockdownProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KUBECONFIG", filepath.Join(dir, "nonexistent-kubeconfig"))
+	goodPath := filepath.Join(dir, "good.yaml")
+	require.NoError(t, os.WriteFile(goodPath, []byte("nonRootPodSecurity: true\nnetworkPolicyEgressDeny: true\nreadOnlyRootFS: true\nwakeAuthTokenConfigured: true\ndlpResponseScrubbing: true\nmaxEnvironmentTTLHours: 24\nsovereignRegionPinned: true\n"), 0o600))
+
+	root := NewRootCmd(&App{})
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stdout)
+	root.SetArgs([]string{"doctor", "--lockdown-profile", "sovereign_cell", "--posture-file", goodPath, "--json"})
+	require.NoError(t, root.Execute())
+	assert.Contains(t, stdout.String(), `"passed": true`)
+
+	badRoot := NewRootCmd(&App{})
+	stdout.Reset()
+	badRoot.SetOut(&stdout)
+	badRoot.SetErr(&stdout)
+	badRoot.SetArgs([]string{"doctor", "--lockdown-profile", "regulated"})
+	err := badRoot.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `lockdown profile "regulated" failed posture checks`)
 }
 
 func TestDoctorCmd_JSONOutput(t *testing.T) {
