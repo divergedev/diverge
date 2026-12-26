@@ -430,6 +430,17 @@ func (f *ServiceConfigFetcher) fetchCloneBaseline(ctx context.Context, env *v1al
 	if err != nil {
 		return nil, err
 	}
+	if cfg.StripBaselineSecrets {
+		stripPodTemplateSecrets(&template.Spec)
+		target, err = selectTargetContainer(template.Spec.Containers, cfg.ServiceName, cfg.Port)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if sa := strings.TrimSpace(cfg.ServiceAccountName); sa != "" {
+		template.Spec.ServiceAccountName = sa
+		template.Spec.DeprecatedServiceAccount = ""
+	}
 	target.Image = cfg.Image
 	if pullPolicy := strings.TrimSpace(cfg.ImagePullPolicy); pullPolicy != "" {
 		target.ImagePullPolicy = corev1.PullPolicy(pullPolicy)
@@ -713,6 +724,106 @@ func hasEnvFromSecret(envFrom []corev1.EnvFromSource, secretName string) bool {
 		}
 	}
 	return false
+}
+
+func stripPodTemplateSecrets(spec *corev1.PodSpec) {
+	if spec == nil {
+		return
+	}
+	removedVolumes := make(map[string]struct{})
+	if len(spec.Volumes) > 0 {
+		keptVolumes := make([]corev1.Volume, 0, len(spec.Volumes))
+		for _, vol := range spec.Volumes {
+			if vol.Secret != nil {
+				removedVolumes[vol.Name] = struct{}{}
+				continue
+			}
+			if vol.Projected != nil {
+				keptSources := make([]corev1.VolumeProjection, 0, len(vol.Projected.Sources))
+				for _, src := range vol.Projected.Sources {
+					if src.Secret != nil {
+						continue
+					}
+					keptSources = append(keptSources, src)
+				}
+				if len(keptSources) == 0 {
+					removedVolumes[vol.Name] = struct{}{}
+					continue
+				}
+				vol.Projected.Sources = keptSources
+			}
+			keptVolumes = append(keptVolumes, vol)
+		}
+		if len(keptVolumes) == 0 {
+			spec.Volumes = nil
+		} else {
+			spec.Volumes = keptVolumes
+		}
+	}
+
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		c.EnvFrom, c.Env, c.VolumeMounts = stripContainerSecretFields(c.EnvFrom, c.Env, c.VolumeMounts, removedVolumes)
+	}
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		c.EnvFrom, c.Env, c.VolumeMounts = stripContainerSecretFields(c.EnvFrom, c.Env, c.VolumeMounts, removedVolumes)
+	}
+	for i := range spec.EphemeralContainers {
+		c := &spec.EphemeralContainers[i]
+		c.EnvFrom, c.Env, c.VolumeMounts = stripContainerSecretFields(c.EnvFrom, c.Env, c.VolumeMounts, removedVolumes)
+	}
+}
+
+func stripContainerSecretFields(
+	envFrom []corev1.EnvFromSource,
+	env []corev1.EnvVar,
+	mounts []corev1.VolumeMount,
+	removedVolumes map[string]struct{},
+) ([]corev1.EnvFromSource, []corev1.EnvVar, []corev1.VolumeMount) {
+	if len(envFrom) > 0 {
+		kept := make([]corev1.EnvFromSource, 0, len(envFrom))
+		for _, ef := range envFrom {
+			if ef.SecretRef != nil {
+				continue
+			}
+			kept = append(kept, ef)
+		}
+		if len(kept) == 0 {
+			envFrom = nil
+		} else {
+			envFrom = kept
+		}
+	}
+	if len(env) > 0 {
+		kept := make([]corev1.EnvVar, 0, len(env))
+		for _, ev := range env {
+			if ev.ValueFrom != nil && ev.ValueFrom.SecretKeyRef != nil {
+				continue
+			}
+			kept = append(kept, ev)
+		}
+		if len(kept) == 0 {
+			env = nil
+		} else {
+			env = kept
+		}
+	}
+	if len(mounts) > 0 && len(removedVolumes) > 0 {
+		kept := make([]corev1.VolumeMount, 0, len(mounts))
+		for _, vm := range mounts {
+			if _, removed := removedVolumes[vm.Name]; removed {
+				continue
+			}
+			kept = append(kept, vm)
+		}
+		if len(kept) == 0 {
+			mounts = nil
+		} else {
+			mounts = kept
+		}
+	}
+	return envFrom, env, mounts
 }
 
 func upsertVolumeMount(c *corev1.Container, mount corev1.VolumeMount) {

@@ -405,6 +405,18 @@ type ServicePreviewConfig struct {
 	// service it shadows. Namespace is required when set.
 	// +optional
 	CloneBaseline bool `json:"cloneBaseline,omitempty"`
+	// StripBaselineSecrets removes all baseline envFrom[].secretRef,
+	// env[].valueFrom.secretKeyRef, volumes[].secret, and projected Secret
+	// sources (plus volumeMounts targeting stripped volumes) from every
+	// container, initContainer, and ephemeralContainer when cloneBaseline is
+	// true, before injecting Diverge's own preview DB secret and Env overrides.
+	// +optional
+	StripBaselineSecrets bool `json:"stripBaselineSecrets,omitempty"`
+	// ServiceAccountName overrides the cloned pod template's
+	// spec.serviceAccountName and clears spec.deprecatedServiceAccount when
+	// non-empty alongside cloneBaseline: true.
+	// +optional
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 	// ServiceName is the Kubernetes Service name to shadow.
 	ServiceName string `json:"serviceName"`
 	// Namespace is the namespace where the baseline service runs.

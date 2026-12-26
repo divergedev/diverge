@@ -564,9 +564,23 @@ spec:
                           pod (e.g. "256Mi").
                         type: string
                     type: object
+                  serviceAccountName:
+                    description: |-
+                      ServiceAccountName overrides the cloned pod template's
+                      spec.serviceAccountName and clears spec.deprecatedServiceAccount when
+                      non-empty alongside cloneBaseline: true.
+                    type: string
                   serviceName:
                     description: ServiceName is the Kubernetes Service name to shadow.
                     type: string
+                  stripBaselineSecrets:
+                    description: |-
+                      StripBaselineSecrets removes all baseline envFrom[].secretRef,
+                      env[].valueFrom.secretKeyRef, volumes[].secret, and projected Secret
+                      sources (plus volumeMounts targeting stripped volumes) from every
+                      container, initContainer, and ephemeralContainer when cloneBaseline is
+                      true, before injecting Diverge's own preview DB secret and Env overrides.
+                    type: boolean
                   tunnel:
                     description: |-
                       Tunnel routes the service to the developer tunnel that diverge-server

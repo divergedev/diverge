@@ -244,6 +244,29 @@ func ValidateEnvironment(env *Environment) field.ErrorList {
 				))
 			}
 		}
+		if env.Spec.ServiceConfig.StripBaselineSecrets && !env.Spec.ServiceConfig.CloneBaseline {
+			allErrs = append(allErrs, field.Invalid(
+				specPath.Child("serviceConfig", "stripBaselineSecrets"),
+				true,
+				"stripBaselineSecrets requires cloneBaseline: true",
+			))
+		}
+		if sa := strings.TrimSpace(env.Spec.ServiceConfig.ServiceAccountName); sa != "" {
+			saPath := specPath.Child("serviceConfig", "serviceAccountName")
+			if !env.Spec.ServiceConfig.CloneBaseline {
+				allErrs = append(allErrs, field.Invalid(
+					saPath,
+					env.Spec.ServiceConfig.ServiceAccountName,
+					"serviceAccountName requires cloneBaseline: true",
+				))
+			} else if errs := validation.IsDNS1123Subdomain(sa); len(errs) > 0 {
+				allErrs = append(allErrs, field.Invalid(
+					saPath,
+					env.Spec.ServiceConfig.ServiceAccountName,
+					fmt.Sprintf("must be a valid DNS-1123 subdomain: %s", strings.Join(errs, "; ")),
+				))
+			}
+		}
 	}
 
 	return allErrs

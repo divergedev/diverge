@@ -608,4 +608,32 @@ func TestEnvironmentValidateUpdate_ClusterRefImmutability(t *testing.T) {
 	if _, err := v.ValidateUpdate(ctx, provisioned, changedNSUpdate); err == nil {
 		t.Fatal("expected ValidateUpdate changing effective workload namespace after provisioning to be rejected")
 	}
+
+	// stripBaselineSecrets and serviceAccountName validation.
+	stripValid := cloneValid.DeepCopy()
+	stripValid.Spec.ServiceConfig.StripBaselineSecrets = true
+	stripValid.Spec.ServiceConfig.ServiceAccountName = "preview-sa"
+	if _, err := v.ValidateCreate(ctx, stripValid); err != nil {
+		t.Fatalf("expected valid stripBaselineSecrets + serviceAccountName to pass, got: %v", err)
+	}
+
+	stripWithoutClone := cloneValid.DeepCopy()
+	stripWithoutClone.Spec.ServiceConfig.CloneBaseline = false
+	stripWithoutClone.Spec.ServiceConfig.StripBaselineSecrets = true
+	if _, err := v.ValidateCreate(ctx, stripWithoutClone); err == nil {
+		t.Fatal("expected stripBaselineSecrets without cloneBaseline to be rejected")
+	}
+
+	saWithoutClone := cloneValid.DeepCopy()
+	saWithoutClone.Spec.ServiceConfig.CloneBaseline = false
+	saWithoutClone.Spec.ServiceConfig.ServiceAccountName = "preview-sa"
+	if _, err := v.ValidateCreate(ctx, saWithoutClone); err == nil {
+		t.Fatal("expected serviceAccountName without cloneBaseline to be rejected")
+	}
+
+	saInvalid := cloneValid.DeepCopy()
+	saInvalid.Spec.ServiceConfig.ServiceAccountName = "Invalid_SA"
+	if _, err := v.ValidateCreate(ctx, saInvalid); err == nil {
+		t.Fatal("expected invalid DNS-1123 serviceAccountName to be rejected")
+	}
 }
