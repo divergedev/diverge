@@ -59,7 +59,7 @@ func renderStatusError(w http.ResponseWriter, status int, envInfo *EnvironmentIn
 		Env:   envInfo,
 		Error: errMsg,
 	}
-	_ = tmpl.ExecuteTemplate(w, "error.html", data)
+	_ = tmpl.ExecuteTemplate(w, "status.html", data)
 }
 
 func renderError(w http.ResponseWriter, envInfo *EnvironmentInfo, errMsg string) {

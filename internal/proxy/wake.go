@@ -131,7 +131,10 @@ func (t *HTTPWakeTrigger) Wake(ctx context.Context, namespace, name string) (Wak
 		_ = resp.Body.Close()
 	}()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxWakeResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWakeResponseBytes))
+	if err != nil {
+		return WakeResult{}, fmt.Errorf("failed to read wake response: %s", sanitizeWakeError(err, t.token))
+	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		return WakeResult{}, fmt.Errorf("wake endpoint returned HTTP %d", resp.StatusCode)

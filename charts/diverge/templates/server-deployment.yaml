@@ -180,7 +180,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.server.wake.authTokenSecretRef.name }}
-                  key: {{ .Values.server.wake.authTokenSecretRef.key | default "token" }}
+                  key: {{ .Values.server.wake.authTokenSecretRef.key | default "token" | quote }}
             {{- end }}
             {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.authTokenResolverOnly }}
             - name: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY

@@ -104,7 +104,35 @@ func TestHTTPWakeTrigger_SuccessRedirectAndSanitization(t *testing.T) {
 		_, err = tr.Wake(context.Background(), "BAD_NS", "mr-42")
 		require.Error(t, err)
 	})
+
+	t.Run("fails closed on truncated 202 body read error without leaking token", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header:     make(http.Header),
+					Body:       errReadCloser{err: errors.New("unexpected EOF " + secret)},
+				}, nil
+			}),
+		}
+		tr, err := NewHTTPWakeTrigger("http://127.0.0.1:8081", secret, client)
+		require.NoError(t, err)
+
+		_, err = tr.Wake(context.Background(), "previews", "mr-42")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read wake response")
+		assert.NotContains(t, err.Error(), secret)
+	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
 
 type spyWakeTrigger struct {
 	calls atomic.Int32
@@ -258,6 +286,14 @@ func TestProxy_WakeOnHTTP(t *testing.T) {
 
 		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 		assert.Contains(t, w.Body.String(), "hibernated")
+
+		htmlReq := httptest.NewRequest(http.MethodGet, "http://mr-13.preview.example.com/", nil)
+		htmlReq.Header.Set("Accept", "text/html")
+		htmlW := httptest.NewRecorder()
+		srv.ServeHTTP(htmlW, htmlReq)
+		assert.Equal(t, http.StatusServiceUnavailable, htmlW.Code)
+		assert.Contains(t, htmlW.Body.String(), "Preview Environment Unavailable")
+		assert.NotContains(t, htmlW.Body.String(), "Deployment Failed")
 	})
 
 	t.Run("wake failure returns sanitized 503", func(t *testing.T) {

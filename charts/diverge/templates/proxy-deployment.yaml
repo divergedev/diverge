@@ -3,6 +3,9 @@
 {{- if not (and .Values.proxy.wake.authTokenSecretRef .Values.proxy.wake.authTokenSecretRef.name) }}
 {{- fail "proxy.wake.enabled requires proxy.wake.authTokenSecretRef.name" }}
 {{- end }}
+{{- if and (not .Values.proxy.wake.url) (not (and .Values.server.enabled .Values.server.tunnelProxy .Values.server.tunnelProxy.service .Values.server.tunnelProxy.service.enabled)) }}
+{{- fail "proxy.wake.enabled without proxy.wake.url requires server.enabled=true and server.tunnelProxy.service.enabled=true" }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -56,7 +59,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.proxy.wake.authTokenSecretRef.name }}
-                  key: {{ .Values.proxy.wake.authTokenSecretRef.key | default "token" }}
+                  key: {{ .Values.proxy.wake.authTokenSecretRef.key | default "token" | quote }}
             {{- end }}
             {{- if .Values.observability.otel.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
