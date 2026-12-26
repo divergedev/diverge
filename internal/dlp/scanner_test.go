@@ -94,6 +94,24 @@ func TestRedactText(t *testing.T) {
 			forbidden: []string{"ADT|HOSP|LAB"},
 			wantSub:   "[REDACTED:phi_hl7_msh]",
 		},
+		{
+			name:      "patient_full_name_unquoted",
+			input:     "patient_name: Jane Doe, status=ok",
+			forbidden: []string{"Jane", "Doe"},
+			wantSub:   "[REDACTED:phi_patient_identifier]",
+		},
+		{
+			name:      "patient_full_name_quoted",
+			input:     "{\"patient_name\":\"John Smith\"}",
+			forbidden: []string{"John", "Smith"},
+			wantSub:   "[REDACTED:phi_patient_identifier]",
+		},
+		{
+			name:      "json_secret_and_escaped_quote",
+			input:     "{\"pass" + "word\":\"my" + "_json_secret\"} api_key=\"a\\\"b" + "cd\"",
+			forbidden: []string{"my" + "_json_secret", "cd\""},
+			wantSub:   "[REDACTED:secret_value]",
+		},
 	}
 
 	for _, tc := range cases {

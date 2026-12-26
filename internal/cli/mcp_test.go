@@ -511,6 +511,18 @@ func TestMCPServeIO_ForwardingAndValidation(t *testing.T) {
 			_, _ = w.Write([]byte(strings.Repeat("x", maxMCPServeResponseBytes+10)))
 			return
 		}
+		if strings.Contains(gotBody, "non-rpc-error") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		if strings.Contains(gotBody, "html-200") {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body>not json-rpc</body></html>`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {\"tools\": []}\n}\n"))
@@ -521,6 +533,8 @@ func TestMCPServeIO_ForwardingAndValidation(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"oversized"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"non-rpc-error"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"html-200"}`,
 		"",
 	}, "\n")
 	out.Reset()
@@ -537,8 +551,14 @@ func TestMCPServeIO_ForwardingAndValidation(t *testing.T) {
 	assert.Equal(t, "Bearer secret-bearer-token", gotAuth)
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	require.Len(t, lines, 2, "202 empty notification response should emit no output line")
+	require.Len(t, lines, 4, "202 empty notification response should emit no output line")
 	assert.Equal(t, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`, lines[0])
 	assert.Contains(t, lines[1], "server response exceeds")
 	assert.Contains(t, lines[1], `"id":2`)
+	assert.Contains(t, lines[2], `"jsonrpc":"2.0"`)
+	assert.Contains(t, lines[2], `"id":3`)
+	assert.Contains(t, lines[2], "HTTP 401")
+	assert.Contains(t, lines[3], `"jsonrpc":"2.0"`)
+	assert.Contains(t, lines[3], `"id":4`)
+	assert.Contains(t, lines[3], "invalid JSON-RPC response")
 }

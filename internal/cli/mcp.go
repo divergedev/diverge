@@ -701,7 +701,7 @@ func runMCPServeIO(ctx context.Context, serverURL string, tokenFunc func() strin
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			if len(trimmed) > 0 && json.Valid(trimmed) {
+			if len(trimmed) > 0 && isValidJSONRPCResponse(trimmed) {
 				var compact bytes.Buffer
 				if err := json.Compact(&compact, trimmed); err == nil {
 					if _, wErr := fmt.Fprintf(out, "%s\n", compact.Bytes()); wErr != nil {
@@ -722,11 +722,20 @@ func runMCPServeIO(ctx context.Context, serverURL string, tokenFunc func() strin
 		if len(trimmed) == 0 {
 			continue
 		}
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, trimmed); err == nil {
-			trimmed = compact.Bytes()
+		if !isValidJSONRPCResponse(trimmed) {
+			if wErr := writeServeRPCError(out, reqID, -32000, "server returned invalid JSON-RPC response"); wErr != nil {
+				return wErr
+			}
+			continue
 		}
-		if _, wErr := fmt.Fprintf(out, "%s\n", trimmed); wErr != nil {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmed); err != nil {
+			if wErr := writeServeRPCError(out, reqID, -32000, "failed to compact JSON-RPC response"); wErr != nil {
+				return wErr
+			}
+			continue
+		}
+		if _, wErr := fmt.Fprintf(out, "%s\n", compact.Bytes()); wErr != nil {
 			return wErr
 		}
 	}
@@ -735,6 +744,23 @@ func runMCPServeIO(ctx context.Context, serverURL string, tokenFunc func() strin
 		return fmt.Errorf("stdin read error: %w", err)
 	}
 	return nil
+}
+
+func isValidJSONRPCResponse(raw []byte) bool {
+	var envelope struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Result  json.RawMessage `json:"result"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return false
+	}
+	if envelope.JSONRPC != "2.0" {
+		return false
+	}
+	hasResult := len(bytes.TrimSpace(envelope.Result)) > 0
+	hasError := len(bytes.TrimSpace(envelope.Error)) > 0
+	return hasResult != hasError
 }
 
 func extractJSONRPCID(line []byte) json.RawMessage {

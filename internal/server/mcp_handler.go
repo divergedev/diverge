@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/divergedev/diverge/api/gen/diverge/v1alpha1/divergev1alpha1connect"
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"github.com/divergedev/diverge/internal/dlp"
+	"github.com/divergedev/diverge/internal/previewgroup"
 	"github.com/divergedev/diverge/internal/server/auth"
 )
 
@@ -110,7 +113,33 @@ type MCPHandler struct {
 	allowedCRDVerbs CRDVerbPolicy
 	version         string
 
+	// createMu serializes per-caller active-preview quota checks inside a single server process.
+	// Multi-replica deployments must enforce cross-replica quota externally (the shipped chart defaults to 1 replica).
 	createMu sync.Mutex
+}
+
+type mcpMutationPolicyContextKey struct{}
+
+// mcpMutationPolicy carries the object identity, ownership assertion, and TTL ceiling verified
+// by MCP into the underlying ConnectRPC service methods so checks happen inside the mutation path.
+type mcpMutationPolicy struct {
+	expectedUID             types.UID
+	expectedResourceVersion string
+	expectedOwnerUsername   string
+	expectedCallerHash      string
+	maxTTLFromAnchor        time.Duration
+}
+
+func withMCPMutationPolicy(ctx context.Context, policy mcpMutationPolicy) context.Context {
+	return context.WithValue(ctx, mcpMutationPolicyContextKey{}, policy)
+}
+
+func mcpMutationPolicyFromContext(ctx context.Context) (mcpMutationPolicy, bool) {
+	if ctx == nil {
+		return mcpMutationPolicy{}, false
+	}
+	p, ok := ctx.Value(mcpMutationPolicyContextKey{}).(mcpMutationPolicy)
+	return p, ok
 }
 
 // NewMCPHandler constructs an MCPHandler wired to the provided in-process services.
@@ -234,6 +263,12 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaErr != nil || mediaType != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+		return
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, MCPMaxRequestBytes+1))
 	if err != nil {
 		writeJSONRPCError(w, nil, -32700, "failed to read request body")
@@ -281,6 +316,8 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "tools/call":
 		h.handleToolCall(r.Context(), w, id, user, req.Params)
+	case "ping":
+		writeJSONRPCResult(w, id, map[string]any{})
 	default:
 		writeJSONRPCError(w, id, -32601, fmt.Sprintf("method not found: %s", req.Method))
 	}
@@ -392,15 +429,15 @@ func curatedMCPTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "diverge_extend_or_delete_preview",
-			Description: "Extend TTL (capped at <= 4h) or delete a caller-owned Environment or PreviewGroup. Cross-owner mutations are rejected.",
+			Description: "Extend TTL (environment only, capped at <= 4h from creation anchor) or delete a caller-owned Environment or PreviewGroup. Cross-owner mutations are rejected.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action":    map[string]any{"type": "string", "enum": []string{"extend", "delete"}},
-					"kind":      map[string]any{"type": "string", "enum": []string{"environment", "preview_group"}, "default": "environment"},
+					"kind":      map[string]any{"type": "string", "enum": []string{"environment", "preview_group"}, "default": "environment", "description": "Resource kind. Note: action=extend is supported for environment only."},
 					"name":      map[string]any{"type": "string", "description": "Preview resource name."},
 					"namespace": map[string]any{"type": "string", "default": "default", "description": "Kubernetes namespace."},
-					"extend_by": map[string]any{"type": "string", "description": "Duration to extend TTL (required for action=extend, must be > 0 and <= 4h)."},
+					"extend_by": map[string]any{"type": "string", "description": "Duration to extend TTL (required for action=extend, environment only; resulting TTL from creation anchor must be <= 4h)."},
 				},
 				"required": []string{"action", "name"},
 			},
@@ -534,6 +571,9 @@ func (h *MCPHandler) toolCreatePreview(ctx context.Context, user *auth.UserInfo,
 		if env.Annotations == nil {
 			env.Annotations = make(map[string]string)
 		}
+		if _, hasRenewed := env.Annotations[previewgroup.AnnotationTTLRenewedAt]; hasRenewed {
+			return mcpErrorJSON("invalid_annotation", fmt.Sprintf("caller-supplied annotation %q is not allowed on MCP-created previews", previewgroup.AnnotationTTLRenewedAt))
+		}
 		env.Annotations[MCPAnnotationOwner] = user.Username
 
 		h.createMu.Lock()
@@ -599,6 +639,10 @@ func (h *MCPHandler) toolCreatePreview(ctx context.Context, user *auth.UserInfo,
 	if pg.Annotations == nil {
 		pg.Annotations = make(map[string]string)
 	}
+	if _, hasRenewed := pg.Annotations[previewgroup.AnnotationTTLRenewedAt]; hasRenewed {
+		return mcpErrorJSON("invalid_annotation", fmt.Sprintf("caller-supplied annotation %q is not allowed on MCP-created previews", previewgroup.AnnotationTTLRenewedAt))
+	}
+	pg.Spec.Owner = user.Username
 	pg.Annotations[MCPAnnotationOwner] = user.Username
 
 	h.createMu.Lock()
@@ -1126,16 +1170,29 @@ func (h *MCPHandler) toolExtendOrDeletePreview(ctx context.Context, user *auth.U
 			return mcpErrorJSON("permission_denied", "permission denied: caller does not own this resource")
 		}
 
+		policyCtx := withMCPMutationPolicy(ctx, mcpMutationPolicy{
+			expectedUID:             env.UID,
+			expectedResourceVersion: env.ResourceVersion,
+			expectedOwnerUsername:   user.Username,
+			expectedCallerHash:      callerHash,
+			maxTTLFromAnchor:        MCPMaxTTL,
+		})
+
 		if action == "extend" {
 			now := time.Now()
 			expiresAt := now
 			if env.Status.ExpiresAt != nil && env.Status.ExpiresAt.After(now) {
 				expiresAt = env.Status.ExpiresAt.Time
 			}
-			if expiresAt.Add(extendBy).Sub(now) > MCPMaxTTL {
-				return mcpErrorJSON("invalid_extend_by", fmt.Sprintf("requested extension exceeds maximum MCP TTL ceiling (%s)", MCPMaxTTL))
+			anchor := previewgroup.EffectiveTTLAnchor(env.Status.CreatedAt, env.Annotations)
+			if anchor.IsZero() {
+				anchor = env.CreationTimestamp.Time
 			}
-			resp, err := h.envSvc.ExtendTTL(ctx, connect.NewRequest(&pb.ExtendTTLRequest{
+			newExpiry := expiresAt.Add(extendBy)
+			if (!anchor.IsZero() && newExpiry.Sub(anchor) > MCPMaxTTL) || newExpiry.Sub(now) > MCPMaxTTL {
+				return mcpErrorJSON("invalid_extend_by", fmt.Sprintf("requested extension exceeds maximum MCP TTL ceiling (%s from creation)", MCPMaxTTL))
+			}
+			resp, err := h.envSvc.ExtendTTL(policyCtx, connect.NewRequest(&pb.ExtendTTLRequest{
 				Name:      name,
 				Namespace: namespace,
 				ExtendBy:  durationpb.New(extendBy),
@@ -1152,7 +1209,7 @@ func (h *MCPHandler) toolExtendOrDeletePreview(ctx context.Context, user *auth.U
 			}, "environment", resp.Msg.GetEnvironment())
 		}
 
-		if _, err := h.envSvc.DeleteEnvironment(ctx, connect.NewRequest(&pb.DeleteEnvironmentRequest{
+		if _, err := h.envSvc.DeleteEnvironment(policyCtx, connect.NewRequest(&pb.DeleteEnvironmentRequest{
 			Name:      name,
 			Namespace: namespace,
 		})); err != nil {
@@ -1187,10 +1244,20 @@ func (h *MCPHandler) toolExtendOrDeletePreview(ctx context.Context, user *auth.U
 		h.auditLogger.LogAuthz(ctx, "authz.denied", user, verb, resource, namespace)
 		return mcpErrorJSON("permission_denied", "permission denied: caller does not own this resource")
 	}
-	if _, err := h.pgSvc.DeletePreviewGroup(ctx, connect.NewRequest(&pb.DeletePreviewGroupRequest{
+	pgPolicyCtx := withMCPMutationPolicy(ctx, mcpMutationPolicy{
+		expectedUID:             pg.UID,
+		expectedResourceVersion: pg.ResourceVersion,
+		expectedOwnerUsername:   user.Username,
+		expectedCallerHash:      callerHash,
+	})
+	delReq := connect.NewRequest(&pb.DeletePreviewGroupRequest{
 		Name:      name,
 		Namespace: namespace,
-	})); err != nil {
+	})
+	if pg.ResourceVersion != "" {
+		delReq.Header().Set(IfMatchHeader, pg.ResourceVersion)
+	}
+	if _, err := h.pgSvc.DeletePreviewGroup(pgPolicyCtx, delReq); err != nil {
 		return mcpErrorJSON("delete_failed", err.Error())
 	}
 	return mcpSuccessJSON(map[string]any{

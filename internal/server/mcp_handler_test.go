@@ -15,6 +15,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/durationpb"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -700,4 +701,162 @@ func TestMCPHandler_ConcurrentCreateQuotaRaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Equal(t, MCPMaxActivePerCaller, succeeded)
+}
+
+func TestMCPHandler_CSRFContentTypeAndPing(t *testing.T) {
+	env := newMCPTestEnv(t)
+	alice := &auth.UserInfo{Username: "alice"}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	req = req.WithContext(auth.ContextWithUserInfo(req.Context(), alice))
+	rr := httptest.NewRecorder()
+	env.handler.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusUnsupportedMediaType, rr.Code)
+
+	rrPing := doMCPRequest(t, env.handler, alice, `{"jsonrpc":"2.0","id":42,"method":"ping"}`)
+	assert.Equal(t, http.StatusOK, rrPing.Code)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(rrPing.Body.Bytes(), &resp))
+	assert.Equal(t, "2.0", resp["jsonrpc"])
+	assert.Equal(t, float64(42), resp["id"])
+	resMap, ok := resp["result"].(map[string]any)
+	require.True(t, ok, "ping must include non-nil result object")
+	assert.Empty(t, resMap)
+}
+
+func TestMCPHandler_RejectsTTLRenewedAtAndForcesPGOwner(t *testing.T) {
+	env := newMCPTestEnv(t)
+	alice := &auth.UserInfo{Username: "alice"}
+
+	resEnv, bodyEnv := callMCPTool(t, env.handler, alice, "diverge_create_preview", map[string]any{
+		"kind":      "environment",
+		"name":      "env-renew-blocked",
+		"namespace": "default",
+		"ttl":       "2h",
+		"environment": map[string]any{
+			"annotations": map[string]any{
+				"divergedev.com/ttl-renewed-at": "2099-01-01T00:00:00Z",
+			},
+		},
+	})
+	assert.True(t, resEnv.IsError)
+	assert.Equal(t, "invalid_annotation", bodyEnv["error"])
+
+	resPGBlocked, bodyPGBlocked := callMCPTool(t, env.handler, alice, "diverge_create_preview", map[string]any{
+		"kind":      "preview_group",
+		"name":      "pg-renew-blocked",
+		"namespace": "default",
+		"ttl":       "2h",
+		"preview_group": map[string]any{
+			"annotations": map[string]any{
+				"divergedev.com/ttl-renewed-at": "2099-01-01T00:00:00Z",
+			},
+		},
+	})
+	assert.True(t, resPGBlocked.IsError)
+	assert.Equal(t, "invalid_annotation", bodyPGBlocked["error"])
+
+	// Caller-supplied spec.owner must be overwritten with authenticated username.
+	resPG, bodyPG := callMCPTool(t, env.handler, alice, "diverge_create_preview", map[string]any{
+		"kind":      "preview_group",
+		"name":      "pg-owned-alice",
+		"namespace": "default",
+		"ttl":       "1h",
+		"preview_group": map[string]any{
+			"spec": map[string]any{
+				"owner": "bob",
+			},
+		},
+	})
+	require.False(t, resPG.IsError, "unexpected error: %v", bodyPG)
+
+	var stored v1alpha1.PreviewGroup
+	require.NoError(t, env.client.Get(context.Background(), client.ObjectKey{Name: "pg-owned-alice", Namespace: "default"}, &stored))
+	assert.Equal(t, "alice", stored.Spec.Owner)
+	assert.Equal(t, "alice", stored.Annotations[MCPAnnotationOwner])
+
+	// Alice can delete her created PreviewGroup; Bob cannot.
+	resBob, bodyBob := callMCPTool(t, env.handler, &auth.UserInfo{Username: "bob"}, "diverge_extend_or_delete_preview", map[string]any{
+		"action":    "delete",
+		"kind":      "preview_group",
+		"name":      "pg-owned-alice",
+		"namespace": "default",
+	})
+	assert.True(t, resBob.IsError)
+	assert.Equal(t, "permission_denied", bodyBob["error"])
+
+	resAlice, bodyAlice := callMCPTool(t, env.handler, alice, "diverge_extend_or_delete_preview", map[string]any{
+		"action":    "delete",
+		"kind":      "preview_group",
+		"name":      "pg-owned-alice",
+		"namespace": "default",
+	})
+	require.False(t, resAlice.IsError, "unexpected error: %v", bodyAlice)
+	assert.Equal(t, true, bodyAlice["deleted"])
+}
+
+func TestMCPHandler_AnchorTTLCeilingAndUIDPrecondition(t *testing.T) {
+	createdAt := metav1.NewTime(time.Now().Add(-90 * time.Minute))
+	expiresAt := metav1.NewTime(time.Now().Add(30 * time.Minute))
+	aliceEnv := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "env-anchor",
+			Namespace: "default",
+			UID:       "uid-alice-1",
+			Annotations: map[string]string{
+				MCPAnnotationOwner: "alice",
+			},
+			Labels: map[string]string{
+				MCPLabelCreatedVia: MCPCreatedViaValue,
+				MCPLabelCaller:     mcpCallerHash("alice"),
+			},
+			CreationTimestamp: createdAt,
+		},
+		Spec: v1alpha1.EnvironmentSpec{
+			Lifecycle: v1alpha1.EnvironmentLifecycle{
+				TTL: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+		},
+		Status: v1alpha1.EnvironmentStatus{
+			CreatedAt: &createdAt,
+			ExpiresAt: &expiresAt,
+		},
+	}
+	env := newMCPTestEnv(t, aliceEnv)
+	alice := &auth.UserInfo{Username: "alice"}
+
+	// Remaining time is only 30m, so +3h looks <= 4h from now, but anchor->newExpiry is 5h > 4h.
+	resExt, bodyExt := callMCPTool(t, env.handler, alice, "diverge_extend_or_delete_preview", map[string]any{
+		"action":    "extend",
+		"kind":      "environment",
+		"name":      "env-anchor",
+		"namespace": "default",
+		"extend_by": "3h",
+	})
+	assert.True(t, resExt.IsError)
+	assert.Equal(t, "invalid_extend_by", bodyExt["error"])
+
+	// Service-layer ExtendTTL and DeleteEnvironment enforce mcpMutationPolicy UID check.
+	policyCtx := withMCPMutationPolicy(context.Background(), mcpMutationPolicy{
+		expectedUID:           "uid-different",
+		expectedOwnerUsername: "alice",
+		expectedCallerHash:    mcpCallerHash("alice"),
+		maxTTLFromAnchor:      MCPMaxTTL,
+	})
+	policyCtx = auth.ContextWithUserInfo(policyCtx, alice)
+	_, err := env.handler.envSvc.ExtendTTL(policyCtx, connect.NewRequest(&pb.ExtendTTLRequest{
+		Name:      "env-anchor",
+		Namespace: "default",
+		ExtendBy:  durationpb.New(30 * time.Minute),
+	}))
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeAborted, connect.CodeOf(err))
+
+	_, err = env.handler.envSvc.DeleteEnvironment(policyCtx, connect.NewRequest(&pb.DeleteEnvironmentRequest{
+		Name:      "env-anchor",
+		Namespace: "default",
+	}))
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeAborted, connect.CodeOf(err))
 }

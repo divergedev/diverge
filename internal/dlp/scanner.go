@@ -24,11 +24,12 @@ var (
 	encodedHL7Re   = regexp.MustCompile(`(?:TVNIf|UElEf)[A-Za-z0-9+/=]{6,}`)
 
 	// Redaction-only patterns (broader than CheckText to avoid leaking values in log snapshots).
-	privateKeyBlockRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
-	bearerTokenRe     = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]+=*`)
-	awsAccessKeyRe    = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
-	slackTokenRe      = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]+\b`)
-	secretKVRe        = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+	privateKeyBlockRe   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	bearerTokenRe       = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]+=*`)
+	awsAccessKeyRe      = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	slackTokenRe        = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]+\b`)
+	secretKVRe          = regexp.MustCompile(`(?i)(?:"(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)"|'(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)'|\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret))(\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}]+)`)
+	patientNameRedactRe = regexp.MustCompile(`(?i)(?:"(?:patient[\s_-]?name|patient[\s_-]?id|first[\s_-]?name|last[\s_-]?name)"|'(?:patient[\s_-]?name|patient[\s_-]?id|first[\s_-]?name|last[\s_-]?name)'|\b(?:patient[\s_-]?name|patient[\s_-]?id|first[\s_-]?name|last[\s_-]?name))(\s*[:=#]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n,;}]+)`)
 )
 
 // RedactText replaces detected secrets, PII, HL7 segments, FHIR resource markers,
@@ -44,7 +45,13 @@ func RedactText(raw string) string {
 	out = awsAccessKeyRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
 	out = slackTokenRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
 	out = tokenRe.ReplaceAllString(out, "[REDACTED:secret_token_pattern]")
-	out = secretKVRe.ReplaceAllString(out, "$1$2[REDACTED:secret_value]")
+	out = secretKVRe.ReplaceAllStringFunc(out, func(match string) string {
+		sub := secretKVRe.FindStringSubmatchIndex(match)
+		if len(sub) >= 10 && sub[8] >= 0 && sub[9] >= 0 {
+			return match[:sub[9]] + "[REDACTED:secret_value]"
+		}
+		return "[REDACTED:secret_value]"
+	})
 	out = hl7MSHRe.ReplaceAllString(out, "[REDACTED:phi_hl7_msh]")
 	out = hl7PIDRe.ReplaceAllString(out, "[REDACTED:phi_hl7_pid]")
 	out = hl7SegmentRe.ReplaceAllString(out, "[REDACTED:phi_hl7_segment]")
@@ -53,7 +60,7 @@ func RedactText(raw string) string {
 	out = ssnRe.ReplaceAllString(out, "[REDACTED:phi_ssn_pattern]")
 	out = mrnRe.ReplaceAllString(out, "[REDACTED:phi_mrn_pattern]")
 	out = patientDOBRe.ReplaceAllString(out, "[REDACTED:phi_patient_dob]")
-	out = patientNameRe.ReplaceAllString(out, "[REDACTED:phi_patient_identifier]")
+	out = patientNameRedactRe.ReplaceAllString(out, "[REDACTED:phi_patient_identifier]")
 	out = clinicalIDRe.ReplaceAllString(out, "[REDACTED:phi_clinical_identifier]")
 	out = emailRe.ReplaceAllString(out, "[REDACTED:pii_email_pattern]")
 	out = phoneRe.ReplaceAllString(out, "[REDACTED:pii_phone_pattern]")
