@@ -11,6 +11,8 @@ import (
 
 	"github.com/divergedev/diverge/internal/async"
 	_ "github.com/divergedev/diverge/internal/database/cnpg"
+	_ "github.com/divergedev/diverge/internal/database/cnpgtemplate"
+	_ "github.com/divergedev/diverge/internal/database/dorisoverlay"
 	_ "github.com/divergedev/diverge/internal/database/neon"
 	"github.com/divergedev/diverge/internal/deployer"
 	"github.com/divergedev/diverge/internal/notifier"
