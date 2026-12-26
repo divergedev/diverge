@@ -2,6 +2,16 @@
   "$schema": "http://json-schema.org/schema#",
   "type": "object",
   "properties": {
+    "global": {
+      "type": "object",
+      "properties": {
+        "lockdownProfile": {
+          "type": "string",
+          "enum": ["", "standard", "regulated", "sovereign_cell"],
+          "description": "Optional fail-closed lockdown posture profile"
+        }
+      }
+    },
     "replicaCount": {
       "type": "integer",
       "description": "Number of replicas for the controller"
