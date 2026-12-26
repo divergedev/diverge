@@ -34,6 +34,12 @@ failures, and missing configurations with actionable remediation advice.`,
 	diverge doctor --lockdown-profile sovereign_cell --posture-file posture.yaml --json`,
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeEnvironmentNames(app),
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if lockdownProfile != "" {
+				return nil
+			}
+			return app.ResolveNamespace()
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if lockdownProfile != "" {
 				var posture doctor.ClusterPosture

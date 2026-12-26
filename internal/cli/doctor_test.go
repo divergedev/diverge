@@ -93,6 +93,7 @@ func TestDoctorCmd_FailingPod(t *testing.T) {
 
 func TestDoctorCmd_LockdownProfile(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("KUBECONFIG", filepath.Join(dir, "nonexistent-kubeconfig"))
 	goodPath := filepath.Join(dir, "good.yaml")
 	require.NoError(t, os.WriteFile(goodPath, []byte("nonRootPodSecurity: true\nnetworkPolicyEgressDeny: true\nreadOnlyRootFS: true\nwakeAuthTokenConfigured: true\ndlpResponseScrubbing: true\nmaxEnvironmentTTLHours: 24\nsovereignRegionPinned: true\n"), 0o600))
 
