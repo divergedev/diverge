@@ -409,10 +409,14 @@ spec:
                   headerValue:
                     type: string
                   mode:
+                    description: |-
+                      Mode selects how traffic is routed to preview workloads.
+                      Use "none" for background or queue workers to disable HTTP/gRPC route creation.
                     enum:
                     - header
                     - namespace
                     - subdomain
+                    - none
                     type: string
                   provider:
                     default: gateway

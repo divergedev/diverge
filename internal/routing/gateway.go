@@ -96,6 +96,9 @@ var managedRouteAnnotationKeys = []string{
 // Supports both HTTPRoute (default) and GRPCRoute (when protocol=grpc).
 // Also creates GAMMA mesh routes (parentRef=Service) for east-west traffic.
 func (r *GatewayRouter) Reconcile(ctx context.Context, env *v1alpha1.Environment) error {
+	if env != nil && strings.EqualFold(strings.TrimSpace(env.Spec.Routing.Mode), "none") {
+		return nil
+	}
 	scoped, err := r.routerForEnv(ctx, env)
 	if err != nil {
 		return fmt.Errorf("failed to resolve target cluster for gateway routing: %w", err)

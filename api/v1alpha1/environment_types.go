@@ -174,8 +174,10 @@ func DefaultEnvVarForProtocol(protocol string) string {
 
 // EnvironmentRouting defines the routing configuration
 type EnvironmentRouting struct {
-	// +kubebuilder:validation:Enum=header;namespace;subdomain
-	Mode string `json:"mode,omitempty"` // header, namespace, subdomain
+	// Mode selects how traffic is routed to preview workloads.
+	// Use "none" for background or queue workers to disable HTTP/gRPC route creation.
+	// +kubebuilder:validation:Enum=header;namespace;subdomain;none
+	Mode string `json:"mode,omitempty"` // header, namespace, subdomain, none
 	// +kubebuilder:validation:Enum=istio;gateway
 	// +kubebuilder:default=gateway
 	Provider    string `json:"provider,omitempty"`
