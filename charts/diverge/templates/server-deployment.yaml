@@ -175,6 +175,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.server.tunnelProxy.wakeAuthTokenSecretRef.name }}
                   key: {{ .Values.server.tunnelProxy.wakeAuthTokenSecretRef.key | default "token" }}
+            {{- else if and .Values.server.wake .Values.server.wake.authTokenSecretRef .Values.server.wake.authTokenSecretRef.name }}
+            - name: DIVERGE_WAKE_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.wake.authTokenSecretRef.name }}
+                  key: {{ .Values.server.wake.authTokenSecretRef.key | default "token" | quote }}
             {{- end }}
             {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.authTokenResolverOnly }}
             - name: DIVERGE_TUNNEL_PROXY_TOKEN_RESOLVER_ONLY

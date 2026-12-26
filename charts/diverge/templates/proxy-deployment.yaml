@@ -1,4 +1,12 @@
 {{- if .Values.proxy.enabled }}
+{{- if and .Values.proxy.wake .Values.proxy.wake.enabled }}
+{{- if not (and .Values.proxy.wake.authTokenSecretRef .Values.proxy.wake.authTokenSecretRef.name) }}
+{{- fail "proxy.wake.enabled requires proxy.wake.authTokenSecretRef.name" }}
+{{- end }}
+{{- if and (not .Values.proxy.wake.url) (not (and .Values.server.enabled .Values.server.tunnelProxy .Values.server.tunnelProxy.service .Values.server.tunnelProxy.service.enabled)) }}
+{{- fail "proxy.wake.enabled without proxy.wake.url requires server.enabled=true and server.tunnelProxy.service.enabled=true" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,7 +42,25 @@ spec:
             - --upstream={{ .Values.proxy.upstream }}
             - --header-key={{ .Values.proxy.headerKey }}
             - --namespace={{ .Release.Namespace }}
+            {{- if and .Values.proxy.wake .Values.proxy.wake.enabled }}
+            {{- if .Values.proxy.wake.url }}
+            - --wake-url={{ .Values.proxy.wake.url }}
+            {{- else }}
+            {{- $tpPort := 8081 }}
+            {{- if and .Values.server.tunnelProxy .Values.server.tunnelProxy.service .Values.server.tunnelProxy.service.port }}
+            {{- $tpPort = .Values.server.tunnelProxy.service.port }}
+            {{- end }}
+            - --wake-url=http://{{ include "diverge.fullname" . }}-tunnel-proxy.{{ .Release.Namespace }}.svc.cluster.local:{{ $tpPort }}
+            {{- end }}
+            {{- end }}
           env:
+            {{- if and .Values.proxy.wake .Values.proxy.wake.enabled }}
+            - name: DIVERGE_WAKE_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.wake.authTokenSecretRef.name }}
+                  key: {{ .Values.proxy.wake.authTokenSecretRef.key | default "token" | quote }}
+            {{- end }}
             {{- if .Values.observability.otel.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.observability.otel.endpoint | quote }}

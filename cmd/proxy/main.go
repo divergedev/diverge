@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -56,6 +57,7 @@ func main() {
 		kubeconfig          string
 		namespace           string
 		hideEnvironmentList bool
+		wakeURL             string
 	)
 
 	flag.IntVar(&port, "port", 8090, "Port to listen on")
@@ -65,9 +67,21 @@ func main() {
 	flag.StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig")
 	flag.StringVar(&namespace, "namespace", "default", "Kubernetes namespace")
 	flag.BoolVar(&hideEnvironmentList, "hide-environment-list", false, "Hide active environments list on 404 page")
+	flag.StringVar(&wakeURL, "wake-url", "", "Optional diverge-server internal wake endpoint base URL (or DIVERGE_WAKE_URL)")
 	flag.Parse()
 
+	if strings.TrimSpace(wakeURL) == "" {
+		wakeURL = strings.TrimSpace(os.Getenv("DIVERGE_WAKE_URL"))
+	}
+	wakeToken := strings.TrimSpace(os.Getenv("DIVERGE_WAKE_AUTH_TOKEN"))
+
 	if err := validateProxyFlags(previewDomain, upstream); err != nil {
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+
+	wakeTrigger, err := buildWakeTrigger(wakeURL, wakeToken)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
@@ -78,6 +92,7 @@ func main() {
 		PreviewDomain:       previewDomain,
 		Port:                port,
 		HideEnvironmentList: hideEnvironmentList,
+		WakeTrigger:         wakeTrigger,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -146,4 +161,14 @@ func validateProxyFlags(previewDomain, upstream string) error {
 		return fmt.Errorf("--preview-domain and --upstream are required")
 	}
 	return nil
+}
+
+func buildWakeTrigger(wakeURL, wakeToken string) (proxy.WakeTrigger, error) {
+	if strings.TrimSpace(wakeURL) == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(wakeToken) == "" {
+		return nil, fmt.Errorf("DIVERGE_WAKE_AUTH_TOKEN is required when --wake-url is configured")
+	}
+	return proxy.NewHTTPWakeTrigger(wakeURL, wakeToken, nil)
 }

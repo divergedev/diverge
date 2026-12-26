@@ -262,6 +262,20 @@
         "previewDomain": { "type": "string" },
         "upstream": { "type": "string" },
         "headerKey": { "type": "string" },
+        "wake": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "type": "string" },
+            "authTokenSecretRef": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            }
+          }
+        },
         "resources": { "type": "object" },
         "service": { "type": "object" }
       }
@@ -421,6 +435,18 @@
               }
             }
           }
+        },
+        "wake": {
+          "type": "object",
+          "properties": {
+            "authTokenSecretRef": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            }
+          }
         }
       }
     },
@@ -502,5 +528,49 @@
       }
     }
   },
-  "required": ["replicaCount", "image", "routingProvider", "deploy", "database"]
+  "required": ["replicaCount", "image", "routingProvider", "deploy", "database"],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "proxy": {
+            "properties": {
+              "enabled": { "const": true },
+              "wake": {
+                "properties": {
+                  "enabled": { "const": true },
+                  "url": { "maxLength": 0 }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["enabled", "wake"]
+          }
+        },
+        "required": ["proxy"]
+      },
+      "then": {
+        "properties": {
+          "server": {
+            "properties": {
+              "enabled": { "const": true },
+              "tunnelProxy": {
+                "properties": {
+                  "service": {
+                    "properties": {
+                      "enabled": { "const": true }
+                    },
+                    "required": ["enabled"]
+                  }
+                },
+                "required": ["service"]
+              }
+            },
+            "required": ["enabled", "tunnelProxy"]
+          }
+        },
+        "required": ["server"]
+      }
+    }
+  ]
 }

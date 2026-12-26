@@ -50,3 +50,18 @@ func TestValidateProxyFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildWakeTrigger(t *testing.T) {
+	tr, err := buildWakeTrigger("", "")
+	assert.NoError(t, err)
+	assert.Nil(t, tr)
+
+	tr, err = buildWakeTrigger("http://diverge-tunnel-proxy:8081", "")
+	assert.Error(t, err)
+	assert.Nil(t, tr)
+	assert.Contains(t, err.Error(), "DIVERGE_WAKE_AUTH_TOKEN")
+
+	tr, err = buildWakeTrigger("http://diverge-tunnel-proxy:8081", "secret-token")
+	assert.NoError(t, err)
+	assert.NotNil(t, tr)
+}

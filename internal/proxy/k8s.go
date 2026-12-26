@@ -3,10 +3,13 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
+	"github.com/divergedev/diverge/internal/metrics"
+	"github.com/divergedev/diverge/internal/previewgroup"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -99,20 +102,14 @@ func NewK8sEnvironmentLister(ctx context.Context, kubeconfig, namespace string, 
 		AddFunc: func(obj interface{}) {
 			if env, ok := obj.(*v1alpha1.Environment); ok {
 				lister.mu.Lock()
-				lister.envCache[env.Name] = EnvironmentInfo{
-					Name:  env.Name,
-					Phase: string(env.Status.Phase),
-				}
+				lister.envCache[env.Name] = environmentInfoFromCRD(env)
 				lister.mu.Unlock()
 			}
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if env, ok := newObj.(*v1alpha1.Environment); ok {
 				lister.mu.Lock()
-				lister.envCache[env.Name] = EnvironmentInfo{
-					Name:  env.Name,
-					Phase: string(env.Status.Phase),
-				}
+				lister.envCache[env.Name] = environmentInfoFromCRD(env)
 				lister.mu.Unlock()
 			}
 		},
@@ -213,10 +210,7 @@ func (l *K8sEnvironmentLister) getFallback(ctx context.Context, name string) (*E
 		return nil, err
 	}
 
-	info := EnvironmentInfo{
-		Name:  env.Name,
-		Phase: string(env.Status.Phase),
-	}
+	info := environmentInfoFromCRD(&env)
 
 	l.ttlMu.Lock()
 	l.ttlCache[name] = &ttlEntry{
@@ -238,11 +232,8 @@ func (l *K8sEnvironmentLister) ListEnvironments(ctx context.Context) ([]Environm
 			return nil, err
 		}
 		var envs []EnvironmentInfo
-		for _, env := range envList.Items {
-			envs = append(envs, EnvironmentInfo{
-				Name:  env.Name,
-				Phase: string(env.Status.Phase),
-			})
+		for i := range envList.Items {
+			envs = append(envs, environmentInfoFromCRD(&envList.Items[i]))
 		}
 		return envs, nil
 	}
@@ -258,4 +249,14 @@ func (l *K8sEnvironmentLister) ListEnvironments(ctx context.Context) ([]Environm
 		envs = append(envs, env)
 	}
 	return envs, nil
+}
+
+func environmentInfoFromCRD(env *v1alpha1.Environment) EnvironmentInfo {
+	return EnvironmentInfo{
+		Name:                 env.Name,
+		Namespace:            env.Namespace,
+		Phase:                string(env.Status.Phase),
+		Hibernated:           env.Annotations[metrics.AnnotationHibernated] == "true" || env.Status.HibernatedAt != nil,
+		AttachedPreviewGroup: strings.TrimSpace(env.Annotations[previewgroup.AnnotationAttachedPreviewGroup]) != "",
+	}
 }
