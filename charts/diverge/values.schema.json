@@ -384,6 +384,14 @@
                 "key": { "type": "string" }
               }
             },
+            "wakeAuthTokenSecretRef": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            },
+            "enableGammaTunnels": { "type": "boolean" },
             "service": {
               "type": "object",
               "properties": {
