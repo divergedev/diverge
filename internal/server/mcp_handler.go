@@ -12,9 +12,11 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
@@ -33,6 +35,7 @@ import (
 	"github.com/divergedev/diverge/internal/dlp"
 	"github.com/divergedev/diverge/internal/previewgroup"
 	"github.com/divergedev/diverge/internal/server/auth"
+	"github.com/divergedev/diverge/pkg/verification"
 )
 
 const (
@@ -73,12 +76,16 @@ var allowedVerificationProbes = map[string]bool{
 }
 
 var forbiddenVerificationArgs = map[string]bool{
-	"command": true,
-	"cmd":     true,
-	"shell":   true,
-	"script":  true,
-	"exec":    true,
-	"args":    true,
+	"command":    true,
+	"cmd":        true,
+	"shell":      true,
+	"script":     true,
+	"exec":       true,
+	"args":       true,
+	"url":        true,
+	"target_url": true,
+	"endpoint":   true,
+	"host":       true,
 }
 
 // MCPHandlerConfig configures the Streamable HTTP MCP handler at /mcp.
@@ -391,14 +398,39 @@ func curatedMCPTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "diverge_run_verification",
-			Description: "Trigger an allowlisted verification probe (hook-retry, http-probe, heisensim, or playwright-e2e). Arbitrary shell/command execution is forbidden.",
+			Description: "Trigger an allowlisted verification probe (hook-retry, http-probe, heisensim, or playwright-e2e). Arbitrary shell execution and arbitrary target URLs are forbidden.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"probe_type": map[string]any{"type": "string", "enum": []string{"hook-retry", "http-probe", "heisensim", "playwright-e2e"}},
-					"name":       map[string]any{"type": "string", "description": "Environment name."},
-					"namespace":  map[string]any{"type": "string", "default": "default", "description": "Kubernetes namespace."},
-					"hook_type":  map[string]any{"type": "string", "enum": []string{"migration", "postdeploy"}, "description": "Required when probe_type is hook-retry."},
+					"probe_type":       map[string]any{"type": "string", "enum": []string{"hook-retry", "http-probe", "heisensim", "playwright-e2e"}},
+					"name":             map[string]any{"type": "string", "description": "Environment name."},
+					"namespace":        map[string]any{"type": "string", "default": "default", "description": "Kubernetes namespace."},
+					"hook_type":        map[string]any{"type": "string", "enum": []string{"migration", "postdeploy"}, "description": "Required when probe_type is hook-retry."},
+					"path":             map[string]any{"type": "string", "default": "/", "description": "Relative HTTP path starting with / when probe_type is http-probe."},
+					"requests":         map[string]any{"type": "integer", "default": 1, "minimum": 1, "maximum": verification.MaxHTTPProbeRequests, "description": "Bounded request count for http-probe."},
+					"heisensim_config": map[string]any{"type": "string", "description": "TOML heisensim SLO config required when probe_type is heisensim."},
+					"metrics": map[string]any{
+						"type":        "object",
+						"description": "Observed metrics for heisensim evaluation when samples is omitted.",
+						"properties": map[string]any{
+							"availability_pct":   map[string]any{"type": "number"},
+							"p99_ms":             map[string]any{"type": "integer"},
+							"consecutive_errors": map[string]any{"type": "integer"},
+						},
+					},
+					"samples": map[string]any{
+						"type":        "array",
+						"description": "Observed probe samples for heisensim evaluation.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"success":     map[string]any{"type": "boolean"},
+								"status_code": map[string]any{"type": "integer"},
+								"latency_ms":  map[string]any{"type": "integer"},
+								"error":       map[string]any{"type": "string"},
+							},
+						},
+					},
 				},
 				"required": []string{"probe_type", "name"},
 			},
@@ -942,10 +974,24 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 	}
 
 	var args struct {
-		ProbeType string `json:"probe_type"`
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
-		HookType  string `json:"hook_type"`
+		ProbeType       string `json:"probe_type"`
+		Name            string `json:"name"`
+		Namespace       string `json:"namespace"`
+		HookType        string `json:"hook_type"`
+		Path            string `json:"path"`
+		Requests        int    `json:"requests"`
+		HeisensimConfig string `json:"heisensim_config"`
+		Metrics         *struct {
+			AvailabilityPct   float64 `json:"availability_pct"`
+			P99Ms             int64   `json:"p99_ms"`
+			ConsecutiveErrors int     `json:"consecutive_errors"`
+		} `json:"metrics"`
+		Samples []struct {
+			Success    bool   `json:"success"`
+			StatusCode int    `json:"status_code"`
+			LatencyMs  int64  `json:"latency_ms"`
+			Error      string `json:"error"`
+		} `json:"samples"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return mcpErrorJSON("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
@@ -973,7 +1019,8 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 		return mcpErrorJSON("invalid_namespace", err.Error())
 	}
 
-	if probeType != "hook-retry" {
+	switch probeType {
+	case "playwright-e2e":
 		return mcpSuccessOrErrorJSON(true, map[string]any{
 			"error":     "probe_runner_unimplemented",
 			"probeType": probeType,
@@ -982,6 +1029,27 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 			"status":    "unimplemented",
 			"message":   fmt.Sprintf("probe runner %q is allowlisted but not yet enabled on this server", probeType),
 		})
+	case "http-probe":
+		return h.runMCPHTTPProbe(ctx, name, namespace, args.Path, args.Requests)
+	case "heisensim":
+		var samples []verification.ProbeSample
+		for _, s := range args.Samples {
+			samples = append(samples, verification.ProbeSample{
+				Success:    s.Success,
+				StatusCode: s.StatusCode,
+				LatencyMs:  s.LatencyMs,
+				Error:      s.Error,
+			})
+		}
+		var obs *mcpHeisensimMetrics
+		if args.Metrics != nil {
+			obs = &mcpHeisensimMetrics{
+				AvailabilityPct:   args.Metrics.AvailabilityPct,
+				P99Ms:             args.Metrics.P99Ms,
+				ConsecutiveErrors: args.Metrics.ConsecutiveErrors,
+			}
+		}
+		return h.runMCPHeisensimProbe(ctx, name, namespace, args.HeisensimConfig, samples, obs)
 	}
 
 	if h.envSvc == nil {
@@ -1007,6 +1075,156 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 		"hookType":  hookType,
 		"status":    "triggered",
 	}, "job", resp.Msg.GetJob())
+}
+
+func (h *MCPHandler) runMCPHTTPProbe(ctx context.Context, name, namespace, rawPath string, requests int) mcpToolResult {
+	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "get", namespace, "environments"); err != nil {
+		return mcpErrorJSON("permission_denied", err.Error())
+	}
+	if h.envSvc == nil {
+		return mcpErrorJSON("unavailable", "environment service is not configured")
+	}
+	probePath, err := validateMCPProbePath(rawPath)
+	if err != nil {
+		return mcpErrorJSON("invalid_path", err.Error())
+	}
+
+	envResp, err := h.envSvc.GetEnvironment(ctx, connect.NewRequest(&pb.GetEnvironmentRequest{
+		Name:      name,
+		Namespace: namespace,
+	}))
+	if err != nil {
+		return mcpErrorJSON("not_found", err.Error())
+	}
+	baseRaw := strings.TrimSpace(envResp.Msg.GetEnvironment().GetStatus().GetUrl())
+	if baseRaw == "" {
+		return mcpErrorJSON("preview_url_unavailable", fmt.Sprintf("environment %s/%s does not have a ready preview URL", namespace, name))
+	}
+	baseURL, err := url.Parse(baseRaw)
+	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" || baseURL.User != nil {
+		return mcpErrorJSON("invalid_preview_url", "environment preview URL must be a valid http(s) URL without userinfo")
+	}
+	targetURL := baseURL.ResolveReference(&url.URL{Path: probePath}).String()
+
+	proof, err := verification.RunHTTPProbe(ctx, verification.HTTPProbeConfig{
+		URL:      targetURL,
+		Requests: requests,
+	})
+	if err != nil {
+		return mcpErrorJSON("probe_failed", err.Error())
+	}
+	return mcpSuccessOrErrorJSON(false, map[string]any{
+		"probeType":         string(proof.ProbeKind),
+		"name":              name,
+		"namespace":         namespace,
+		"passed":            proof.Passed,
+		"totalRequests":     proof.TotalRequests,
+		"successCount":      proof.SuccessCount,
+		"failureCount":      proof.FailureCount,
+		"availabilityPct":   proof.AvailabilityPct,
+		"p99Ms":             proof.P99Ms,
+		"consecutiveErrors": proof.ConsecutiveErrors,
+		"failureSummary":    proof.FailureSummary,
+	})
+}
+
+type mcpHeisensimMetrics struct {
+	AvailabilityPct   float64
+	P99Ms             int64
+	ConsecutiveErrors int
+}
+
+func (h *MCPHandler) runMCPHeisensimProbe(ctx context.Context, name, namespace, rawConfig string, samples []verification.ProbeSample, obs *mcpHeisensimMetrics) mcpToolResult {
+	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "get", namespace, "environments"); err != nil {
+		return mcpErrorJSON("permission_denied", err.Error())
+	}
+	if strings.TrimSpace(rawConfig) == "" {
+		return mcpErrorJSON("invalid_config", "heisensim_config is required for heisensim probes")
+	}
+	slo, err := verification.ParseHeisensimConfig([]byte(rawConfig))
+	if err != nil {
+		return mcpErrorJSON("invalid_config", err.Error())
+	}
+
+	if len(samples) == 0 && obs != nil {
+		if obs.AvailabilityPct < 0 || obs.AvailabilityPct > 100 || obs.P99Ms < 0 || obs.ConsecutiveErrors < 0 {
+			return mcpErrorJSON("invalid_metrics", "metrics must have availability_pct in [0,100], p99_ms >= 0, and consecutive_errors >= 0")
+		}
+		proof := verification.VerificationProof{
+			ProbeKind:         verification.ProbeKindHeisensim,
+			ConfigSHA256:      slo.ConfigSHA256,
+			AvailabilityPct:   obs.AvailabilityPct,
+			P99Ms:             obs.P99Ms,
+			ConsecutiveErrors: obs.ConsecutiveErrors,
+		}
+		var reasons []string
+		if slo.MinAvailabilityPct > 0 && obs.AvailabilityPct < slo.MinAvailabilityPct {
+			reasons = append(reasons, fmt.Sprintf("availability %.2f%% below minimum %.2f%%", obs.AvailabilityPct, slo.MinAvailabilityPct))
+		}
+		if slo.MaxP99Ms > 0 && obs.P99Ms > slo.MaxP99Ms {
+			reasons = append(reasons, fmt.Sprintf("p99 latency %dms exceeds maximum %dms", obs.P99Ms, slo.MaxP99Ms))
+		}
+		if obs.ConsecutiveErrors > slo.MaxConsecutiveErrors {
+			reasons = append(reasons, fmt.Sprintf("consecutive errors %d exceeds maximum %d", obs.ConsecutiveErrors, slo.MaxConsecutiveErrors))
+		}
+		if len(reasons) == 0 {
+			proof.Passed = true
+		} else {
+			summary := dlp.RedactText(strings.Join(reasons, "; "))
+			if len(summary) > verification.MaxFailureSummaryBytes {
+				cut := verification.MaxFailureSummaryBytes
+				for cut > 0 && !utf8.RuneStart(summary[cut]) {
+					cut--
+				}
+				summary = summary[:cut]
+			}
+			proof.FailureSummary = summary
+		}
+		return mcpSuccessOrErrorJSON(false, map[string]any{
+			"probeType":         string(proof.ProbeKind),
+			"name":              name,
+			"namespace":         namespace,
+			"passed":            proof.Passed,
+			"configSha256":      proof.ConfigSHA256,
+			"availabilityPct":   proof.AvailabilityPct,
+			"p99Ms":             proof.P99Ms,
+			"consecutiveErrors": proof.ConsecutiveErrors,
+			"failureSummary":    proof.FailureSummary,
+		})
+	}
+
+	proof := verification.EvaluateHeisensimSLO(slo, samples)
+	return mcpSuccessOrErrorJSON(false, map[string]any{
+		"probeType":         string(proof.ProbeKind),
+		"name":              name,
+		"namespace":         namespace,
+		"passed":            proof.Passed,
+		"configSha256":      proof.ConfigSHA256,
+		"totalRequests":     proof.TotalRequests,
+		"successCount":      proof.SuccessCount,
+		"failureCount":      proof.FailureCount,
+		"availabilityPct":   proof.AvailabilityPct,
+		"p99Ms":             proof.P99Ms,
+		"consecutiveErrors": proof.ConsecutiveErrors,
+		"failureSummary":    proof.FailureSummary,
+	})
+}
+
+func validateMCPProbePath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "", fmt.Errorf("path must start with a single '/'")
+	}
+	if strings.Contains(p, "://") || strings.Contains(p, "@") || strings.Contains(p, "..") || strings.Contains(p, "\\") {
+		return "", fmt.Errorf("path must not contain scheme, userinfo, backslashes, or traversal segments")
+	}
+	if strings.IndexFunc(p, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
+		return "", fmt.Errorf("path must not contain whitespace or control characters")
+	}
+	return p, nil
 }
 
 func (h *MCPHandler) toolListTunnels(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {

@@ -486,17 +486,15 @@ func TestMCPHandler_GetPreviewStatusAndVerification(t *testing.T) {
 	assert.True(t, resCmd.IsError)
 	assert.Equal(t, "disallowed_argument", bodyCmd["error"])
 
-	// Allowlisted unimplemented probes return clear structured error.
-	for _, probe := range []string{"http-probe", "heisensim", "playwright-e2e"} {
-		resUnimpl, bodyUnimpl := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
-			"probe_type": probe,
-			"name":       "demo",
-			"namespace":  "default",
-		})
-		assert.True(t, resUnimpl.IsError)
-		assert.Equal(t, "probe_runner_unimplemented", bodyUnimpl["error"])
-		assert.Equal(t, probe, bodyUnimpl["probeType"])
-	}
+	// Allowlisted unimplemented probe (playwright-e2e) returns clear structured error.
+	resUnimpl, bodyUnimpl := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "playwright-e2e",
+		"name":       "demo",
+		"namespace":  "default",
+	})
+	assert.True(t, resUnimpl.IsError)
+	assert.Equal(t, "probe_runner_unimplemented", bodyUnimpl["error"])
+	assert.Equal(t, "playwright-e2e", bodyUnimpl["probeType"])
 
 	// hook-retry succeeds against failed hook job.
 	resRetry, bodyRetry := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
@@ -507,6 +505,119 @@ func TestMCPHandler_GetPreviewStatusAndVerification(t *testing.T) {
 	})
 	require.False(t, resRetry.IsError, "unexpected error: %v", bodyRetry)
 	assert.Equal(t, "triggered", bodyRetry["status"])
+}
+
+func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
+	alice := &auth.UserInfo{Username: "alice"}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("boom"))
+	}))
+	defer ts.Close()
+
+	envReady := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Status:     v1alpha1.EnvironmentStatus{Phase: "Ready", URL: ts.URL},
+	}
+	envNoURL := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-url", Namespace: "default"},
+		Status:     v1alpha1.EnvironmentStatus{Phase: "Pending"},
+	}
+	env := newMCPTestEnv(t, envReady, envNoURL)
+
+	// http-probe happy path against preview URL.
+	resOK, bodyOK := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "web",
+		"namespace":  "default",
+		"path":       "/healthz",
+		"requests":   2,
+	})
+	require.False(t, resOK.IsError, "unexpected error: %v", bodyOK)
+	assert.Equal(t, true, bodyOK["passed"])
+	assert.Equal(t, float64(2), bodyOK["totalRequests"])
+
+	// http-probe SSRF / forbidden url arg and traversal paths rejected.
+	resURL, bodyURL := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "web",
+		"namespace":  "default",
+		"url":        "http://169.254.169.254/latest/meta-data",
+	})
+	assert.True(t, resURL.IsError)
+	assert.Equal(t, "disallowed_argument", bodyURL["error"])
+
+	for _, badPath := range []string{"//evil.example/foo", "/../secret", "http://evil.example"} {
+		resBad, bodyBad := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+			"probe_type": "http-probe",
+			"name":       "web",
+			"namespace":  "default",
+			"path":       badPath,
+		})
+		assert.True(t, resBad.IsError, "expected rejection for path %q", badPath)
+		assert.Equal(t, "invalid_path", bodyBad["error"])
+	}
+
+	// http-probe fails closed when Environment has no preview URL.
+	resNoURL, bodyNoURL := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "no-url",
+		"namespace":  "default",
+	})
+	assert.True(t, resNoURL.IsError)
+	assert.Equal(t, "preview_url_unavailable", bodyNoURL["error"])
+
+	// http-probe RBAC denial rejected before probing.
+	denyEnv := newMCPTestEnv(t, envReady)
+	denyEnv.handler.allowedCRDVerbs = CRDVerbPolicy{
+		"get": false,
+	}
+	resDeny, bodyDeny := callMCPTool(t, denyEnv.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "web",
+		"namespace":  "default",
+		"path":       "/healthz",
+	})
+	assert.True(t, resDeny.IsError)
+	assert.Equal(t, "permission_denied", bodyDeny["error"])
+
+	// heisensim pass via observed metrics.
+	sloCfg := "min_availability_pct = 99.0\nmax_p99_ms = 250\nmax_consecutive_errors = 0\n"
+	resSimPass, bodySimPass := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type":       "heisensim",
+		"name":             "web",
+		"namespace":        "default",
+		"heisensim_config": sloCfg,
+		"metrics": map[string]any{
+			"availability_pct":   99.5,
+			"p99_ms":             120,
+			"consecutive_errors": 0,
+		},
+	})
+	require.False(t, resSimPass.IsError, "unexpected error: %v", bodySimPass)
+	assert.Equal(t, true, bodySimPass["passed"])
+
+	// heisensim SLO breach with DLP redaction in sample error.
+	secretToken := "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+	resSimFail, bodySimFail := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type":       "heisensim",
+		"name":             "web",
+		"namespace":        "default",
+		"heisensim_config": sloCfg,
+		"samples": []map[string]any{
+			{"success": false, "status_code": 500, "latency_ms": 400, "error": "token=" + secretToken},
+		},
+	})
+	require.False(t, resSimFail.IsError, "unexpected error: %v", bodySimFail)
+	assert.Equal(t, false, bodySimFail["passed"])
+	summary, _ := bodySimFail["failureSummary"].(string)
+	assert.NotContains(t, summary, secretToken)
+	assert.NotEmpty(t, summary)
 }
 
 type stubLogEnvService struct {
