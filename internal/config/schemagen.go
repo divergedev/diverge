@@ -135,7 +135,7 @@ var fieldConstraints = map[string]fieldConstraint{
 		description: "Secret data key holding the kubeconfig (defaults to 'kubeconfig', falling back to 'value').",
 	},
 	"diverge.v1alpha1.ConfigRoutingSettings.mode": {
-		enum: []string{"header", "namespace", "subdomain"},
+		enum: []string{"header", "namespace", "subdomain", "none"},
 	},
 	"diverge.v1alpha1.ConfigBannerSettings.position": {
 		enum: []string{"top", "bottom"},
