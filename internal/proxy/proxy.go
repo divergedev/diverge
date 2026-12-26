@@ -4,12 +4,15 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 )
@@ -43,6 +46,14 @@ type Config struct {
 	HideEnvironmentList bool
 	// DisableToolbar disables automatic injection of the floating DevToolbar into HTML responses
 	DisableToolbar bool
+	// WakeTrigger optionally wakes hibernated environments on GET/HEAD preview requests.
+	WakeTrigger WakeTrigger
+}
+
+type wakeCall struct {
+	done chan struct{}
+	res  WakeResult
+	err  error
 }
 
 // Server is the Magic URL reverse proxy server
@@ -51,6 +62,11 @@ type Server struct {
 	envLister EnvironmentLister
 	proxy     *httputil.ReverseProxy
 	readiness ReadinessChecker
+
+	wakeMu       sync.Mutex
+	wakeInFlight map[string]*wakeCall
+	wakeCooldown map[string]time.Time
+	wakeNowFn    func() time.Time
 }
 
 // EnvironmentLister resolves environment names from the K8s API
@@ -68,11 +84,14 @@ type ReadinessChecker interface {
 // EnvironmentInfo holds metadata about a resolved preview environment,
 // including its deployment phase and upstream target URL.
 type EnvironmentInfo struct {
-	Name      string `json:"name"`
-	Phase     string `json:"phase"`
-	URL       string `json:"url,omitempty"`
-	BaseURL   string `json:"baseURL,omitempty"`
-	HeaderKey string `json:"headerKey,omitempty"`
+	Name                 string `json:"name"`
+	Namespace            string `json:"namespace,omitempty"`
+	Phase                string `json:"phase"`
+	URL                  string `json:"url,omitempty"`
+	BaseURL              string `json:"baseURL,omitempty"`
+	HeaderKey            string `json:"headerKey,omitempty"`
+	Hibernated           bool   `json:"hibernated,omitempty"`
+	AttachedPreviewGroup bool   `json:"attachedPreviewGroup,omitempty"`
 }
 
 // NewServer creates a new reverse proxy Server. It parses the BaseURL from cfg,
@@ -86,8 +105,11 @@ func NewServer(cfg Config, lister EnvironmentLister) (*Server, error) {
 	}
 
 	s := &Server{
-		config:    cfg,
-		envLister: lister,
+		config:       cfg,
+		envLister:    lister,
+		wakeInFlight: make(map[string]*wakeCall),
+		wakeCooldown: make(map[string]time.Time),
+		wakeNowFn:    func() time.Time { return time.Now().UTC() },
 	}
 	if s.config.HeaderKey == "" {
 		s.config.HeaderKey = "x-diverge-env"
@@ -146,6 +168,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if host != s.config.PreviewDomain && !strings.HasSuffix(host, "."+s.config.PreviewDomain) {
 		http.Error(w, "Invalid domain", http.StatusBadRequest)
+		return
+	}
+
+	if r.URL.Path == "/-/api/wake-status" {
+		s.serveWakeStatus(w, r, host)
 		return
 	}
 
@@ -219,6 +246,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if envInfo.Hibernated {
+		s.handleHibernated(w, r, envInfo)
+		return
+	}
+
 	switch envInfo.Phase {
 	case string(v1alpha1.PhaseDeploying), string(v1alpha1.PhasePending), string(v1alpha1.PhaseMigrating):
 		renderLoading(w, envInfo)
@@ -236,6 +268,216 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		renderError(w, envInfo, "Unknown phase: "+envInfo.Phase)
 		return
 	}
+}
+
+const proxyWakeCooldown = 5 * time.Second
+
+func (s *Server) wakeNow() time.Time {
+	if s.wakeNowFn != nil {
+		return s.wakeNowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) wakeKey(namespace, name string) string {
+	return namespace + "/" + name
+}
+
+func (s *Server) isWakeInProgress(namespace, name string) bool {
+	key := s.wakeKey(namespace, name)
+	now := s.wakeNow()
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if _, ok := s.wakeInFlight[key]; ok {
+		return true
+	}
+	if ts, ok := s.wakeCooldown[key]; ok && now.Sub(ts) < proxyWakeCooldown {
+		return true
+	}
+	return false
+}
+
+func (s *Server) triggerWake(ctx context.Context, namespace, name string) (WakeResult, error) {
+	key := s.wakeKey(namespace, name)
+	now := s.wakeNow()
+
+	s.wakeMu.Lock()
+	if s.wakeInFlight == nil {
+		s.wakeInFlight = make(map[string]*wakeCall)
+	}
+	if s.wakeCooldown == nil {
+		s.wakeCooldown = make(map[string]time.Time)
+	}
+	if ts, ok := s.wakeCooldown[key]; ok && now.Sub(ts) < proxyWakeCooldown {
+		s.wakeMu.Unlock()
+		return WakeResult{Status: "waking", Deduplicated: true}, nil
+	}
+	if existing, ok := s.wakeInFlight[key]; ok {
+		s.wakeMu.Unlock()
+		select {
+		case <-existing.done:
+			return WakeResult{Status: existing.res.Status, Deduplicated: true}, existing.err
+		case <-ctx.Done():
+			return WakeResult{}, ctx.Err()
+		}
+	}
+	call := &wakeCall{done: make(chan struct{})}
+	s.wakeInFlight[key] = call
+	s.wakeMu.Unlock()
+
+	wakeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultWakeTimeout)
+	defer cancel()
+
+	res, err := s.config.WakeTrigger.Wake(wakeCtx, namespace, name)
+	if err == nil && res.Status == "" {
+		res.Status = "waking"
+	}
+
+	s.wakeMu.Lock()
+	call.res = res
+	call.err = err
+	delete(s.wakeInFlight, key)
+	if err == nil {
+		s.wakeCooldown[key] = s.wakeNow()
+		for k, ts := range s.wakeCooldown {
+			if s.wakeNow().Sub(ts) >= proxyWakeCooldown {
+				delete(s.wakeCooldown, k)
+			}
+		}
+	}
+	close(call.done)
+	s.wakeMu.Unlock()
+
+	return res, err
+}
+
+func acceptsHTML(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}
+
+func writeProxyJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) serveWakeStatus(w http.ResponseWriter, r *http.Request, host string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeProxyJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	envName := strings.TrimSpace(r.URL.Query().Get("env"))
+	if envName == "" {
+		envName = extractEnvName(host, s.config.PreviewDomain)
+	}
+	if !isValidPreviewEnvName(envName) {
+		writeProxyJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid environment name"})
+		return
+	}
+	envInfo, err := s.envLister.GetEnvironment(r.Context(), envName)
+	if err != nil {
+		status := "unavailable"
+		writeProxyJSON(w, http.StatusOK, map[string]string{
+			"environment": envName,
+			"status":      status,
+		})
+		return
+	}
+	var state string
+	if envInfo.Hibernated {
+		if s.isWakeInProgress(envInfo.Namespace, envInfo.Name) {
+			state = "waking"
+		} else {
+			state = "hibernated"
+		}
+	} else {
+		switch envInfo.Phase {
+		case string(v1alpha1.PhaseRunning):
+			state = "awake"
+		case string(v1alpha1.PhasePending), string(v1alpha1.PhaseDeploying), string(v1alpha1.PhaseMigrating):
+			state = "waking"
+		default:
+			state = "unavailable"
+		}
+	}
+	writeProxyJSON(w, http.StatusOK, map[string]string{
+		"environment": envInfo.Name,
+		"status":      state,
+		"phase":       envInfo.Phase,
+	})
+}
+
+func (s *Server) handleHibernated(w http.ResponseWriter, r *http.Request, envInfo *EnvironmentInfo) {
+	if envInfo.AttachedPreviewGroup {
+		msg := "environment is attached to a PreviewGroup and cannot be woken standalone"
+		if acceptsHTML(r) {
+			renderStatusError(w, http.StatusConflict, envInfo, msg)
+			return
+		}
+		writeProxyJSON(w, http.StatusConflict, map[string]string{
+			"environment": envInfo.Name,
+			"status":      "conflict",
+			"error":       msg,
+		})
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Retry-After", "5")
+		writeProxyJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"environment": envInfo.Name,
+			"status":      "hibernated",
+			"error":       "environment is hibernated; send a GET request or wake via API",
+		})
+		return
+	}
+
+	if s.config.WakeTrigger == nil {
+		w.Header().Set("Retry-After", "5")
+		msg := "environment is hibernated and wake-on-HTTP is not configured"
+		if acceptsHTML(r) {
+			renderStatusError(w, http.StatusServiceUnavailable, envInfo, msg)
+			return
+		}
+		writeProxyJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"environment": envInfo.Name,
+			"status":      "hibernated",
+			"error":       msg,
+		})
+		return
+	}
+
+	res, err := s.triggerWake(r.Context(), envInfo.Namespace, envInfo.Name)
+	if err != nil {
+		w.Header().Set("Retry-After", "5")
+		msg := "failed to wake environment"
+		if acceptsHTML(r) {
+			renderStatusError(w, http.StatusServiceUnavailable, envInfo, msg)
+			return
+		}
+		writeProxyJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"environment": envInfo.Name,
+			"status":      "unavailable",
+			"error":       msg,
+		})
+		return
+	}
+
+	if acceptsHTML(r) {
+		renderWaking(w, envInfo)
+		return
+	}
+	w.Header().Set("Retry-After", "5")
+	payload := map[string]any{
+		"environment": envInfo.Name,
+		"status":      res.Status,
+	}
+	if res.Deduplicated {
+		payload["deduplicated"] = true
+	}
+	writeProxyJSON(w, http.StatusServiceUnavailable, payload)
 }
 
 func extractEnvName(host, previewDomain string) string {

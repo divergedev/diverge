@@ -2879,6 +2879,118 @@ func (x *ExtendTTLResponse) GetEnvironment() *Environment {
 	return nil
 }
 
+type WakeEnvironmentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WakeEnvironmentRequest) Reset() {
+	*x = WakeEnvironmentRequest{}
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WakeEnvironmentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WakeEnvironmentRequest) ProtoMessage() {}
+
+func (x *WakeEnvironmentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WakeEnvironmentRequest.ProtoReflect.Descriptor instead.
+func (*WakeEnvironmentRequest) Descriptor() ([]byte, []int) {
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *WakeEnvironmentRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *WakeEnvironmentRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type WakeEnvironmentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Environment   *Environment           `protobuf:"bytes,1,opt,name=environment,proto3" json:"environment,omitempty"`
+	Status        string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	Deduplicated  bool                   `protobuf:"varint,3,opt,name=deduplicated,proto3" json:"deduplicated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WakeEnvironmentResponse) Reset() {
+	*x = WakeEnvironmentResponse{}
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WakeEnvironmentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WakeEnvironmentResponse) ProtoMessage() {}
+
+func (x *WakeEnvironmentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WakeEnvironmentResponse.ProtoReflect.Descriptor instead.
+func (*WakeEnvironmentResponse) Descriptor() ([]byte, []int) {
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *WakeEnvironmentResponse) GetEnvironment() *Environment {
+	if x != nil {
+		return x.Environment
+	}
+	return nil
+}
+
+func (x *WakeEnvironmentResponse) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *WakeEnvironmentResponse) GetDeduplicated() bool {
+	if x != nil {
+		return x.Deduplicated
+	}
+	return false
+}
+
 type WatchEnvironmentsRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Namespace       string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
@@ -2890,7 +3002,7 @@ type WatchEnvironmentsRequest struct {
 
 func (x *WatchEnvironmentsRequest) Reset() {
 	*x = WatchEnvironmentsRequest{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[39]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2902,7 +3014,7 @@ func (x *WatchEnvironmentsRequest) String() string {
 func (*WatchEnvironmentsRequest) ProtoMessage() {}
 
 func (x *WatchEnvironmentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[39]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2915,7 +3027,7 @@ func (x *WatchEnvironmentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchEnvironmentsRequest.ProtoReflect.Descriptor instead.
 func (*WatchEnvironmentsRequest) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{39}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *WatchEnvironmentsRequest) GetNamespace() string {
@@ -2951,7 +3063,7 @@ type WatchEnvironmentsResponse struct {
 
 func (x *WatchEnvironmentsResponse) Reset() {
 	*x = WatchEnvironmentsResponse{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[40]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2963,7 +3075,7 @@ func (x *WatchEnvironmentsResponse) String() string {
 func (*WatchEnvironmentsResponse) ProtoMessage() {}
 
 func (x *WatchEnvironmentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[40]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2976,7 +3088,7 @@ func (x *WatchEnvironmentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchEnvironmentsResponse.ProtoReflect.Descriptor instead.
 func (*WatchEnvironmentsResponse) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{40}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *WatchEnvironmentsResponse) GetType() WatchEventType {
@@ -3027,7 +3139,7 @@ type StreamLogsRequest struct {
 
 func (x *StreamLogsRequest) Reset() {
 	*x = StreamLogsRequest{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[41]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3039,7 +3151,7 @@ func (x *StreamLogsRequest) String() string {
 func (*StreamLogsRequest) ProtoMessage() {}
 
 func (x *StreamLogsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[41]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3052,7 +3164,7 @@ func (x *StreamLogsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamLogsRequest.ProtoReflect.Descriptor instead.
 func (*StreamLogsRequest) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{41}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *StreamLogsRequest) GetNamespace() string {
@@ -3138,7 +3250,7 @@ type StreamLogsResponse struct {
 
 func (x *StreamLogsResponse) Reset() {
 	*x = StreamLogsResponse{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[42]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3150,7 +3262,7 @@ func (x *StreamLogsResponse) String() string {
 func (*StreamLogsResponse) ProtoMessage() {}
 
 func (x *StreamLogsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[42]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3163,7 +3275,7 @@ func (x *StreamLogsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamLogsResponse.ProtoReflect.Descriptor instead.
 func (*StreamLogsResponse) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{42}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *StreamLogsResponse) GetPodName() string {
@@ -3216,7 +3328,7 @@ type HookJob struct {
 
 func (x *HookJob) Reset() {
 	*x = HookJob{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[43]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3228,7 +3340,7 @@ func (x *HookJob) String() string {
 func (*HookJob) ProtoMessage() {}
 
 func (x *HookJob) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[43]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3241,7 +3353,7 @@ func (x *HookJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HookJob.ProtoReflect.Descriptor instead.
 func (*HookJob) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{43}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *HookJob) GetName() string {
@@ -3303,7 +3415,7 @@ type ListHookJobsRequest struct {
 
 func (x *ListHookJobsRequest) Reset() {
 	*x = ListHookJobsRequest{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[44]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3315,7 +3427,7 @@ func (x *ListHookJobsRequest) String() string {
 func (*ListHookJobsRequest) ProtoMessage() {}
 
 func (x *ListHookJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[44]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3328,7 +3440,7 @@ func (x *ListHookJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListHookJobsRequest.ProtoReflect.Descriptor instead.
 func (*ListHookJobsRequest) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{44}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ListHookJobsRequest) GetNamespace() string {
@@ -3354,7 +3466,7 @@ type ListHookJobsResponse struct {
 
 func (x *ListHookJobsResponse) Reset() {
 	*x = ListHookJobsResponse{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[45]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3366,7 +3478,7 @@ func (x *ListHookJobsResponse) String() string {
 func (*ListHookJobsResponse) ProtoMessage() {}
 
 func (x *ListHookJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[45]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3379,7 +3491,7 @@ func (x *ListHookJobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListHookJobsResponse.ProtoReflect.Descriptor instead.
 func (*ListHookJobsResponse) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{45}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ListHookJobsResponse) GetJobs() []*HookJob {
@@ -3400,7 +3512,7 @@ type RetryHookRequest struct {
 
 func (x *RetryHookRequest) Reset() {
 	*x = RetryHookRequest{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[46]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3412,7 +3524,7 @@ func (x *RetryHookRequest) String() string {
 func (*RetryHookRequest) ProtoMessage() {}
 
 func (x *RetryHookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[46]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3425,7 +3537,7 @@ func (x *RetryHookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetryHookRequest.ProtoReflect.Descriptor instead.
 func (*RetryHookRequest) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{46}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *RetryHookRequest) GetNamespace() string {
@@ -3458,7 +3570,7 @@ type RetryHookResponse struct {
 
 func (x *RetryHookResponse) Reset() {
 	*x = RetryHookResponse{}
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[47]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3470,7 +3582,7 @@ func (x *RetryHookResponse) String() string {
 func (*RetryHookResponse) ProtoMessage() {}
 
 func (x *RetryHookResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[47]
+	mi := &file_diverge_v1alpha1_environment_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3483,7 +3595,7 @@ func (x *RetryHookResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetryHookResponse.ProtoReflect.Descriptor instead.
 func (*RetryHookResponse) Descriptor() ([]byte, []int) {
-	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{47}
+	return file_diverge_v1alpha1_environment_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *RetryHookResponse) GetJob() *HookJob {
@@ -3774,7 +3886,14 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x126\n" +
 	"\textend_by\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\bextendBy\"T\n" +
 	"\x11ExtendTTLResponse\x12?\n" +
-	"\venvironment\x18\x01 \x01(\v2\x1d.diverge.v1alpha1.EnvironmentR\venvironment\"\x8a\x01\n" +
+	"\venvironment\x18\x01 \x01(\v2\x1d.diverge.v1alpha1.EnvironmentR\venvironment\"J\n" +
+	"\x16WakeEnvironmentRequest\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\x96\x01\n" +
+	"\x17WakeEnvironmentResponse\x12?\n" +
+	"\venvironment\x18\x01 \x01(\v2\x1d.diverge.v1alpha1.EnvironmentR\venvironment\x12\x16\n" +
+	"\x06status\x18\x02 \x01(\tR\x06status\x12\"\n" +
+	"\fdeduplicated\x18\x03 \x01(\bR\fdeduplicated\"\x8a\x01\n" +
 	"\x18WatchEnvironmentsRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12%\n" +
 	"\x0elabel_selector\x18\x02 \x01(\tR\rlabelSelector\x12)\n" +
@@ -3825,14 +3944,15 @@ const file_diverge_v1alpha1_environment_proto_rawDesc = "" +
 	"\x10environment_name\x18\x02 \x01(\tR\x0fenvironmentName\x12\x1b\n" +
 	"\thook_type\x18\x03 \x01(\tR\bhookType\"@\n" +
 	"\x11RetryHookResponse\x12+\n" +
-	"\x03job\x18\x01 \x01(\v2\x19.diverge.v1alpha1.HookJobR\x03job2\x84\b\n" +
+	"\x03job\x18\x01 \x01(\v2\x19.diverge.v1alpha1.HookJobR\x03job2\xec\b\n" +
 	"\x12EnvironmentService\x12l\n" +
 	"\x11CreateEnvironment\x12*.diverge.v1alpha1.CreateEnvironmentRequest\x1a+.diverge.v1alpha1.CreateEnvironmentResponse\x12c\n" +
 	"\x0eGetEnvironment\x12'.diverge.v1alpha1.GetEnvironmentRequest\x1a(.diverge.v1alpha1.GetEnvironmentResponse\x12i\n" +
 	"\x10ListEnvironments\x12).diverge.v1alpha1.ListEnvironmentsRequest\x1a*.diverge.v1alpha1.ListEnvironmentsResponse\x12l\n" +
 	"\x11UpdateEnvironment\x12*.diverge.v1alpha1.UpdateEnvironmentRequest\x1a+.diverge.v1alpha1.UpdateEnvironmentResponse\x12l\n" +
 	"\x11DeleteEnvironment\x12*.diverge.v1alpha1.DeleteEnvironmentRequest\x1a+.diverge.v1alpha1.DeleteEnvironmentResponse\x12T\n" +
-	"\tExtendTTL\x12\".diverge.v1alpha1.ExtendTTLRequest\x1a#.diverge.v1alpha1.ExtendTTLResponse\x12n\n" +
+	"\tExtendTTL\x12\".diverge.v1alpha1.ExtendTTLRequest\x1a#.diverge.v1alpha1.ExtendTTLResponse\x12f\n" +
+	"\x0fWakeEnvironment\x12(.diverge.v1alpha1.WakeEnvironmentRequest\x1a).diverge.v1alpha1.WakeEnvironmentResponse\x12n\n" +
 	"\x11WatchEnvironments\x12*.diverge.v1alpha1.WatchEnvironmentsRequest\x1a+.diverge.v1alpha1.WatchEnvironmentsResponse0\x01\x12Y\n" +
 	"\n" +
 	"StreamLogs\x12#.diverge.v1alpha1.StreamLogsRequest\x1a$.diverge.v1alpha1.StreamLogsResponse0\x01\x12]\n" +
@@ -3851,7 +3971,7 @@ func file_diverge_v1alpha1_environment_proto_rawDescGZIP() []byte {
 	return file_diverge_v1alpha1_environment_proto_rawDescData
 }
 
-var file_diverge_v1alpha1_environment_proto_msgTypes = make([]protoimpl.MessageInfo, 55)
+var file_diverge_v1alpha1_environment_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
 var file_diverge_v1alpha1_environment_proto_goTypes = []any{
 	(*SecretRef)(nil),                 // 0: diverge.v1alpha1.SecretRef
 	(*ClusterTargetRef)(nil),          // 1: diverge.v1alpha1.ClusterTargetRef
@@ -3892,47 +4012,49 @@ var file_diverge_v1alpha1_environment_proto_goTypes = []any{
 	(*DeleteEnvironmentResponse)(nil), // 36: diverge.v1alpha1.DeleteEnvironmentResponse
 	(*ExtendTTLRequest)(nil),          // 37: diverge.v1alpha1.ExtendTTLRequest
 	(*ExtendTTLResponse)(nil),         // 38: diverge.v1alpha1.ExtendTTLResponse
-	(*WatchEnvironmentsRequest)(nil),  // 39: diverge.v1alpha1.WatchEnvironmentsRequest
-	(*WatchEnvironmentsResponse)(nil), // 40: diverge.v1alpha1.WatchEnvironmentsResponse
-	(*StreamLogsRequest)(nil),         // 41: diverge.v1alpha1.StreamLogsRequest
-	(*StreamLogsResponse)(nil),        // 42: diverge.v1alpha1.StreamLogsResponse
-	(*HookJob)(nil),                   // 43: diverge.v1alpha1.HookJob
-	(*ListHookJobsRequest)(nil),       // 44: diverge.v1alpha1.ListHookJobsRequest
-	(*ListHookJobsResponse)(nil),      // 45: diverge.v1alpha1.ListHookJobsResponse
-	(*RetryHookRequest)(nil),          // 46: diverge.v1alpha1.RetryHookRequest
-	(*RetryHookResponse)(nil),         // 47: diverge.v1alpha1.RetryHookResponse
-	nil,                               // 48: diverge.v1alpha1.EnvironmentDeploy.NamespaceLabelsEntry
-	nil,                               // 49: diverge.v1alpha1.AsyncRouteSpec.EnvVarMappingEntry
-	nil,                               // 50: diverge.v1alpha1.FeatureSpec.OverridesEntry
-	nil,                               // 51: diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntry
-	nil,                               // 52: diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntry
-	nil,                               // 53: diverge.v1alpha1.Environment.LabelsEntry
-	nil,                               // 54: diverge.v1alpha1.Environment.AnnotationsEntry
-	(*durationpb.Duration)(nil),       // 55: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),     // 56: google.protobuf.Timestamp
-	(*fieldmaskpb.FieldMask)(nil),     // 57: google.protobuf.FieldMask
-	(WatchEventType)(0),               // 58: diverge.v1alpha1.WatchEventType
+	(*WakeEnvironmentRequest)(nil),    // 39: diverge.v1alpha1.WakeEnvironmentRequest
+	(*WakeEnvironmentResponse)(nil),   // 40: diverge.v1alpha1.WakeEnvironmentResponse
+	(*WatchEnvironmentsRequest)(nil),  // 41: diverge.v1alpha1.WatchEnvironmentsRequest
+	(*WatchEnvironmentsResponse)(nil), // 42: diverge.v1alpha1.WatchEnvironmentsResponse
+	(*StreamLogsRequest)(nil),         // 43: diverge.v1alpha1.StreamLogsRequest
+	(*StreamLogsResponse)(nil),        // 44: diverge.v1alpha1.StreamLogsResponse
+	(*HookJob)(nil),                   // 45: diverge.v1alpha1.HookJob
+	(*ListHookJobsRequest)(nil),       // 46: diverge.v1alpha1.ListHookJobsRequest
+	(*ListHookJobsResponse)(nil),      // 47: diverge.v1alpha1.ListHookJobsResponse
+	(*RetryHookRequest)(nil),          // 48: diverge.v1alpha1.RetryHookRequest
+	(*RetryHookResponse)(nil),         // 49: diverge.v1alpha1.RetryHookResponse
+	nil,                               // 50: diverge.v1alpha1.EnvironmentDeploy.NamespaceLabelsEntry
+	nil,                               // 51: diverge.v1alpha1.AsyncRouteSpec.EnvVarMappingEntry
+	nil,                               // 52: diverge.v1alpha1.FeatureSpec.OverridesEntry
+	nil,                               // 53: diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntry
+	nil,                               // 54: diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntry
+	nil,                               // 55: diverge.v1alpha1.Environment.LabelsEntry
+	nil,                               // 56: diverge.v1alpha1.Environment.AnnotationsEntry
+	(*durationpb.Duration)(nil),       // 57: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),     // 58: google.protobuf.Timestamp
+	(*fieldmaskpb.FieldMask)(nil),     // 59: google.protobuf.FieldMask
+	(WatchEventType)(0),               // 60: diverge.v1alpha1.WatchEventType
 }
 var file_diverge_v1alpha1_environment_proto_depIdxs = []int32{
 	0,  // 0: diverge.v1alpha1.ClusterTargetRef.kubeconfig_secret_ref:type_name -> diverge.v1alpha1.SecretRef
 	0,  // 1: diverge.v1alpha1.MigrationJobSpec.env_from:type_name -> diverge.v1alpha1.SecretRef
-	48, // 2: diverge.v1alpha1.EnvironmentDeploy.namespace_labels:type_name -> diverge.v1alpha1.EnvironmentDeploy.NamespaceLabelsEntry
+	50, // 2: diverge.v1alpha1.EnvironmentDeploy.namespace_labels:type_name -> diverge.v1alpha1.EnvironmentDeploy.NamespaceLabelsEntry
 	4,  // 3: diverge.v1alpha1.EnvironmentDeploy.manifests:type_name -> diverge.v1alpha1.ManifestSource
 	0,  // 4: diverge.v1alpha1.EnvironmentDeploy.env_from:type_name -> diverge.v1alpha1.SecretRef
 	1,  // 5: diverge.v1alpha1.EnvironmentDeploy.cluster_ref:type_name -> diverge.v1alpha1.ClusterTargetRef
-	49, // 6: diverge.v1alpha1.AsyncRouteSpec.env_var_mapping:type_name -> diverge.v1alpha1.AsyncRouteSpec.EnvVarMappingEntry
+	51, // 6: diverge.v1alpha1.AsyncRouteSpec.env_var_mapping:type_name -> diverge.v1alpha1.AsyncRouteSpec.EnvVarMappingEntry
 	6,  // 7: diverge.v1alpha1.EnvironmentRouting.async_routes:type_name -> diverge.v1alpha1.AsyncRouteSpec
 	7,  // 8: diverge.v1alpha1.EnvironmentRouting.cookie:type_name -> diverge.v1alpha1.CookieSpec
 	2,  // 9: diverge.v1alpha1.EnvironmentDatabase.migration_job:type_name -> diverge.v1alpha1.MigrationJobSpec
 	11, // 10: diverge.v1alpha1.EnvironmentDatabase.atlas:type_name -> diverge.v1alpha1.AtlasSpec
 	10, // 11: diverge.v1alpha1.AtlasSpec.policy:type_name -> diverge.v1alpha1.AtlasPolicySpec
 	0,  // 12: diverge.v1alpha1.PostDeploySpec.env_from:type_name -> diverge.v1alpha1.SecretRef
-	55, // 13: diverge.v1alpha1.EnvironmentLifecycle.ttl:type_name -> google.protobuf.Duration
-	50, // 14: diverge.v1alpha1.FeatureSpec.overrides:type_name -> diverge.v1alpha1.FeatureSpec.OverridesEntry
+	57, // 13: diverge.v1alpha1.EnvironmentLifecycle.ttl:type_name -> google.protobuf.Duration
+	52, // 14: diverge.v1alpha1.FeatureSpec.overrides:type_name -> diverge.v1alpha1.FeatureSpec.OverridesEntry
 	16, // 15: diverge.v1alpha1.TestingSpec.trigger:type_name -> diverge.v1alpha1.TestTriggerSpec
-	55, // 16: diverge.v1alpha1.TestingSpec.timeout:type_name -> google.protobuf.Duration
-	56, // 17: diverge.v1alpha1.TestStatus.started_at:type_name -> google.protobuf.Timestamp
-	56, // 18: diverge.v1alpha1.TestStatus.completed_at:type_name -> google.protobuf.Timestamp
+	57, // 16: diverge.v1alpha1.TestingSpec.timeout:type_name -> google.protobuf.Duration
+	58, // 17: diverge.v1alpha1.TestStatus.started_at:type_name -> google.protobuf.Timestamp
+	58, // 18: diverge.v1alpha1.TestStatus.completed_at:type_name -> google.protobuf.Timestamp
 	19, // 19: diverge.v1alpha1.ServicePreviewConfig.env:type_name -> diverge.v1alpha1.EnvVar
 	20, // 20: diverge.v1alpha1.ServicePreviewConfig.resources:type_name -> diverge.v1alpha1.ResourceOverride
 	13, // 21: diverge.v1alpha1.ServicePreviewConfig.keda:type_name -> diverge.v1alpha1.KEDASpec
@@ -3944,67 +4066,70 @@ var file_diverge_v1alpha1_environment_proto_depIdxs = []int32{
 	17, // 27: diverge.v1alpha1.EnvironmentSpec.testing:type_name -> diverge.v1alpha1.TestingSpec
 	21, // 28: diverge.v1alpha1.EnvironmentSpec.service_config:type_name -> diverge.v1alpha1.ServicePreviewConfig
 	15, // 29: diverge.v1alpha1.EnvironmentSpec.features:type_name -> diverge.v1alpha1.FeatureSpec
-	56, // 30: diverge.v1alpha1.Condition.last_transition_time:type_name -> google.protobuf.Timestamp
-	56, // 31: diverge.v1alpha1.EnvironmentStatus.created_at:type_name -> google.protobuf.Timestamp
-	56, // 32: diverge.v1alpha1.EnvironmentStatus.expires_at:type_name -> google.protobuf.Timestamp
+	58, // 30: diverge.v1alpha1.Condition.last_transition_time:type_name -> google.protobuf.Timestamp
+	58, // 31: diverge.v1alpha1.EnvironmentStatus.created_at:type_name -> google.protobuf.Timestamp
+	58, // 32: diverge.v1alpha1.EnvironmentStatus.expires_at:type_name -> google.protobuf.Timestamp
 	23, // 33: diverge.v1alpha1.EnvironmentStatus.conditions:type_name -> diverge.v1alpha1.Condition
 	18, // 34: diverge.v1alpha1.EnvironmentStatus.test_status:type_name -> diverge.v1alpha1.TestStatus
-	51, // 35: diverge.v1alpha1.EnvironmentStatus.feature_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntry
-	52, // 36: diverge.v1alpha1.EnvironmentStatus.async_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntry
-	56, // 37: diverge.v1alpha1.EnvironmentStatus.max_expires_at:type_name -> google.protobuf.Timestamp
-	56, // 38: diverge.v1alpha1.EnvironmentStatus.hibernate_at:type_name -> google.protobuf.Timestamp
-	56, // 39: diverge.v1alpha1.EnvironmentStatus.hibernated_at:type_name -> google.protobuf.Timestamp
-	56, // 40: diverge.v1alpha1.EnvironmentStatus.delete_after_hibernated_at:type_name -> google.protobuf.Timestamp
-	56, // 41: diverge.v1alpha1.EnvironmentStatus.last_activity_at:type_name -> google.protobuf.Timestamp
-	56, // 42: diverge.v1alpha1.EnvironmentStatus.phase_changed_at:type_name -> google.protobuf.Timestamp
+	53, // 35: diverge.v1alpha1.EnvironmentStatus.feature_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.FeatureEnvVarsEntry
+	54, // 36: diverge.v1alpha1.EnvironmentStatus.async_env_vars:type_name -> diverge.v1alpha1.EnvironmentStatus.AsyncEnvVarsEntry
+	58, // 37: diverge.v1alpha1.EnvironmentStatus.max_expires_at:type_name -> google.protobuf.Timestamp
+	58, // 38: diverge.v1alpha1.EnvironmentStatus.hibernate_at:type_name -> google.protobuf.Timestamp
+	58, // 39: diverge.v1alpha1.EnvironmentStatus.hibernated_at:type_name -> google.protobuf.Timestamp
+	58, // 40: diverge.v1alpha1.EnvironmentStatus.delete_after_hibernated_at:type_name -> google.protobuf.Timestamp
+	58, // 41: diverge.v1alpha1.EnvironmentStatus.last_activity_at:type_name -> google.protobuf.Timestamp
+	58, // 42: diverge.v1alpha1.EnvironmentStatus.phase_changed_at:type_name -> google.protobuf.Timestamp
 	22, // 43: diverge.v1alpha1.Environment.spec:type_name -> diverge.v1alpha1.EnvironmentSpec
 	25, // 44: diverge.v1alpha1.Environment.status:type_name -> diverge.v1alpha1.EnvironmentStatus
-	56, // 45: diverge.v1alpha1.Environment.created_at:type_name -> google.protobuf.Timestamp
-	53, // 46: diverge.v1alpha1.Environment.labels:type_name -> diverge.v1alpha1.Environment.LabelsEntry
-	54, // 47: diverge.v1alpha1.Environment.annotations:type_name -> diverge.v1alpha1.Environment.AnnotationsEntry
+	58, // 45: diverge.v1alpha1.Environment.created_at:type_name -> google.protobuf.Timestamp
+	55, // 46: diverge.v1alpha1.Environment.labels:type_name -> diverge.v1alpha1.Environment.LabelsEntry
+	56, // 47: diverge.v1alpha1.Environment.annotations:type_name -> diverge.v1alpha1.Environment.AnnotationsEntry
 	26, // 48: diverge.v1alpha1.CreateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
 	26, // 49: diverge.v1alpha1.CreateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
 	26, // 50: diverge.v1alpha1.GetEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
 	26, // 51: diverge.v1alpha1.ListEnvironmentsResponse.environments:type_name -> diverge.v1alpha1.Environment
 	26, // 52: diverge.v1alpha1.UpdateEnvironmentRequest.environment:type_name -> diverge.v1alpha1.Environment
-	57, // 53: diverge.v1alpha1.UpdateEnvironmentRequest.update_mask:type_name -> google.protobuf.FieldMask
+	59, // 53: diverge.v1alpha1.UpdateEnvironmentRequest.update_mask:type_name -> google.protobuf.FieldMask
 	26, // 54: diverge.v1alpha1.UpdateEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
-	55, // 55: diverge.v1alpha1.ExtendTTLRequest.extend_by:type_name -> google.protobuf.Duration
+	57, // 55: diverge.v1alpha1.ExtendTTLRequest.extend_by:type_name -> google.protobuf.Duration
 	26, // 56: diverge.v1alpha1.ExtendTTLResponse.environment:type_name -> diverge.v1alpha1.Environment
-	58, // 57: diverge.v1alpha1.WatchEnvironmentsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
-	26, // 58: diverge.v1alpha1.WatchEnvironmentsResponse.environment:type_name -> diverge.v1alpha1.Environment
-	56, // 59: diverge.v1alpha1.WatchEnvironmentsResponse.timestamp:type_name -> google.protobuf.Timestamp
-	56, // 60: diverge.v1alpha1.StreamLogsRequest.since_time:type_name -> google.protobuf.Timestamp
-	56, // 61: diverge.v1alpha1.StreamLogsResponse.timestamp:type_name -> google.protobuf.Timestamp
-	56, // 62: diverge.v1alpha1.HookJob.created_at:type_name -> google.protobuf.Timestamp
-	56, // 63: diverge.v1alpha1.HookJob.completed_at:type_name -> google.protobuf.Timestamp
-	43, // 64: diverge.v1alpha1.ListHookJobsResponse.jobs:type_name -> diverge.v1alpha1.HookJob
-	43, // 65: diverge.v1alpha1.RetryHookResponse.job:type_name -> diverge.v1alpha1.HookJob
-	27, // 66: diverge.v1alpha1.EnvironmentService.CreateEnvironment:input_type -> diverge.v1alpha1.CreateEnvironmentRequest
-	29, // 67: diverge.v1alpha1.EnvironmentService.GetEnvironment:input_type -> diverge.v1alpha1.GetEnvironmentRequest
-	31, // 68: diverge.v1alpha1.EnvironmentService.ListEnvironments:input_type -> diverge.v1alpha1.ListEnvironmentsRequest
-	33, // 69: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:input_type -> diverge.v1alpha1.UpdateEnvironmentRequest
-	35, // 70: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:input_type -> diverge.v1alpha1.DeleteEnvironmentRequest
-	37, // 71: diverge.v1alpha1.EnvironmentService.ExtendTTL:input_type -> diverge.v1alpha1.ExtendTTLRequest
-	39, // 72: diverge.v1alpha1.EnvironmentService.WatchEnvironments:input_type -> diverge.v1alpha1.WatchEnvironmentsRequest
-	41, // 73: diverge.v1alpha1.EnvironmentService.StreamLogs:input_type -> diverge.v1alpha1.StreamLogsRequest
-	44, // 74: diverge.v1alpha1.EnvironmentService.ListHookJobs:input_type -> diverge.v1alpha1.ListHookJobsRequest
-	46, // 75: diverge.v1alpha1.EnvironmentService.RetryHook:input_type -> diverge.v1alpha1.RetryHookRequest
-	28, // 76: diverge.v1alpha1.EnvironmentService.CreateEnvironment:output_type -> diverge.v1alpha1.CreateEnvironmentResponse
-	30, // 77: diverge.v1alpha1.EnvironmentService.GetEnvironment:output_type -> diverge.v1alpha1.GetEnvironmentResponse
-	32, // 78: diverge.v1alpha1.EnvironmentService.ListEnvironments:output_type -> diverge.v1alpha1.ListEnvironmentsResponse
-	34, // 79: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:output_type -> diverge.v1alpha1.UpdateEnvironmentResponse
-	36, // 80: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:output_type -> diverge.v1alpha1.DeleteEnvironmentResponse
-	38, // 81: diverge.v1alpha1.EnvironmentService.ExtendTTL:output_type -> diverge.v1alpha1.ExtendTTLResponse
-	40, // 82: diverge.v1alpha1.EnvironmentService.WatchEnvironments:output_type -> diverge.v1alpha1.WatchEnvironmentsResponse
-	42, // 83: diverge.v1alpha1.EnvironmentService.StreamLogs:output_type -> diverge.v1alpha1.StreamLogsResponse
-	45, // 84: diverge.v1alpha1.EnvironmentService.ListHookJobs:output_type -> diverge.v1alpha1.ListHookJobsResponse
-	47, // 85: diverge.v1alpha1.EnvironmentService.RetryHook:output_type -> diverge.v1alpha1.RetryHookResponse
-	76, // [76:86] is the sub-list for method output_type
-	66, // [66:76] is the sub-list for method input_type
-	66, // [66:66] is the sub-list for extension type_name
-	66, // [66:66] is the sub-list for extension extendee
-	0,  // [0:66] is the sub-list for field type_name
+	26, // 57: diverge.v1alpha1.WakeEnvironmentResponse.environment:type_name -> diverge.v1alpha1.Environment
+	60, // 58: diverge.v1alpha1.WatchEnvironmentsResponse.type:type_name -> diverge.v1alpha1.WatchEventType
+	26, // 59: diverge.v1alpha1.WatchEnvironmentsResponse.environment:type_name -> diverge.v1alpha1.Environment
+	58, // 60: diverge.v1alpha1.WatchEnvironmentsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	58, // 61: diverge.v1alpha1.StreamLogsRequest.since_time:type_name -> google.protobuf.Timestamp
+	58, // 62: diverge.v1alpha1.StreamLogsResponse.timestamp:type_name -> google.protobuf.Timestamp
+	58, // 63: diverge.v1alpha1.HookJob.created_at:type_name -> google.protobuf.Timestamp
+	58, // 64: diverge.v1alpha1.HookJob.completed_at:type_name -> google.protobuf.Timestamp
+	45, // 65: diverge.v1alpha1.ListHookJobsResponse.jobs:type_name -> diverge.v1alpha1.HookJob
+	45, // 66: diverge.v1alpha1.RetryHookResponse.job:type_name -> diverge.v1alpha1.HookJob
+	27, // 67: diverge.v1alpha1.EnvironmentService.CreateEnvironment:input_type -> diverge.v1alpha1.CreateEnvironmentRequest
+	29, // 68: diverge.v1alpha1.EnvironmentService.GetEnvironment:input_type -> diverge.v1alpha1.GetEnvironmentRequest
+	31, // 69: diverge.v1alpha1.EnvironmentService.ListEnvironments:input_type -> diverge.v1alpha1.ListEnvironmentsRequest
+	33, // 70: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:input_type -> diverge.v1alpha1.UpdateEnvironmentRequest
+	35, // 71: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:input_type -> diverge.v1alpha1.DeleteEnvironmentRequest
+	37, // 72: diverge.v1alpha1.EnvironmentService.ExtendTTL:input_type -> diverge.v1alpha1.ExtendTTLRequest
+	39, // 73: diverge.v1alpha1.EnvironmentService.WakeEnvironment:input_type -> diverge.v1alpha1.WakeEnvironmentRequest
+	41, // 74: diverge.v1alpha1.EnvironmentService.WatchEnvironments:input_type -> diverge.v1alpha1.WatchEnvironmentsRequest
+	43, // 75: diverge.v1alpha1.EnvironmentService.StreamLogs:input_type -> diverge.v1alpha1.StreamLogsRequest
+	46, // 76: diverge.v1alpha1.EnvironmentService.ListHookJobs:input_type -> diverge.v1alpha1.ListHookJobsRequest
+	48, // 77: diverge.v1alpha1.EnvironmentService.RetryHook:input_type -> diverge.v1alpha1.RetryHookRequest
+	28, // 78: diverge.v1alpha1.EnvironmentService.CreateEnvironment:output_type -> diverge.v1alpha1.CreateEnvironmentResponse
+	30, // 79: diverge.v1alpha1.EnvironmentService.GetEnvironment:output_type -> diverge.v1alpha1.GetEnvironmentResponse
+	32, // 80: diverge.v1alpha1.EnvironmentService.ListEnvironments:output_type -> diverge.v1alpha1.ListEnvironmentsResponse
+	34, // 81: diverge.v1alpha1.EnvironmentService.UpdateEnvironment:output_type -> diverge.v1alpha1.UpdateEnvironmentResponse
+	36, // 82: diverge.v1alpha1.EnvironmentService.DeleteEnvironment:output_type -> diverge.v1alpha1.DeleteEnvironmentResponse
+	38, // 83: diverge.v1alpha1.EnvironmentService.ExtendTTL:output_type -> diverge.v1alpha1.ExtendTTLResponse
+	40, // 84: diverge.v1alpha1.EnvironmentService.WakeEnvironment:output_type -> diverge.v1alpha1.WakeEnvironmentResponse
+	42, // 85: diverge.v1alpha1.EnvironmentService.WatchEnvironments:output_type -> diverge.v1alpha1.WatchEnvironmentsResponse
+	44, // 86: diverge.v1alpha1.EnvironmentService.StreamLogs:output_type -> diverge.v1alpha1.StreamLogsResponse
+	47, // 87: diverge.v1alpha1.EnvironmentService.ListHookJobs:output_type -> diverge.v1alpha1.ListHookJobsResponse
+	49, // 88: diverge.v1alpha1.EnvironmentService.RetryHook:output_type -> diverge.v1alpha1.RetryHookResponse
+	78, // [78:89] is the sub-list for method output_type
+	67, // [67:78] is the sub-list for method input_type
+	67, // [67:67] is the sub-list for extension type_name
+	67, // [67:67] is the sub-list for extension extendee
+	0,  // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_diverge_v1alpha1_environment_proto_init() }
@@ -4020,7 +4145,7 @@ func file_diverge_v1alpha1_environment_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_diverge_v1alpha1_environment_proto_rawDesc), len(file_diverge_v1alpha1_environment_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   55,
+			NumMessages:   57,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
