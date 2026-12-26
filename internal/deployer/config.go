@@ -9,6 +9,7 @@ import (
 
 	"github.com/divergedev/diverge/api/v1alpha1"
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // DotDivergeConfig represents the .diverge.yaml file found in service repositories.
@@ -34,6 +35,14 @@ type DotDivergeSpec struct {
 	// pod template in spec.namespace, swapping only the container image and
 	// merging container.env over it.
 	CloneBaseline bool `yaml:"cloneBaseline"`
+	// StripBaselineSecrets strips baseline secret refs and secret volumes (plus
+	// volumeMounts targeting stripped volumes) from every container,
+	// initContainer, and ephemeralContainer before injecting Diverge's preview DB
+	// secret and container.env overrides. Requires cloneBaseline: true.
+	StripBaselineSecrets bool `yaml:"stripBaselineSecrets"`
+	// ServiceAccountName overrides the cloned pod template's serviceAccountName
+	// and clears deprecatedServiceAccount. Requires cloneBaseline: true.
+	ServiceAccountName string `yaml:"serviceAccountName"`
 	// ServiceName is the name of the service to deploy.
 	ServiceName string `yaml:"serviceName"`
 	// Port is the container port the service listens on.
@@ -102,6 +111,17 @@ func ParseDotDivergeConfig(data []byte) (*DotDivergeConfig, error) {
 	}
 	if cfg.Spec.CloneBaseline && strings.TrimSpace(cfg.Spec.Namespace) == "" {
 		return nil, fmt.Errorf(".diverge.yaml: spec.namespace is required when spec.cloneBaseline is true")
+	}
+	if cfg.Spec.StripBaselineSecrets && !cfg.Spec.CloneBaseline {
+		return nil, fmt.Errorf(".diverge.yaml: spec.stripBaselineSecrets requires spec.cloneBaseline: true")
+	}
+	if sa := strings.TrimSpace(cfg.Spec.ServiceAccountName); sa != "" {
+		if !cfg.Spec.CloneBaseline {
+			return nil, fmt.Errorf(".diverge.yaml: spec.serviceAccountName requires spec.cloneBaseline: true")
+		}
+		if errs := validation.IsDNS1123Subdomain(sa); len(errs) > 0 {
+			return nil, fmt.Errorf(".diverge.yaml: spec.serviceAccountName %q must be a valid DNS-1123 subdomain: %s", sa, strings.Join(errs, "; "))
+		}
 	}
 	if cfg.Spec.Port == 0 {
 		cfg.Spec.Port = 8080 // default
@@ -185,14 +205,16 @@ func (c *DotDivergeConfig) PreviewImage(defaultRepository, tag string) string {
 // ToServicePreviewConfig converts a parsed .diverge.yaml into the CRD type.
 func (c *DotDivergeConfig) ToServicePreviewConfig(image string) *v1alpha1.ServicePreviewConfig {
 	cfg := &v1alpha1.ServicePreviewConfig{
-		CloneBaseline: c.Spec.CloneBaseline,
-		ServiceName:   c.Spec.ServiceName,
-		Namespace:     c.Spec.Namespace,
-		Port:          c.Spec.Port,
-		Image:         image,
-		ParentRef:     c.Spec.Routing.ParentRef,
-		HeaderKey:     c.Spec.Routing.HeaderKey,
-		WebSocket:     c.Spec.WebSocket,
+		CloneBaseline:        c.Spec.CloneBaseline,
+		StripBaselineSecrets: c.Spec.StripBaselineSecrets,
+		ServiceAccountName:   strings.TrimSpace(c.Spec.ServiceAccountName),
+		ServiceName:          c.Spec.ServiceName,
+		Namespace:            c.Spec.Namespace,
+		Port:                 c.Spec.Port,
+		Image:                image,
+		ParentRef:            c.Spec.Routing.ParentRef,
+		HeaderKey:            c.Spec.Routing.HeaderKey,
+		WebSocket:            c.Spec.WebSocket,
 	}
 	for _, env := range c.Spec.Container.Env {
 		cfg.Env = append(cfg.Env, v1alpha1.EnvVar{Name: env.Name, Value: env.Value})

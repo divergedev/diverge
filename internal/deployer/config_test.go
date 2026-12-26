@@ -255,6 +255,56 @@ spec:
 `))
 	// editorconfig-checker-enable
 	require.ErrorContains(t, err, "spec.namespace is required when spec.cloneBaseline is true")
+
+	// editorconfig-checker-disable
+	cfgStrip, err := ParseDotDivergeConfig([]byte(`
+apiVersion: divergedev.com/v1alpha1
+kind: ServicePreview
+metadata:
+  name: worker-svc
+spec:
+  serviceName: worker-svc
+  namespace: worker-svc
+  port: 8080
+  cloneBaseline: true
+  stripBaselineSecrets: true
+  serviceAccountName: "  preview-worker-sa  "
+`))
+	// editorconfig-checker-enable
+	require.NoError(t, err)
+	assert.True(t, cfgStrip.Spec.StripBaselineSecrets)
+	spcStrip := cfgStrip.ToServicePreviewConfig("harbor.example.com/previews/worker-svc:abc123")
+	assert.True(t, spcStrip.StripBaselineSecrets)
+	assert.Equal(t, "preview-worker-sa", spcStrip.ServiceAccountName)
+
+	// editorconfig-checker-disable
+	_, err = ParseDotDivergeConfig([]byte(`
+spec:
+  serviceName: worker-svc
+  stripBaselineSecrets: true
+`))
+	// editorconfig-checker-enable
+	require.ErrorContains(t, err, "spec.stripBaselineSecrets requires spec.cloneBaseline: true")
+
+	// editorconfig-checker-disable
+	_, err = ParseDotDivergeConfig([]byte(`
+spec:
+  serviceName: worker-svc
+  serviceAccountName: preview-worker-sa
+`))
+	// editorconfig-checker-enable
+	require.ErrorContains(t, err, "spec.serviceAccountName requires spec.cloneBaseline: true")
+
+	// editorconfig-checker-disable
+	_, err = ParseDotDivergeConfig([]byte(`
+spec:
+  serviceName: worker-svc
+  namespace: worker-svc
+  cloneBaseline: true
+  serviceAccountName: Invalid_SA
+`))
+	// editorconfig-checker-enable
+	require.ErrorContains(t, err, "must be a valid DNS-1123 subdomain")
 }
 
 func TestParseDotDivergeConfig_ExternalURL(t *testing.T) {

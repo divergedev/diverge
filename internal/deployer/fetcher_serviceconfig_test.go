@@ -673,3 +673,212 @@ func TestServiceConfigFetcher_CloneBaseline_SelectorOverlapContainerAmbiguityAnd
 	_, err = (&ServiceConfigFetcher{Client: cAmbig}).Fetch(ctx, ambigEnv)
 	require.ErrorContains(t, err, "cannot determine target container")
 }
+
+func TestServiceConfigFetcher_CloneBaseline_StripBaselineSecretsAndServiceAccountOverride(t *testing.T) {
+	ctx := context.Background()
+	scheme := cloneTestScheme(t)
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-svc", Namespace: "worker-ns"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					ServiceAccountName:       "baseline-sa",
+					DeprecatedServiceAccount: "baseline-sa",
+					Volumes: []corev1.Volume{
+						{
+							Name:         "baseline-secret-vol",
+							VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "baseline-creds"}},
+						},
+						{
+							Name:         "config-vol",
+							VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-config"}}},
+						},
+						{
+							Name: "mixed-projected",
+							VolumeSource: corev1.VolumeSource{
+								Projected: &corev1.ProjectedVolumeSource{
+									Sources: []corev1.VolumeProjection{
+										{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "proj-secret"}}},
+										{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "proj-cm"}}},
+									},
+								},
+							},
+						},
+						{
+							Name: "pure-secret-projected",
+							VolumeSource: corev1.VolumeSource{
+								Projected: &corev1.ProjectedVolumeSource{
+									Sources: []corev1.VolumeProjection{
+										{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "only-secret"}}},
+									},
+								},
+							},
+						},
+					},
+					InitContainers: []corev1.Container{
+						{
+							Name:  "init-migrate",
+							Image: "init:v1",
+							Env: []corev1.EnvVar{
+								{Name: "INIT_PLAIN", Value: "ok"},
+								{
+									Name: "INIT_SECRET",
+									ValueFrom: &corev1.EnvVarSource{
+										SecretKeyRef: &corev1.SecretKeySelector{
+											LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-creds"},
+											Key:                  "api-key",
+										},
+									},
+								},
+							},
+							EnvFrom: []corev1.EnvFromSource{
+								{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-env-secret"}}},
+								{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-cm"}}},
+							},
+							VolumeMounts: []corev1.VolumeMount{
+								{Name: "baseline-secret-vol", MountPath: "/etc/secrets"},
+								{Name: "pure-secret-projected", MountPath: "/etc/proj-secret"},
+								{Name: "config-vol", MountPath: "/etc/config"},
+							},
+						},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:  "worker-svc",
+							Image: "worker:v1",
+							Env: []corev1.EnvVar{
+								{Name: "PLAIN_ENV", Value: "keep"},
+								{
+									Name: "BASELINE_SECRET_KEY",
+									ValueFrom: &corev1.EnvVarSource{
+										SecretKeyRef: &corev1.SecretKeySelector{
+											LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-creds"},
+											Key:                  "token",
+										},
+									},
+								},
+							},
+							EnvFrom: []corev1.EnvFromSource{
+								{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-env-secret"}}},
+								{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "baseline-cm"}}},
+							},
+							VolumeMounts: []corev1.VolumeMount{
+								{Name: "baseline-secret-vol", MountPath: "/etc/secrets"},
+								{Name: "mixed-projected", MountPath: "/etc/mixed"},
+								{Name: "pure-secret-projected", MountPath: "/etc/proj-secret"},
+								{Name: "config-vol", MountPath: "/etc/config"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dep).Build()
+	fetcher := &ServiceConfigFetcher{Client: c}
+
+	baseEnv := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-77", Namespace: "diverge-previews"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Database: v1alpha1.EnvironmentDatabase{Mode: "schema"},
+			ServiceConfig: &v1alpha1.ServicePreviewConfig{
+				CloneBaseline:        true,
+				StripBaselineSecrets: true,
+				ServiceAccountName:   "preview-sa",
+				ServiceName:          "worker-svc",
+				Namespace:            "worker-ns",
+				Port:                 8080,
+				Image:                "worker:mr-77",
+			},
+		},
+		Status: v1alpha1.EnvironmentStatus{DatabaseStatus: "ready"},
+	}
+
+	// 1. StripBaselineSecrets=true + ServiceAccountName="preview-sa".
+	objs, err := fetcher.Fetch(ctx, baseEnv)
+	require.NoError(t, err)
+	var got appsv1.Deployment
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(objs[0].Object, &got))
+	spec := got.Spec.Template.Spec
+	dbSecret := sanitizeDBEnvSecretName("diverge-db-env-mr-77", "mr-77", 63)
+
+	assert.Equal(t, "preview-sa", spec.ServiceAccountName)
+	assert.Empty(t, spec.DeprecatedServiceAccount)
+
+	// Volumes: secret and pure-secret projected dropped; config-vol and mixed-projected (ConfigMap only) kept.
+	volNames := make([]string, 0, len(spec.Volumes))
+	for _, v := range spec.Volumes {
+		volNames = append(volNames, v.Name)
+		assert.Nil(t, v.Secret)
+		if v.Name == "mixed-projected" {
+			require.NotNil(t, v.Projected)
+			require.Len(t, v.Projected.Sources, 1)
+			assert.Nil(t, v.Projected.Sources[0].Secret)
+			require.NotNil(t, v.Projected.Sources[0].ConfigMap)
+		}
+	}
+	assert.ElementsMatch(t, []string{"config-vol", "mixed-projected"}, volNames)
+
+	// InitContainer: baseline secrets stripped, non-secret ConfigMap and plain env preserved.
+	initC := spec.InitContainers[0]
+	assert.Len(t, initC.Env, 1)
+	assert.Equal(t, "INIT_PLAIN", initC.Env[0].Name)
+	require.Len(t, initC.EnvFrom, 1)
+	assert.NotNil(t, initC.EnvFrom[0].ConfigMapRef)
+	require.Len(t, initC.VolumeMounts, 1)
+	assert.Equal(t, "config-vol", initC.VolumeMounts[0].Name)
+
+	// Target container: baseline secrets stripped, non-secret kept, Diverge preview DB secret injected.
+	appC := spec.Containers[0]
+	assert.Equal(t, "worker:mr-77", appC.Image)
+	envMap := map[string]corev1.EnvVar{}
+	for _, ev := range appC.Env {
+		envMap[ev.Name] = ev
+	}
+	assert.Contains(t, envMap, "PLAIN_ENV")
+	assert.NotContains(t, envMap, "BASELINE_SECRET_KEY")
+	require.Contains(t, envMap, "DATABASE_URL")
+	require.NotNil(t, envMap["DATABASE_URL"].ValueFrom)
+	require.NotNil(t, envMap["DATABASE_URL"].ValueFrom.SecretKeyRef)
+	assert.Equal(t, dbSecret, envMap["DATABASE_URL"].ValueFrom.SecretKeyRef.Name)
+
+	var secretEnvFrom []string
+	var cmEnvFrom []string
+	for _, ef := range appC.EnvFrom {
+		if ef.SecretRef != nil {
+			secretEnvFrom = append(secretEnvFrom, ef.SecretRef.Name)
+		}
+		if ef.ConfigMapRef != nil {
+			cmEnvFrom = append(cmEnvFrom, ef.ConfigMapRef.Name)
+		}
+	}
+	assert.Equal(t, []string{dbSecret}, secretEnvFrom)
+	assert.Equal(t, []string{"baseline-cm"}, cmEnvFrom)
+
+	mountNames := make([]string, 0, len(appC.VolumeMounts))
+	for _, m := range appC.VolumeMounts {
+		mountNames = append(mountNames, m.Name)
+	}
+	assert.ElementsMatch(t, []string{"mixed-projected", "config-vol"}, mountNames)
+
+	// 2. Default StripBaselineSecrets=false preserves baseline secrets and SA unchanged.
+	compatEnv := baseEnv.DeepCopy()
+	compatEnv.Spec.ServiceConfig.StripBaselineSecrets = false
+	compatEnv.Spec.ServiceConfig.ServiceAccountName = ""
+	objsCompat, err := fetcher.Fetch(ctx, compatEnv)
+	require.NoError(t, err)
+	var gotCompat appsv1.Deployment
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(objsCompat[0].Object, &gotCompat))
+	assert.Equal(t, "baseline-sa", gotCompat.Spec.Template.Spec.ServiceAccountName)
+	assert.Len(t, gotCompat.Spec.Template.Spec.Volumes, 4)
+	assert.Len(t, gotCompat.Spec.Template.Spec.InitContainers[0].VolumeMounts, 3)
+	hasBaselineSecretEnv := false
+	for _, ev := range gotCompat.Spec.Template.Spec.Containers[0].Env {
+		if ev.Name == "BASELINE_SECRET_KEY" {
+			hasBaselineSecretEnv = true
+		}
+	}
+	assert.True(t, hasBaselineSecretEnv)
+}
