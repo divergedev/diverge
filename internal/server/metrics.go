@@ -20,6 +20,7 @@ var knownProcedures = map[string]bool{
 	"/diverge.v1alpha1.EnvironmentService/UpdateEnvironment":   true,
 	"/diverge.v1alpha1.EnvironmentService/DeleteEnvironment":   true,
 	"/diverge.v1alpha1.EnvironmentService/ExtendTTL":           true,
+	"/diverge.v1alpha1.EnvironmentService/WakeEnvironment":     true,
 	"/diverge.v1alpha1.EnvironmentService/WatchEnvironments":   true,
 	"/diverge.v1alpha1.EnvironmentService/StreamLogs":          true,
 	"/diverge.v1alpha1.EnvironmentService/ListHookJobs":        true,

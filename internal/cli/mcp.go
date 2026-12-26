@@ -124,6 +124,13 @@ func (h *mcpEnvHandler) ExtendTTL(ctx context.Context, req *divergev1alpha1.Exte
 	}
 	return resp.Msg, nil
 }
+func (h *mcpEnvHandler) WakeEnvironment(ctx context.Context, req *divergev1alpha1.WakeEnvironmentRequest) (*divergev1alpha1.WakeEnvironmentResponse, error) {
+	resp, err := h.client.WakeEnvironment(ctx, connect.NewRequest(req))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Msg, nil
+}
 func (h *mcpEnvHandler) ListHookJobs(ctx context.Context, req *divergev1alpha1.ListHookJobsRequest) (*divergev1alpha1.ListHookJobsResponse, error) {
 	resp, err := h.client.ListHookJobs(ctx, connect.NewRequest(req))
 	if err != nil {
