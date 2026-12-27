@@ -509,7 +509,11 @@ func TestMCPHandler_GetPreviewStatusAndVerification(t *testing.T) {
 
 func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
 	alice := &auth.UserInfo{Username: "alice"}
+	var gotHeader string
+	var gotQuery string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Preview-ID")
+		gotQuery = r.URL.RawQuery
 		if r.URL.Path == "/healthz" {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
@@ -522,15 +526,47 @@ func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
 
 	envReady := &v1alpha1.Environment{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
-		Status:     v1alpha1.EnvironmentStatus{Phase: "Ready", URL: ts.URL},
+		Spec: v1alpha1.EnvironmentSpec{
+			Routing: v1alpha1.EnvironmentRouting{
+				Mode:        "header",
+				HeaderKey:   "X-Preview-ID",
+				HeaderValue: "web-pr1",
+			},
+		},
+		Status: v1alpha1.EnvironmentStatus{Phase: "Ready", URL: ts.URL + "?preview=web-pr1"},
+	}
+	envBadHeader := &v1alpha1.Environment{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-hdr", Namespace: "default"},
+		Spec: v1alpha1.EnvironmentSpec{
+			Routing: v1alpha1.EnvironmentRouting{Mode: "header"},
+		},
+		Status: v1alpha1.EnvironmentStatus{Phase: "Ready", URL: ts.URL},
 	}
 	envNoURL := &v1alpha1.Environment{
 		ObjectMeta: metav1.ObjectMeta{Name: "no-url", Namespace: "default"},
 		Status:     v1alpha1.EnvironmentStatus{Phase: "Pending"},
 	}
-	env := newMCPTestEnv(t, envReady, envNoURL)
+	env := newMCPTestEnv(t, envReady, envBadHeader, envNoURL)
 
-	// http-probe happy path against preview URL.
+	// Default production policy rejects loopback/unlisted status.url (SSRF defense).
+	resSSRF, bodySSRF := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "web",
+		"namespace":  "default",
+		"path":       "/healthz",
+	})
+	assert.True(t, resSSRF.IsError)
+	assert.Equal(t, "disallowed_target", bodySSRF["error"])
+
+	// Allow only the httptest.Server URL in the test handler to verify probing, header binding, and query preservation.
+	env.handler.probeTargetValidator = func(raw string) error {
+		if !strings.HasPrefix(raw, ts.URL) {
+			return assert.AnError
+		}
+		return nil
+	}
+
+	// http-probe happy path against preview URL with routing header and preserved query string.
 	resOK, bodyOK := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
 		"probe_type": "http-probe",
 		"name":       "web",
@@ -541,8 +577,20 @@ func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
 	require.False(t, resOK.IsError, "unexpected error: %v", bodyOK)
 	assert.Equal(t, true, bodyOK["passed"])
 	assert.Equal(t, float64(2), bodyOK["totalRequests"])
+	assert.Equal(t, "web-pr1", gotHeader)
+	assert.Equal(t, "preview=web-pr1", gotQuery)
 
-	// http-probe SSRF / forbidden url arg and traversal paths rejected.
+	// Header-routed environment missing header key/value fails closed.
+	resNoHdr, bodyNoHdr := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type": "http-probe",
+		"name":       "bad-hdr",
+		"namespace":  "default",
+		"path":       "/healthz",
+	})
+	assert.True(t, resNoHdr.IsError)
+	assert.Equal(t, "preview_routing_unresolvable", bodyNoHdr["error"])
+
+	// http-probe SSRF / forbidden url arg and invalid paths rejected (incl. ?, #, %).
 	resURL, bodyURL := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
 		"probe_type": "http-probe",
 		"name":       "web",
@@ -552,7 +600,7 @@ func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
 	assert.True(t, resURL.IsError)
 	assert.Equal(t, "disallowed_argument", bodyURL["error"])
 
-	for _, badPath := range []string{"//evil.example/foo", "/../secret", "http://evil.example"} {
+	for _, badPath := range []string{"//evil.example/foo", "/../secret", "http://evil.example", "/healthz?x=1", "/a#b", "/a%2Fb"} {
 		resBad, bodyBad := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
 			"probe_type": "http-probe",
 			"name":       "web",
@@ -586,8 +634,33 @@ func TestMCPHandler_VerificationHTTPProbeAndHeisensim(t *testing.T) {
 	assert.True(t, resDeny.IsError)
 	assert.Equal(t, "permission_denied", bodyDeny["error"])
 
-	// heisensim pass via observed metrics.
+	// heisensim rejects missing metric/sample fields instead of defaulting to zero.
 	sloCfg := "min_availability_pct = 99.0\nmax_p99_ms = 250\nmax_consecutive_errors = 0\n"
+	resMissingMetrics, bodyMissingMetrics := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type":       "heisensim",
+		"name":             "web",
+		"namespace":        "default",
+		"heisensim_config": sloCfg,
+		"metrics": map[string]any{
+			"availability_pct": 100.0,
+		},
+	})
+	assert.True(t, resMissingMetrics.IsError)
+	assert.Equal(t, "invalid_metrics", bodyMissingMetrics["error"])
+
+	resMissingLatency, bodyMissingLatency := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
+		"probe_type":       "heisensim",
+		"name":             "web",
+		"namespace":        "default",
+		"heisensim_config": sloCfg,
+		"samples": []map[string]any{
+			{"success": true, "status_code": 200},
+		},
+	})
+	assert.True(t, resMissingLatency.IsError)
+	assert.Equal(t, "invalid_samples", bodyMissingLatency["error"])
+
+	// heisensim pass via complete observed metrics.
 	resSimPass, bodySimPass := callMCPTool(t, env.handler, alice, "diverge_run_verification", map[string]any{
 		"probe_type":       "heisensim",
 		"name":             "web",

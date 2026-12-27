@@ -123,6 +123,9 @@ type MCPHandler struct {
 	// createMu serializes per-caller active-preview quota checks inside a single server process.
 	// Multi-replica deployments must enforce cross-replica quota externally (the shipped chart defaults to 1 replica).
 	createMu sync.Mutex
+
+	// probeTargetValidator overrides the operator-allowlist SSRF check in unit tests only.
+	probeTargetValidator func(rawURL string) error
 }
 
 type mcpMutationPolicyContextKey struct{}
@@ -982,14 +985,14 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 		Requests        int    `json:"requests"`
 		HeisensimConfig string `json:"heisensim_config"`
 		Metrics         *struct {
-			AvailabilityPct   float64 `json:"availability_pct"`
-			P99Ms             int64   `json:"p99_ms"`
-			ConsecutiveErrors int     `json:"consecutive_errors"`
+			AvailabilityPct   *float64 `json:"availability_pct"`
+			P99Ms             *int64   `json:"p99_ms"`
+			ConsecutiveErrors *int     `json:"consecutive_errors"`
 		} `json:"metrics"`
 		Samples []struct {
-			Success    bool   `json:"success"`
+			Success    *bool  `json:"success"`
 			StatusCode int    `json:"status_code"`
-			LatencyMs  int64  `json:"latency_ms"`
+			LatencyMs  *int64 `json:"latency_ms"`
 			Error      string `json:"error"`
 		} `json:"samples"`
 	}
@@ -1033,20 +1036,29 @@ func (h *MCPHandler) toolRunVerification(ctx context.Context, rawArgs json.RawMe
 		return h.runMCPHTTPProbe(ctx, name, namespace, args.Path, args.Requests)
 	case "heisensim":
 		var samples []verification.ProbeSample
-		for _, s := range args.Samples {
+		for i, s := range args.Samples {
+			if s.Success == nil {
+				return mcpErrorJSON("invalid_samples", fmt.Sprintf("samples[%d].success is required", i))
+			}
+			if s.LatencyMs == nil {
+				return mcpErrorJSON("invalid_samples", fmt.Sprintf("samples[%d].latency_ms is required", i))
+			}
 			samples = append(samples, verification.ProbeSample{
-				Success:    s.Success,
+				Success:    *s.Success,
 				StatusCode: s.StatusCode,
-				LatencyMs:  s.LatencyMs,
+				LatencyMs:  *s.LatencyMs,
 				Error:      s.Error,
 			})
 		}
 		var obs *mcpHeisensimMetrics
 		if args.Metrics != nil {
+			if args.Metrics.AvailabilityPct == nil || args.Metrics.P99Ms == nil || args.Metrics.ConsecutiveErrors == nil {
+				return mcpErrorJSON("invalid_metrics", "metrics requires availability_pct, p99_ms, and consecutive_errors")
+			}
 			obs = &mcpHeisensimMetrics{
-				AvailabilityPct:   args.Metrics.AvailabilityPct,
-				P99Ms:             args.Metrics.P99Ms,
-				ConsecutiveErrors: args.Metrics.ConsecutiveErrors,
+				AvailabilityPct:   *args.Metrics.AvailabilityPct,
+				P99Ms:             *args.Metrics.P99Ms,
+				ConsecutiveErrors: *args.Metrics.ConsecutiveErrors,
 			}
 		}
 		return h.runMCPHeisensimProbe(ctx, name, namespace, args.HeisensimConfig, samples, obs)
@@ -1096,7 +1108,8 @@ func (h *MCPHandler) runMCPHTTPProbe(ctx context.Context, name, namespace, rawPa
 	if err != nil {
 		return mcpErrorJSON("not_found", err.Error())
 	}
-	baseRaw := strings.TrimSpace(envResp.Msg.GetEnvironment().GetStatus().GetUrl())
+	envObj := envResp.Msg.GetEnvironment()
+	baseRaw := strings.TrimSpace(envObj.GetStatus().GetUrl())
 	if baseRaw == "" {
 		return mcpErrorJSON("preview_url_unavailable", fmt.Sprintf("environment %s/%s does not have a ready preview URL", namespace, name))
 	}
@@ -1104,10 +1117,40 @@ func (h *MCPHandler) runMCPHTTPProbe(ctx context.Context, name, namespace, rawPa
 	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" || baseURL.User != nil {
 		return mcpErrorJSON("invalid_preview_url", "environment preview URL must be a valid http(s) URL without userinfo")
 	}
-	targetURL := baseURL.ResolveReference(&url.URL{Path: probePath}).String()
+
+	// Preserve query parameters on status.url while applying the validated relative probe path.
+	target := *baseURL
+	target.Path = probePath
+	target.Fragment = ""
+	targetURL := target.String()
+
+	// Enforce destination policy independently of Environment.Status.URL (operator allowlist only).
+	if h.probeTargetValidator != nil {
+		if err := h.probeTargetValidator(targetURL); err != nil {
+			return mcpErrorJSON("disallowed_target", err.Error())
+		}
+	} else {
+		operatorHosts := collectAllowedEnvHosts(nil)
+		if err := validateServerTargetHost(targetURL, operatorHosts); err != nil {
+			return mcpErrorJSON("disallowed_target", err.Error())
+		}
+	}
+
+	// Bind header-routed previews so probes never silently verify the baseline workload.
+	var probeHeaders map[string]string
+	routing := envObj.GetSpec().GetRouting()
+	if strings.EqualFold(strings.TrimSpace(routing.GetMode()), "header") {
+		hk := strings.TrimSpace(routing.GetHeaderKey())
+		hv := strings.TrimSpace(routing.GetHeaderValue())
+		if hk == "" || hv == "" {
+			return mcpErrorJSON("preview_routing_unresolvable", fmt.Sprintf("header-routed environment %s/%s is missing routing header key or value", namespace, name))
+		}
+		probeHeaders = map[string]string{hk: hv}
+	}
 
 	proof, err := verification.RunHTTPProbe(ctx, verification.HTTPProbeConfig{
 		URL:      targetURL,
+		Headers:  probeHeaders,
 		Requests: requests,
 	})
 	if err != nil {
@@ -1137,6 +1180,16 @@ type mcpHeisensimMetrics struct {
 func (h *MCPHandler) runMCPHeisensimProbe(ctx context.Context, name, namespace, rawConfig string, samples []verification.ProbeSample, obs *mcpHeisensimMetrics) mcpToolResult {
 	if err := EnforceCRDVerb(ctx, h.auditLogger, h.allowedCRDVerbs, "get", namespace, "environments"); err != nil {
 		return mcpErrorJSON("permission_denied", err.Error())
+	}
+	// Enforce the same namespace/token RBAC boundary as http-probe via GetEnvironment.
+	if h.envSvc == nil {
+		return mcpErrorJSON("unavailable", "environment service is not configured")
+	}
+	if _, err := h.envSvc.GetEnvironment(ctx, connect.NewRequest(&pb.GetEnvironmentRequest{
+		Name:      name,
+		Namespace: namespace,
+	})); err != nil {
+		return mcpErrorJSON("not_found", err.Error())
 	}
 	if strings.TrimSpace(rawConfig) == "" {
 		return mcpErrorJSON("invalid_config", "heisensim_config is required for heisensim probes")
@@ -1218,8 +1271,8 @@ func validateMCPProbePath(raw string) (string, error) {
 	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
 		return "", fmt.Errorf("path must start with a single '/'")
 	}
-	if strings.Contains(p, "://") || strings.Contains(p, "@") || strings.Contains(p, "..") || strings.Contains(p, "\\") {
-		return "", fmt.Errorf("path must not contain scheme, userinfo, backslashes, or traversal segments")
+	if strings.ContainsAny(p, "?#%") || strings.Contains(p, "://") || strings.Contains(p, "@") || strings.Contains(p, "..") || strings.Contains(p, "\\") {
+		return "", fmt.Errorf("path must not contain query, fragment, percent-escape, scheme, userinfo, backslashes, or traversal segments")
 	}
 	if strings.IndexFunc(p, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) != -1 {
 		return "", fmt.Errorf("path must not contain whitespace or control characters")
