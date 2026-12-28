@@ -370,4 +370,38 @@ describe('EnvironmentDetail', () => {
     expect(await screen.findByText('Target Cluster')).toBeInTheDocument()
     expect(screen.getAllByText('us-west-burst').length).toBeGreaterThanOrEqual(2)
   })
+
+  it('extends TTL via ExtendTTL with protobuf Duration JSON', async () => {
+    let extendBody: Record<string, unknown> | undefined
+
+    server.use(
+      http.post('*/diverge.v1alpha1.EnvironmentService/GetEnvironment', () =>
+        HttpResponse.json(mockEnv),
+      ),
+      http.post('*/diverge.v1alpha1.EnvironmentService/ListHookJobs', () =>
+        HttpResponse.json({ jobs: [] }),
+      ),
+      http.post('*/diverge.v1alpha1.EnvironmentService/ExtendTTL', async ({ request }) => {
+        extendBody = (await request.json()) as Record<string, unknown>
+        return HttpResponse.json(mockEnv)
+      }),
+    )
+
+    renderPage()
+
+    const extendTtlBtn = await screen.findByRole('button', { name: 'Extend TTL' })
+    fireEvent.click(extendTtlBtn)
+
+    const confirmBtn = await screen.findByRole('button', { name: 'Extend', hidden: true })
+    fireEvent.click(confirmBtn)
+
+    await waitFor(() => {
+      expect(extendBody).toEqual({
+        namespace: 'default',
+        name: 'test-env',
+        extendBy: '3600s',
+      })
+    })
+    expect(await screen.findByRole('status')).toHaveTextContent('TTL extended by 1 hour')
+  })
 })

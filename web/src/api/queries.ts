@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import type { PartialMessage } from '@bufbuild/protobuf'
+import { Duration, type PartialMessage } from '@bufbuild/protobuf'
 import type { AgentTaskSpec } from '@/api/gen/diverge/v1alpha1/agenttask_pb'
 import { environmentClient, previewGroupClient, clusterClient, authClient, agentTaskClient, getToken } from '@/api/client'
 
@@ -196,8 +196,12 @@ export function useUpdateEnvironment() {
 export function useExtendTTL() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (req: { namespace: string; name: string; duration: string }) =>
-      environmentClient.extendTTL(req),
+    mutationFn: ({ namespace, name, duration }: { namespace: string; name: string; duration: string }) =>
+      environmentClient.extendTTL({
+        namespace,
+        name,
+        extendBy: Duration.fromJson(duration),
+      }),
     onSuccess: (_data, vars) => {
       qc.invalidateQueries({ queryKey: queryKeys.environment(vars.namespace, vars.name) })
     },
