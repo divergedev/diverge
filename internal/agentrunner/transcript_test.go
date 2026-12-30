@@ -42,7 +42,7 @@ func TestLogTranscript(t *testing.T) {
 	}{
 		{"off by default", false, "", nil, `{"event":"init"}`, ""},
 		{"one entry per event", true, "", nil, "{\"event\":\"init\"}\n\n{\"event\":\"tool\"}\n", "{\"event\":\"init\"}\n{\"event\":\"tool\"}\n"},
-		{"tokens", true, "", nil, "task-token egress-token scm-token github-token gitlab-token", "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]\n"},
+		{"tokens", true, "", nil, "task-token egress-token toolshed-token scm-token github-token gitlab-token", "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]\n"},
 		{"signed URL", true, "", nil, signedURL, "[REDACTED]\n"},
 		{"signed URL escaped by a JSON encoder", true, "", nil, `{"text":"https://bucket/object?expires=1\u0026sig=x"}`, "{\"text\":\"[REDACTED]\"}\n"},
 		{"signed URL double-escaped in nested stream-json", true, "", nil, `{"tool_result":"{\"url\":\"https://bucket/object?expires=1\\u0026sig=x\"}"}`, `{"tool_result":"{\"url\":\"[REDACTED]\"}"}` + "\n"},
@@ -58,6 +58,7 @@ func TestLogTranscript(t *testing.T) {
 				RepoURL:        tc.repoURL,
 				TokenFile:      tokenFile,
 				EgressToken:    "egress-token",
+				ToolshedToken:  "toolshed-token",
 				SCMToken:       "scm-token",
 				GitHubToken:    "github-token",
 				GitLabToken:    "gitlab-token",
