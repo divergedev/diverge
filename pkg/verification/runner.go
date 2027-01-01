@@ -46,6 +46,16 @@ const (
 	MaxHTTPProbeTimeout = 30 * time.Second
 	// MaxAllowedRedirects is the maximum allowed redirect hops when explicitly configured.
 	MaxAllowedRedirects = 5
+	// DefaultMaxWakeRetries is the retry count used for waking interstitials when HTTPProbeConfig.MaxWakeRetries is 0.
+	DefaultMaxWakeRetries = 5
+	// MaxAllowedWakeRetries caps the retry count for waking interstitials.
+	MaxAllowedWakeRetries = 10
+	// DefaultWakeRetryAfter is the sleep duration used when Retry-After is absent or unparseable.
+	DefaultWakeRetryAfter = 3 * time.Second
+	// MinWakeRetryAfter is the minimum clamped sleep duration between waking retries.
+	MinWakeRetryAfter = 1 * time.Second
+	// MaxWakeRetryAfter is the maximum clamped sleep duration between waking retries.
+	MaxWakeRetryAfter = 15 * time.Second
 	// MaxFailureSummaryBytes caps DLP-redacted FailureSummary output to 1 KiB.
 	MaxFailureSummaryBytes = 1024
 
@@ -122,13 +132,15 @@ type VerificationProof struct {
 
 // HTTPProbeConfig configures a bounded RunHTTPProbe execution.
 type HTTPProbeConfig struct {
-	URL          string            `json:"url"`
-	Method       string            `json:"method,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	Requests     int               `json:"requests,omitempty"`
-	Timeout      time.Duration     `json:"timeout,omitempty"`
-	MaxRedirects int               `json:"maxRedirects,omitempty"`
-	SLO          HeisensimSLO      `json:"slo"`
+	URL            string                                     `json:"url"`
+	Method         string                                     `json:"method,omitempty"`
+	Headers        map[string]string                          `json:"headers,omitempty"`
+	Requests       int                                        `json:"requests,omitempty"`
+	Timeout        time.Duration                              `json:"timeout,omitempty"`
+	MaxRedirects   int                                        `json:"maxRedirects,omitempty"`
+	MaxWakeRetries int                                        `json:"maxWakeRetries,omitempty"`
+	WakeSleep      func(context.Context, time.Duration) error `json:"-"`
+	SLO            HeisensimSLO                               `json:"slo"`
 }
 
 // ParseHeisensimConfig parses a minimal TOML or key-value heisensim SLO config,
@@ -447,67 +459,104 @@ func RunHTTPProbe(ctx context.Context, cfg HTTPProbeConfig) (VerificationProof, 
 		},
 	}
 
+	maxWakeRetries := cfg.MaxWakeRetries
+	if maxWakeRetries == 0 {
+		maxWakeRetries = DefaultMaxWakeRetries
+	} else if maxWakeRetries < 0 {
+		maxWakeRetries = 0
+	} else if maxWakeRetries > MaxAllowedWakeRetries {
+		maxWakeRetries = MaxAllowedWakeRetries
+	}
+	wakeSleep := cfg.WakeSleep
+	if wakeSleep == nil {
+		wakeSleep = defaultWakeSleep
+	}
+
 	startedAt := time.Now().UTC()
 	samples := make([]ProbeSample, 0, requests)
 	for i := 0; i < requests; i++ {
-		if err := ctx.Err(); err != nil {
-			proof := EvaluateHeisensimSLO(slo, samples)
-			proof.ProbeKind = ProbeKindHTTPProbe
-			proof.StartedAt = startedAt
-			proof.CompletedAt = time.Now().UTC()
-			return proof, err
-		}
-
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		req, reqErr := http.NewRequestWithContext(reqCtx, method, targetURL.String(), nil)
-		if reqErr != nil {
-			cancel()
-			return VerificationProof{ProbeKind: ProbeKindHTTPProbe, StartedAt: startedAt}, fmt.Errorf("failed to build probe request: %w", reqErr)
-		}
-		for k, v := range cfg.Headers {
-			req.Header.Set(k, v)
-		}
-
-		reqStart := time.Now()
-		resp, doErr := client.Do(req)
-		latencyMs := time.Since(reqStart).Milliseconds()
-		if latencyMs < 0 {
-			latencyMs = 0
-		}
-
-		sample := ProbeSample{LatencyMs: latencyMs}
-		if doErr != nil {
-			cancel()
-			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		for wakeAttempt := 0; ; wakeAttempt++ {
+			if err := ctx.Err(); err != nil {
 				proof := EvaluateHeisensimSLO(slo, samples)
 				proof.ProbeKind = ProbeKindHTTPProbe
 				proof.StartedAt = startedAt
 				proof.CompletedAt = time.Now().UTC()
-				return proof, ctx.Err()
+				return proof, err
 			}
-			sample.Success = false
-			sample.Error = doErr.Error()
-			samples = append(samples, sample)
-			continue
-		}
 
-		sample.StatusCode = resp.StatusCode
-		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-			sample.Success = true
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyReadBytes))
-		} else {
-			sample.Success = false
-			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyReadBytes))
-			bodySnippet := strings.TrimSpace(string(bodyBytes))
-			if bodySnippet != "" {
-				sample.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
-			} else {
-				sample.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
+			req, reqErr := http.NewRequestWithContext(reqCtx, method, targetURL.String(), nil)
+			if reqErr != nil {
+				cancel()
+				return VerificationProof{ProbeKind: ProbeKindHTTPProbe, StartedAt: startedAt}, fmt.Errorf("failed to build probe request: %w", reqErr)
 			}
+			for k, v := range cfg.Headers {
+				req.Header.Set(k, v)
+			}
+
+			reqStart := time.Now()
+			resp, doErr := client.Do(req)
+			latencyMs := time.Since(reqStart).Milliseconds()
+			if latencyMs < 0 {
+				latencyMs = 0
+			}
+
+			sample := ProbeSample{LatencyMs: latencyMs}
+			if doErr != nil {
+				cancel()
+				if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					proof := EvaluateHeisensimSLO(slo, samples)
+					proof.ProbeKind = ProbeKindHTTPProbe
+					proof.StartedAt = startedAt
+					proof.CompletedAt = time.Now().UTC()
+					return proof, ctx.Err()
+				}
+				sample.Success = false
+				sample.Error = doErr.Error()
+				samples = append(samples, sample)
+				break
+			}
+
+			sample.StatusCode = resp.StatusCode
+			if isWakingResponse(resp) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyReadBytes))
+				_ = resp.Body.Close()
+				cancel()
+				if wakeAttempt < maxWakeRetries {
+					delay := parseRetryAfter(resp.Header.Get("Retry-After"))
+					if sleepErr := wakeSleep(ctx, delay); sleepErr != nil {
+						proof := EvaluateHeisensimSLO(slo, samples)
+						proof.ProbeKind = ProbeKindHTTPProbe
+						proof.StartedAt = startedAt
+						proof.CompletedAt = time.Now().UTC()
+						return proof, sleepErr
+					}
+					continue
+				}
+				sample.Success = false
+				sample.Error = fmt.Sprintf("HTTP %d: environment still waking after %d retries", resp.StatusCode, maxWakeRetries)
+				samples = append(samples, sample)
+				break
+			}
+
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				sample.Success = true
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyReadBytes))
+			} else {
+				sample.Success = false
+				bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyReadBytes))
+				bodySnippet := strings.TrimSpace(string(bodyBytes))
+				if bodySnippet != "" {
+					sample.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bodySnippet)
+				} else {
+					sample.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				}
+			}
+			_ = resp.Body.Close()
+			cancel()
+			samples = append(samples, sample)
+			break
 		}
-		_ = resp.Body.Close()
-		cancel()
-		samples = append(samples, sample)
 	}
 
 	proof := EvaluateHeisensimSLO(slo, samples)
@@ -515,6 +564,54 @@ func RunHTTPProbe(ctx context.Context, cfg HTTPProbeConfig) (VerificationProof, 
 	proof.StartedAt = startedAt
 	proof.CompletedAt = time.Now().UTC()
 	return proof, nil
+}
+
+func isWakingResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Diverge-State")), "waking")
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultWakeRetryAfter
+	}
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= int64(MinWakeRetryAfter/time.Second) {
+			return MinWakeRetryAfter
+		}
+		if secs >= int64(MaxWakeRetryAfter/time.Second) {
+			return MaxWakeRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(t)
+		if d < MinWakeRetryAfter {
+			return MinWakeRetryAfter
+		}
+		if d > MaxWakeRetryAfter {
+			return MaxWakeRetryAfter
+		}
+		return d
+	}
+	return DefaultWakeRetryAfter
+}
+
+func defaultWakeSleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func validateProbeURL(raw string) (*url.URL, error) {

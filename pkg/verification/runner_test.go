@@ -381,3 +381,236 @@ func TestRunHTTPProbe_DLPRedactionAndOneKiBCap(t *testing.T) {
 	assert.NotContains(t, proof.FailureSummary, ssn)
 	assert.Contains(t, proof.FailureSummary, "[REDACTED:")
 }
+
+func TestRunHTTPProbe_WakingInterstitialRetriesAndPasses(t *testing.T) {
+	statuses := []struct {
+		name   string
+		status int
+		state  string
+	}{
+		{"202 waking", http.StatusAccepted, "waking"},
+		{"202 waking case-insensitive with whitespace", http.StatusAccepted, "  WaKiNg  "},
+		{"503 waking", http.StatusServiceUnavailable, "waking"},
+	}
+
+	for _, tc := range statuses {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) <= 2 {
+					w.Header().Set("X-Diverge-State", tc.state)
+					w.Header().Set("Retry-After", "4")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte("waking up"))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ready"))
+			}))
+			defer srv.Close()
+
+			var sleeps []time.Duration
+			proof, err := RunHTTPProbe(context.Background(), HTTPProbeConfig{
+				URL:      srv.URL + "/healthz",
+				Requests: 1,
+				Timeout:  2 * time.Second,
+				WakeSleep: func(_ context.Context, d time.Duration) error {
+					sleeps = append(sleeps, d)
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			assert.True(t, proof.Passed)
+			assert.Equal(t, 1, proof.TotalRequests)
+			assert.Equal(t, 1, proof.SuccessCount)
+			assert.Equal(t, 0, proof.FailureCount)
+			assert.Equal(t, int32(3), attempts.Load())
+			assert.Equal(t, []time.Duration{4 * time.Second, 4 * time.Second}, sleeps)
+		})
+	}
+}
+
+func TestRunHTTPProbe_NonWaking202And503DoNotRetry(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		stateHdr   string
+		wantPassed bool
+	}{
+		{"202 no header", http.StatusAccepted, "", true},
+		{"202 other header", http.StatusAccepted, "ready", true},
+		{"503 no header", http.StatusServiceUnavailable, "", false},
+		{"503 other header", http.StatusServiceUnavailable, "degraded", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				if tc.stateHdr != "" {
+					w.Header().Set("X-Diverge-State", tc.stateHdr)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			var sleepCount int
+			proof, err := RunHTTPProbe(context.Background(), HTTPProbeConfig{
+				URL:      srv.URL,
+				Requests: 1,
+				Timeout:  2 * time.Second,
+				WakeSleep: func(_ context.Context, _ time.Duration) error {
+					sleepCount++
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPassed, proof.Passed)
+			assert.Equal(t, 1, proof.TotalRequests)
+			assert.Equal(t, int32(1), attempts.Load())
+			assert.Equal(t, 0, sleepCount)
+		})
+	}
+}
+
+func TestRunHTTPProbe_WakeRetryExhaustionAndBounds(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		maxWakeRetries int
+		wantAttempts   int32
+		wantSleeps     int
+		wantErrSubstr  string
+	}{
+		{"202 default exhaustion", http.StatusAccepted, 0, 6, 5, "HTTP 202: environment still waking after 5 retries"},
+		{"503 default exhaustion", http.StatusServiceUnavailable, 0, 6, 5, "HTTP 503: environment still waking after 5 retries"},
+		{"202 disabled via negative", http.StatusAccepted, -1, 1, 0, "HTTP 202: environment still waking after 0 retries"},
+		{"503 disabled via negative", http.StatusServiceUnavailable, -1, 1, 0, "HTTP 503: environment still waking after 0 retries"},
+		{"202 capped above max", http.StatusAccepted, 25, 11, 10, "HTTP 202: environment still waking after 10 retries"},
+		{"503 capped above max", http.StatusServiceUnavailable, 25, 11, 10, "HTTP 503: environment still waking after 10 retries"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("X-Diverge-State", "waking")
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+
+			var sleepCount int
+			proof, err := RunHTTPProbe(context.Background(), HTTPProbeConfig{
+				URL:            srv.URL,
+				Requests:       1,
+				Timeout:        2 * time.Second,
+				MaxWakeRetries: tc.maxWakeRetries,
+				WakeSleep: func(_ context.Context, _ time.Duration) error {
+					sleepCount++
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			assert.False(t, proof.Passed)
+			assert.Equal(t, 1, proof.TotalRequests)
+			assert.Equal(t, 0, proof.SuccessCount)
+			assert.Equal(t, 1, proof.FailureCount)
+			assert.Equal(t, tc.wantAttempts, attempts.Load())
+			assert.Equal(t, tc.wantSleeps, sleepCount)
+			assert.Contains(t, proof.FailureSummary, tc.wantErrSubstr)
+		})
+	}
+}
+
+func TestParseRetryAfter_Clamping(t *testing.T) {
+	t.Run("static and integer values", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want time.Duration
+		}{
+			{"", DefaultWakeRetryAfter},
+			{"   ", DefaultWakeRetryAfter},
+			{"0", MinWakeRetryAfter},
+			{"-2", MinWakeRetryAfter},
+			{"-999999999999999999", MinWakeRetryAfter},
+			{"1", 1 * time.Second},
+			{"5", 5 * time.Second},
+			{" 15 ", 15 * time.Second},
+			{"60", MaxWakeRetryAfter},
+			{"999999999999999999", MaxWakeRetryAfter},
+			{"invalid", DefaultWakeRetryAfter},
+		}
+		for _, tc := range cases {
+			assert.Equal(t, tc.want, parseRetryAfter(tc.raw), "raw=%q", tc.raw)
+		}
+	})
+
+	t.Run("HTTP-date values clamped", func(t *testing.T) {
+		past := time.Now().UTC().Add(-10 * time.Second).Format(http.TimeFormat)
+		assert.Equal(t, MinWakeRetryAfter, parseRetryAfter(past))
+
+		futureFar := time.Now().UTC().Add(120 * time.Second).Format(http.TimeFormat)
+		assert.Equal(t, MaxWakeRetryAfter, parseRetryAfter(futureFar))
+
+		futureMid := time.Now().UTC().Add(6 * time.Second).Format(http.TimeFormat)
+		got := parseRetryAfter(futureMid)
+		assert.GreaterOrEqual(t, got, 4*time.Second)
+		assert.LessOrEqual(t, got, 7*time.Second)
+	})
+}
+
+func TestRunHTTPProbe_WakeSleepDoesNotStarveAttemptTimeout(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("X-Diverge-State", "waking")
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	proof, err := RunHTTPProbe(context.Background(), HTTPProbeConfig{
+		URL:      srv.URL,
+		Requests: 1,
+		Timeout:  150 * time.Millisecond,
+		WakeSleep: func(ctx context.Context, _ time.Duration) error {
+			return defaultWakeSleep(ctx, 200*time.Millisecond)
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, proof.Passed)
+	assert.Equal(t, 1, proof.TotalRequests)
+	assert.Equal(t, 1, proof.SuccessCount)
+	assert.Equal(t, int32(2), attempts.Load())
+}
+
+func TestRunHTTPProbe_WakeSleepContextCanceled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Diverge-State", "waking")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	proof, err := RunHTTPProbe(ctx, HTTPProbeConfig{
+		URL:      srv.URL,
+		Requests: 1,
+		Timeout:  2 * time.Second,
+		WakeSleep: func(sleepCtx context.Context, _ time.Duration) error {
+			cancel()
+			return sleepCtx.Err()
+		},
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, proof.Passed)
+	assert.Equal(t, 0, proof.TotalRequests)
+}
