@@ -1914,6 +1914,60 @@ func TestStageToolshedMCPConfig(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("preserves existing top-level keys and mcpServers entries", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		configDir := filepath.Join(tmpHome, ".gemini", "config")
+		if err := os.MkdirAll(configDir, 0o700); err != nil {
+			t.Fatalf("mkdir config dir: %v", err)
+		}
+		cfgPath := filepath.Join(configDir, "mcp_config.json")
+		existing := `{"customSetting":true,"mcpServers":{"existing":{"url":"http://127.0.0.1:9000/mcp"}}}`
+		if err := os.WriteFile(cfgPath, []byte(existing), 0o644); err != nil {
+			t.Fatalf("write existing mcp_config.json: %v", err)
+		}
+
+		r := &Runner{Config: &Config{ToolshedToken: "toolshed-merge-token"}}
+		if err := r.stageToolshedMCPConfig(); err != nil {
+			t.Fatalf("stageToolshedMCPConfig() unexpected error = %v", err)
+		}
+
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat merged mcp_config.json: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("merged mcp_config.json perm = %04o, want 0600", info.Mode().Perm())
+		}
+
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("read merged mcp_config.json: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal merged mcp_config.json: %v", err)
+		}
+		if doc["customSetting"] != true {
+			t.Fatalf("expected customSetting preserved, got %#v", doc["customSetting"])
+		}
+		servers, ok := doc["mcpServers"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected mcpServers map, got %#v", doc["mcpServers"])
+		}
+		if _, hasExisting := servers["existing"]; !hasExisting {
+			t.Fatalf("expected existing mcpServers entry preserved in %s", string(raw))
+		}
+		toolshed, ok := servers["toolshed"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected toolshed mcpServers entry in %s", string(raw))
+		}
+		headers, _ := toolshed["headers"].(map[string]any)
+		if headers["Authorization"] != "Bearer toolshed-merge-token" {
+			t.Fatalf("toolshed Authorization header = %#v", headers["Authorization"])
+		}
+	})
 }
 
 func TestRunner_Run_StagesToolshedMCPConfigBeforeAgyAndScrubsEnv(t *testing.T) {

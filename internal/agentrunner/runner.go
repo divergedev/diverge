@@ -25,11 +25,13 @@ import (
 )
 
 const (
-	DefaultTaskNamespace       = "default"
-	DefaultBaseBranch          = "main"
-	DefaultMaxIterations       = 5
-	DefaultTokenFile           = "/etc/diverge/token/token"
-	DefaultMCPURL              = "http://diverge-server.diverge-system.svc:8080/mcp"
+	DefaultTaskNamespace = "default"
+	DefaultBaseBranch    = "main"
+	DefaultMaxIterations = 5
+	DefaultTokenFile     = "/etc/diverge/token/token"
+	DefaultMCPURL        = "http://diverge-server.diverge-system.svc:8080/mcp"
+	// DefaultToolshedMCPURL targets the cluster-internal IAP forwarder service;
+	// this hop is protected by in-cluster mesh mTLS (matching DefaultMCPURL and DefaultMeterURL).
 	DefaultToolshedMCPURL      = "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/toolshed/mcp"
 	DefaultMeterURL            = "http://diverge-server.diverge-system.svc:8080/api/v1/agenttask/meter"
 	DefaultPreviewHeaderKey    = "x-diverge-env"
@@ -524,6 +526,23 @@ func (r *Runner) logTranscript(out string, extraSecrets ...string) {
 		}
 		r.logf("%s", line)
 	}
+}
+
+// redactError replaces any configured credential values embedded in err.Error()
+// before the error is persisted to failure records or returned to stderr.
+func (r *Runner) redactError(err error, extraSecrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	redacted := msg
+	for _, secret := range r.transcriptSecrets(extraSecrets...) {
+		redacted = redactSecret(redacted, secret)
+	}
+	if redacted == msg {
+		return err
+	}
+	return errors.New(redacted)
 }
 
 // transcriptSecrets returns the run's credentials as they can appear in a
@@ -1254,6 +1273,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					if ctx.Err() != nil {
 						return r.handleInterrupt(exec, iter)
 					}
+					err = r.redactError(err, token)
 					runErr := fmt.Errorf("agent driver %s failed on iteration %d: %w", r.Config.AgentDriver, iter, err)
 					if pushNone {
 						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
@@ -1265,6 +1285,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					if ctx.Err() != nil {
 						return r.handleInterrupt(exec, iter)
 					}
+					err = r.redactError(err, token)
 					runErr := fmt.Errorf("agent command failed on iteration %d: %w", iter, err)
 					if pushNone {
 						r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, runErr)
@@ -2005,10 +2026,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-type toolshedMCPConfig struct {
-	MCPServers map[string]toolshedMCPServer `json:"mcpServers"`
-}
-
 type toolshedMCPServer struct {
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
@@ -2052,21 +2069,44 @@ func (r *Runner) stageToolshedMCPConfig() error {
 		return fmt.Errorf("chmod gemini config dir: %w", err)
 	}
 
-	payload := toolshedMCPConfig{
-		MCPServers: map[string]toolshedMCPServer{
-			"toolshed": {
-				URL: mcpURL,
-				Headers: map[string]string{
-					"Authorization": "Bearer " + token,
-				},
-			},
+	targetPath := filepath.Join(configDir, "mcp_config.json")
+	doc := map[string]any{}
+	if existing, err := os.ReadFile(targetPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read existing toolshed mcp config: %w", err)
+		}
+	} else if len(bytes.TrimSpace(existing)) > 0 {
+		if err := json.Unmarshal(existing, &doc); err != nil {
+			return fmt.Errorf("parse existing toolshed mcp config: %w", err)
+		}
+		if doc == nil {
+			return errors.New("existing toolshed mcp config must be a JSON object")
+		}
+	}
+
+	var servers map[string]any
+	if rawServers, exists := doc["mcpServers"]; !exists || rawServers == nil {
+		servers = map[string]any{}
+	} else {
+		parsed, ok := rawServers.(map[string]any)
+		if !ok {
+			return errors.New("existing toolshed mcp config mcpServers must be a JSON object")
+		}
+		servers = parsed
+	}
+	servers["toolshed"] = toolshedMCPServer{
+		URL: mcpURL,
+		Headers: map[string]string{
+			"Authorization": "Bearer " + token,
 		},
 	}
+	doc["mcpServers"] = servers
+
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(payload); err != nil {
+	if err := enc.Encode(doc); err != nil {
 		return fmt.Errorf("encode toolshed mcp config: %w", err)
 	}
 
@@ -2094,7 +2134,6 @@ func (r *Runner) stageToolshedMCPConfig() error {
 		return fmt.Errorf("close toolshed mcp config: %w", err)
 	}
 
-	targetPath := filepath.Join(configDir, "mcp_config.json")
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return fmt.Errorf("install toolshed mcp config: %w", err)
 	}
