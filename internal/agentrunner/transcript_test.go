@@ -1,9 +1,14 @@
 package agentrunner
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -206,4 +211,98 @@ func TestRun_LogTranscript(t *testing.T) {
 		require.Contains(t, buf.String(), `{"event":"done"}`)
 		require.NotContains(t, buf.String(), egressSecret)
 	})
+}
+
+func TestRun_RedactsToolshedTokenInErrors(t *testing.T) {
+	clearTranscriptTestEnv(t)
+	const secret = "toolshed-leak-test-token"
+
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	content := []byte("hello\n")
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "README.md", Mode: 0o644, Size: int64(len(content)), Typeflag: tar.TypeReg}))
+	_, err := tw.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	tarBytes := tarBuf.Bytes()
+
+	for _, tc := range []struct {
+		name   string
+		driver string
+		cmd    string
+	}{
+		{name: "driver failure", driver: "claude", cmd: ""},
+		{name: "agent command failure", driver: "", cmd: "cat mcp_config.json; exit 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			var uploadedMeta []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz":
+					_, _ = w.Write(tarBytes)
+				case r.Method == http.MethodPut && r.URL.Path == "/meta":
+					uploadedMeta, _ = io.ReadAll(r.Body)
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusOK)
+				}
+			}))
+			defer srv.Close()
+
+			termPath := filepath.Join(t.TempDir(), "termination-log")
+			outDir := t.TempDir()
+			wsDir := t.TempDir()
+			exec := transcriptTestExecutor{run: func(_ context.Context, _ string, _ []string, name string, _ ...string) (string, error) {
+				if name == "claude" || name == "sh" {
+					msg := "Authorization: Bearer " + secret
+					return msg, errors.New("exit status 1 (output: " + msg + ")")
+				}
+				return "", nil
+			}}
+			var logBuf bytes.Buffer
+			r := &Runner{
+				Exec:   exec,
+				Logger: &logBuf,
+				Config: &Config{
+					TaskName:          "task-redact-err",
+					Objective:         "redact token in errors",
+					RepoURL:           "https://github.com/org/repo.git",
+					BaseBranch:        "main",
+					WorkingBranch:     "agent/task-redact-err",
+					OrchestrationMode: "external",
+					PushMode:          "none",
+					TarballURL:        srv.URL + "/base.tar.gz",
+					UploadMetaURL:     srv.URL + "/meta",
+					WorkspaceDir:      wsDir,
+					OutDir:            outDir,
+					TerminationLog:    termPath,
+					AgentDriver:       tc.driver,
+					AgentCommand:      tc.cmd,
+					Model:             "claude-sonnet-4",
+					MaxIterations:     1,
+					ToolshedToken:     secret,
+				},
+			}
+			_, err := r.Run(context.Background())
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), secret)
+			require.Contains(t, err.Error(), "[REDACTED]")
+
+			termBytes, readErr := os.ReadFile(termPath)
+			require.NoError(t, readErr)
+			require.NotContains(t, string(termBytes), secret)
+			require.Contains(t, string(termBytes), "[REDACTED]")
+
+			if len(uploadedMeta) > 0 {
+				require.NotContains(t, string(uploadedMeta), secret)
+			}
+			metaBytes, readErr := os.ReadFile(filepath.Join(outDir, "builder_meta.json"))
+			if readErr == nil {
+				require.NotContains(t, string(metaBytes), secret)
+			}
+		})
+	}
 }
