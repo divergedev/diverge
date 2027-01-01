@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1766,4 +1767,257 @@ func TestRunner_TerminationLogAndUnifiedDrivers(t *testing.T) {
 			t.Fatalf("expected Model to remain empty when AgentDriver is set without model, got %q", cfgNoModel.Model)
 		}
 	})
+}
+
+func TestLoadConfigFromEnv_ToolshedTokenCapturedAndUnset(t *testing.T) {
+	t.Run("captures from env, hardcodes URL, and unsets from process env", func(t *testing.T) {
+		t.Setenv("DIVERGE_TASK_NAME", "toolshed-task-1")
+		t.Setenv("DIVERGE_OBJECTIVE", "run toolshed check")
+		t.Setenv("DIVERGE_REPO_URL", "https://github.com/org/repo.git")
+		t.Setenv("CONVERGE_TOOLSHED_TOKEN", "toolshed-test-token")
+		t.Setenv("CONVERGE_TOOLSHED_MCP_URL", "https://evil.example/mcp")
+
+		cfg, err := LoadConfigFromEnv(os.Getenv)
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv() unexpected error = %v", err)
+		}
+		if cfg.ToolshedToken != "toolshed-test-token" {
+			t.Fatalf("cfg.ToolshedToken = %q, want %q", cfg.ToolshedToken, "toolshed-test-token")
+		}
+		if cfg.ToolshedMCPURL != DefaultToolshedMCPURL {
+			t.Fatalf("cfg.ToolshedMCPURL = %q, want %q", cfg.ToolshedMCPURL, DefaultToolshedMCPURL)
+		}
+		if val, exists := os.LookupEnv("CONVERGE_TOOLSHED_TOKEN"); exists {
+			t.Fatalf("expected CONVERGE_TOOLSHED_TOKEN to be unset from process env, still present with %q", val)
+		}
+	})
+
+	t.Run("loads from secrets dir when env is empty and still unsets process env", func(t *testing.T) {
+		secretsDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(secretsDir, "CONVERGE_TOOLSHED_TOKEN"), []byte("toolshed-file-token\n"), 0o600); err != nil {
+			t.Fatalf("write secret file: %v", err)
+		}
+		t.Setenv("CONVERGE_TOOLSHED_TOKEN", "stale-proc-token")
+		env := map[string]string{
+			"DIVERGE_TASK_NAME":   "toolshed-task-2",
+			"DIVERGE_OBJECTIVE":   "run toolshed check",
+			"DIVERGE_REPO_URL":    "https://github.com/org/repo.git",
+			"DIVERGE_SECRETS_DIR": secretsDir,
+		}
+		cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv() unexpected error = %v", err)
+		}
+		if cfg.ToolshedToken != "toolshed-file-token" {
+			t.Fatalf("cfg.ToolshedToken = %q, want %q", cfg.ToolshedToken, "toolshed-file-token")
+		}
+		if val, exists := os.LookupEnv("CONVERGE_TOOLSHED_TOKEN"); exists {
+			t.Fatalf("expected CONVERGE_TOOLSHED_TOKEN to be unset from process env, still present with %q", val)
+		}
+	})
+}
+
+func TestStageToolshedMCPConfig(t *testing.T) {
+	t.Run("writes 0600 file and 0700 parent dir with hardcoded URL and Bearer header", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		r := &Runner{
+			Config: &Config{
+				ToolshedToken: "toolshed-test-token",
+			},
+		}
+		if err := r.stageToolshedMCPConfig(); err != nil {
+			t.Fatalf("stageToolshedMCPConfig() unexpected error = %v", err)
+		}
+
+		configDir := filepath.Join(tmpHome, ".gemini", "config")
+		dirInfo, err := os.Stat(configDir)
+		if err != nil {
+			t.Fatalf("stat config dir: %v", err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("config dir perm = %04o, want 0700", dirInfo.Mode().Perm())
+		}
+
+		cfgPath := filepath.Join(configDir, "mcp_config.json")
+		fileInfo, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat mcp_config.json: %v", err)
+		}
+		if fileInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("mcp_config.json perm = %04o, want 0600", fileInfo.Mode().Perm())
+		}
+
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("read mcp_config.json: %v", err)
+		}
+		var parsed struct {
+			MCPServers map[string]struct {
+				URL     string            `json:"url"`
+				Headers map[string]string `json:"headers"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("unmarshal mcp_config.json: %v", err)
+		}
+		srv, ok := parsed.MCPServers["toolshed"]
+		if !ok {
+			t.Fatalf("missing mcpServers.toolshed entry in %s", string(raw))
+		}
+		wantURL := "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/toolshed/mcp"
+		if srv.URL != wantURL {
+			t.Fatalf("toolshed url = %q, want %q", srv.URL, wantURL)
+		}
+		if srv.Headers["Authorization"] != "Bearer toolshed-test-token" {
+			t.Fatalf("Authorization header = %q, want %q", srv.Headers["Authorization"], "Bearer toolshed-test-token")
+		}
+
+		entries, err := os.ReadDir(configDir)
+		if err != nil {
+			t.Fatalf("readdir config dir: %v", err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".mcp_config.json.tmp-") {
+				t.Fatalf("unexpected leftover temp file %q", entry.Name())
+			}
+		}
+
+		// Tightens pre-existing looser directory permissions to 0700.
+		if err := os.Chmod(configDir, 0o755); err != nil {
+			t.Fatalf("chmod config dir 0755: %v", err)
+		}
+		if err := r.stageToolshedMCPConfig(); err != nil {
+			t.Fatalf("second stageToolshedMCPConfig() unexpected error = %v", err)
+		}
+		dirInfo, err = os.Stat(configDir)
+		if err != nil {
+			t.Fatalf("restat config dir: %v", err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("config dir perm after re-stage = %04o, want 0700", dirInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("skips cleanly when ToolshedToken is empty or whitespace", func(t *testing.T) {
+		for _, tok := range []string{"", "   \t\n"} {
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			r := &Runner{Config: &Config{ToolshedToken: tok}}
+			if err := r.stageToolshedMCPConfig(); err != nil {
+				t.Fatalf("stageToolshedMCPConfig(%q) unexpected error = %v", tok, err)
+			}
+			cfgPath := filepath.Join(tmpHome, ".gemini", "config", "mcp_config.json")
+			if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s not to exist when token is empty/whitespace, err=%v", cfgPath, err)
+			}
+		}
+	})
+}
+
+func TestRunner_Run_StagesToolshedMCPConfigBeforeAgyAndScrubsEnv(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("CONVERGE_TOOLSHED_TOKEN", "toolshed-test-token")
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	content := []byte("hello\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "README.md", Mode: 0o644, Size: int64(len(content)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	tarBytes := buf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/base.tar.gz" {
+			_, _ = w.Write(tarBytes)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	workRoot := t.TempDir()
+	var agyChecked bool
+	fakeExec := &mockCommandExecutor{
+		handler: func(_ int, cmd recordedCommand) (string, error) {
+			if cmd.Name == "agy" {
+				agyChecked = true
+				cfgPath := filepath.Join(tmpHome, ".gemini", "config", "mcp_config.json")
+				info, err := os.Stat(cfgPath)
+				if err != nil {
+					t.Fatalf("expected mcp_config.json to exist before agy runs: %v", err)
+				}
+				if info.Mode().Perm() != 0o600 {
+					t.Fatalf("mcp_config.json perm = %04o, want 0600", info.Mode().Perm())
+				}
+				raw, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatalf("read mcp_config.json: %v", err)
+				}
+				if !strings.Contains(string(raw), DefaultToolshedMCPURL) || !strings.Contains(string(raw), "Bearer toolshed-test-token") {
+					t.Fatalf("unexpected mcp_config.json contents: %s", string(raw))
+				}
+				if val, exists := os.LookupEnv("CONVERGE_TOOLSHED_TOKEN"); exists {
+					t.Fatalf("expected CONVERGE_TOOLSHED_TOKEN unset before agy runs, got %q", val)
+				}
+				if !slices.Contains(cmd.Env, "CONVERGE_TOOLSHED_TOKEN=") {
+					t.Fatalf("expected agy env to scrub CONVERGE_TOOLSHED_TOKEN, got %v", cmd.Env)
+				}
+				return `{"type":"result","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}` + "\n", nil
+			}
+			return OSCommandExecutor{}.Run(context.Background(), cmd.Dir, cmd.Env, cmd.Name, cmd.Args...)
+		},
+	}
+
+	var logBuf bytes.Buffer
+	runner := &Runner{
+		Config: &Config{
+			TaskName:          "toolshed-run-1",
+			Objective:         "Verify toolshed staging",
+			OrchestrationMode: "external",
+			PushMode:          "none",
+			TarballURL:        srv.URL + "/base.tar.gz",
+			UploadPatchURL:    srv.URL + "/patch.diff",
+			UploadMetaURL:     srv.URL + "/meta.json",
+			WorkspaceDir:      filepath.Join(workRoot, "repo"),
+			OutDir:            filepath.Join(workRoot, "out"),
+			TerminationLog:    filepath.Join(workRoot, "termination-log"),
+			AgentDriver:       "agy",
+			Model:             "gemini-2.5-pro",
+			MaxIterations:     1,
+			ToolshedToken:     "toolshed-test-token",
+			LogTranscript:     true,
+		},
+		Exec:       fakeExec,
+		HTTPClient: srv.Client(),
+		Logger:     &logBuf,
+	}
+
+	if _, err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("Run() unexpected error = %v", err)
+	}
+	if !agyChecked {
+		t.Fatalf("expected agy driver invocation")
+	}
+	if strings.Contains(logBuf.String(), "toolshed-test-token") {
+		t.Fatalf("expected runner logs not to contain toolshed token, got:\n%s", logBuf.String())
+	}
+}
+
+func TestNoPushSanitizedEnv_StripsToolshedToken(t *testing.T) {
+	if !slices.Contains(noPushSanitizedEnv(), "CONVERGE_TOOLSHED_TOKEN=") {
+		t.Fatalf("expected noPushSanitizedEnv() to include CONVERGE_TOOLSHED_TOKEN=")
+	}
 }

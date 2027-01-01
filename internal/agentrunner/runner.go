@@ -30,6 +30,7 @@ const (
 	DefaultMaxIterations       = 5
 	DefaultTokenFile           = "/etc/diverge/token/token"
 	DefaultMCPURL              = "http://diverge-server.diverge-system.svc:8080/mcp"
+	DefaultToolshedMCPURL      = "http://factory-iap-forwarder.factory-system.svc.cluster.local:8080/toolshed/mcp"
 	DefaultMeterURL            = "http://diverge-server.diverge-system.svc:8080/api/v1/agenttask/meter"
 	DefaultPreviewHeaderKey    = "x-diverge-env"
 	DefaultWorkspaceDir        = "/workspace"
@@ -97,6 +98,8 @@ type Config struct {
 	CodemodOnly         bool
 	EgressURL           string
 	EgressToken         string
+	ToolshedToken       string
+	ToolshedMCPURL      string
 	ProgressSinkURL     string
 	TerminationLog      string
 	VerifyCommand       string
@@ -146,6 +149,7 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	defer func() { _ = os.Unsetenv("CONVERGE_TOOLSHED_TOKEN") }()
 
 	taskName := firstNonEmpty(getenv("DIVERGE_TASK_NAME"), getenv("CONVERGE_RUN_ID"))
 	if taskName == "" {
@@ -300,6 +304,8 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 	if egressToken == "" {
 		egressToken = resolveEnvOrSecretFile(getenv, secretsDir, "CONVERGE_EGRESS_TOKEN", "CONVERGE_EGRESS_TOKEN")
 	}
+	toolshedToken := resolveEnvOrSecretFile(getenv, secretsDir, "CONVERGE_TOOLSHED_TOKEN", "CONVERGE_TOOLSHED_TOKEN")
+	_ = os.Unsetenv("CONVERGE_TOOLSHED_TOKEN")
 	progressSinkURL := firstNonEmpty(getenv("DIVERGE_PROGRESS_SINK_URL"), getenv("CONVERGE_PROGRESS_SINK_URL"))
 
 	tokensPerIteration := DefaultTokensPerIteration
@@ -355,6 +361,8 @@ func LoadConfigFromEnv(getenv func(string) string) (*Config, error) {
 		CodemodOnly:         codemodOnly,
 		EgressURL:           egressURL,
 		EgressToken:         egressToken,
+		ToolshedToken:       toolshedToken,
+		ToolshedMCPURL:      DefaultToolshedMCPURL,
 		ProgressSinkURL:     progressSinkURL,
 		TerminationLog:      terminationLog,
 		VerifyCommand:       strings.TrimSpace(getenv("DIVERGE_VERIFY_CMD")),
@@ -548,7 +556,7 @@ func (r *Runner) transcriptSecrets(extraSecrets ...string) []string {
 		add(secret)
 	}
 	for _, secret := range []string{
-		r.Config.EgressToken, r.Config.SCMToken, r.Config.GitHubToken, r.Config.GitLabToken,
+		r.Config.EgressToken, r.Config.ToolshedToken, r.Config.SCMToken, r.Config.GitHubToken, r.Config.GitLabToken,
 		r.Config.TarballURL, r.Config.UploadPatchURL, r.Config.UploadMetaURL, r.Config.UploadCheckpointURL,
 	} {
 		add(secret)
@@ -1063,6 +1071,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if r.Config == nil {
 		return nil, errors.New("runner config is nil")
 	}
+	// Defensively scrub CONVERGE_TOOLSHED_TOKEN from process env even if Config was not loaded via LoadConfigFromEnv.
+	_ = os.Unsetenv("CONVERGE_TOOLSHED_TOKEN")
 	r.runID = ""
 	r.baselineRef = ""
 	startTime := time.Now()
@@ -1188,7 +1198,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				if !r.Config.CodemodOnly {
 					agentEnv = append(agentEnv, driverEgressEnv(r.Config)...)
 				}
+			} else {
+				agentEnv = append(agentEnv, "CONVERGE_TOOLSHED_TOKEN=")
 			}
+			_ = os.Unsetenv("CONVERGE_TOOLSHED_TOKEN")
 			if isExternal {
 				agentEnv = append(agentEnv, "DIVERGE_MACAROON_TOKEN=")
 			}
@@ -1197,6 +1210,18 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 			if r.Config.Guidance != "" {
 				agentEnv = append(agentEnv, fmt.Sprintf("DIVERGE_GUIDANCE=%s", r.Config.Guidance))
+			}
+
+			if !r.Config.CodemodOnly {
+				drv := strings.ToLower(strings.TrimSpace(r.Config.AgentDriver))
+				if drv == "" || drv == "agy" {
+					if stageErr := r.stageToolshedMCPConfig(); stageErr != nil {
+						if pushNone {
+							r.recordPushNoneFailure(ctx, iter, startTime, totalUsage, stageErr)
+						}
+						return failedResult(), stageErr
+					}
+				}
 			}
 
 			if useDriver {
@@ -1462,6 +1487,7 @@ func noPushSanitizedEnv() []string {
 		"DIVERGE_SECRETS_DIR=",
 		"DIVERGE_EGRESS_TOKEN=",
 		"CONVERGE_EGRESS_TOKEN=",
+		"CONVERGE_TOOLSHED_TOKEN=",
 		"GITHUB_TOKEN=",
 		"GITLAB_TOKEN=",
 		"OPENAI_API_KEY=",
@@ -1977,6 +2003,103 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+type toolshedMCPConfig struct {
+	MCPServers map[string]toolshedMCPServer `json:"mcpServers"`
+}
+
+type toolshedMCPServer struct {
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+func resolveHomeDir() (string, error) {
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		return home, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", errors.New("resolve home directory for toolshed mcp config")
+	}
+	return strings.TrimSpace(home), nil
+}
+
+// stageToolshedMCPConfig writes $HOME/.gemini/config/mcp_config.json atomically (mode 0600,
+// parent directory 0700) when ToolshedToken is configured. It never logs the token or file contents.
+func (r *Runner) stageToolshedMCPConfig() error {
+	if r == nil || r.Config == nil {
+		return nil
+	}
+	token := strings.TrimSpace(r.Config.ToolshedToken)
+	if token == "" {
+		return nil
+	}
+	mcpURL := strings.TrimSpace(r.Config.ToolshedMCPURL)
+	if mcpURL == "" {
+		mcpURL = DefaultToolshedMCPURL
+	}
+	homeDir, err := resolveHomeDir()
+	if err != nil {
+		return err
+	}
+
+	configDir := filepath.Join(homeDir, ".gemini", "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return fmt.Errorf("create gemini config dir: %w", err)
+	}
+	if err := os.Chmod(configDir, 0o700); err != nil {
+		return fmt.Errorf("chmod gemini config dir: %w", err)
+	}
+
+	payload := toolshedMCPConfig{
+		MCPServers: map[string]toolshedMCPServer{
+			"toolshed": {
+				URL: mcpURL,
+				Headers: map[string]string{
+					"Authorization": "Bearer " + token,
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(payload); err != nil {
+		return fmt.Errorf("encode toolshed mcp config: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(configDir, ".mcp_config.json.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp toolshed mcp config: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod toolshed mcp config: %w", err)
+	}
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write toolshed mcp config: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close toolshed mcp config: %w", err)
+	}
+
+	targetPath := filepath.Join(configDir, "mcp_config.json")
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("install toolshed mcp config: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 func resolveEnvOrSecretFile(getenv func(string) string, secretsDir, envKey, fileName string) string {
